@@ -1633,7 +1633,7 @@ export const TenderWizard: React.FC<TenderWizardProps> = ({
           {(() => {
             const recs = (evaluationReport as any).partner_recommendations as Array<any>;
             if (!recs || recs.length === 0 || activeAnalysisOption !== 'combined') return null;
-            const isDesireStandalone100 = (perspective.tabScores?.desire === '100%' || perspective.option1_pct === '100%' || (evaluationReport.desire_alone?.score !== undefined && evaluationReport.desire_alone.score >= 90));
+            const isDesireStandalone100 = (perspective.tabScores?.desire === '100%' || perspective.option1_pct === '100%' || (typeof evaluationReport.desire_alone?.score === 'number' && evaluationReport.desire_alone.score >= 90));
 
             return (
               <div className="glass-card p-6 rounded-2xl border border-slate-200 bg-white space-y-4 shadow-sm">

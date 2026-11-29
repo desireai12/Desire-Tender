@@ -35,13 +35,24 @@ import {
 } from 'lucide-react';
 import { CompanyRecord } from './CompanyDetailsView';
 import { getBuildStamp, BuildStamp } from '@/lib/buildStamp';
+import {
+  isVisionPipelineReport,
+  resolveJvSelection,
+  mapTopCardItems,
+  deriveVisionPerspectiveData,
+  buildPrintableEligibilityReportHtml,
+} from '@/lib/new-eligibility/eligibilityUiAdapter';
 
 export interface ClauseBreakdownItem {
+  criterion_id?: string;
   clause_no: string;
+  clause_number?: string;
   clause_title: string;
   requirement_type: string;
   tender_requirement: string;
   required_value: string;
+  extracted_value?: number | string | null;
+  extracted_unit?: string | null;
   desire_value: string;
   desire_status?: string;
   desire_pct?: number;
@@ -52,12 +63,26 @@ export interface ClauseBreakdownItem {
   combined_pct?: number;
   applicable_jv_rule: string;
   status: string;
+  evaluation_status?: 'PASS' | 'FAIL' | 'CANNOT CHECK' | 'INFO';
+  verification_status?: string;
   fulfilled_pct: string;
   gap_notes: string;
+  explanation?: string;
   required_doc: string;
+  source_page?: number | null;
   page_ref: string;
+  company_evidence_refs?: Array<{
+    recordId: string;
+    label: string;
+    sourceDocument: string;
+    sourcePageOrRef: string;
+    verificationStatus: string;
+    validUpto?: string | null;
+    isExpired?: boolean;
+    valueUsed: number | string | null;
+  }>;
   is_eligibility_criterion?: boolean;
-  clause_group?: 'qualification_criterion' | 'mandatory_submission' | 'contract_term';
+  clause_group?: 'qualification_criterion' | 'mandatory_submission' | 'contract_term' | 'informational';
   clause_category?: 'qualification' | 'submission' | 'contract';
   is_alternative?: boolean;
   alternative_group?: string | null;
@@ -66,12 +91,19 @@ export interface ClauseBreakdownItem {
 }
 
 export interface DynamicTenderEvaluationReport {
+  pipeline?: string;
   tender_id: string;
   tender_title: string;
+  tender_reference?: string;
   project_category: string;
   filename: string;
   verdict: string;
-  eligibility_score: number;
+  overall_verdict?: string;
+  corporate_qualification_status?: string;
+  proposal_readiness_status?: string;
+  eligibility_score: number | null;
+  score_mode?: string;
+  subjective_ai_scoring_disabled?: boolean;
   overall_health: 'Green' | 'Yellow' | 'Red';
   is_rejected_non_tender?: boolean;
   recommendation: string;
@@ -79,10 +111,34 @@ export interface DynamicTenderEvaluationReport {
   summary_line?: string;
   score_formula?: any;
   header_summary?: any;
-  desire_alone: { score: number; status: string; fulfilled_pct: string };
-  jv_alone: { score: number; status: string; fulfilled_pct: string };
-  combined_jv: { score: number; status: string; fulfilled_pct: string };
+  desire_alone: { score: number | null; status: string; fulfilled_pct: string };
+  jv_alone: { score: number | null; status: string; fulfilled_pct: string };
+  combined_jv: { score: number | null; status: string; fulfilled_pct: string };
   clauses_breakdown: ClauseBreakdownItem[];
+  jv_evaluation?: {
+    policyStatus: 'PERMITTED' | 'PROHIBITED' | 'NOT_SPECIFIED';
+    partnerRequested: boolean;
+    poolingPermitted: boolean;
+    status: string;
+    reason: string;
+    sourcePage?: number | null;
+    sourceQuote?: string;
+  };
+  completeness_audit?: {
+    isComplete: boolean;
+    canProduceDefinitiveVerdict: boolean;
+    verdictOverrideReason?: string;
+    missingPages?: number[];
+    unreadablePages?: number[];
+  };
+  conflict_report?: {
+    hasUnresolvedConflicts: boolean;
+    unresolvedCount: number;
+    corrigendumOverrideCount: number;
+  };
+  audit_warnings?: string[];
+  reference_hints?: any[];
+  stage_telemetry?: any;
   jv_rules_audit?: { rule: string; requirement: string; actual: string; status: string }[];
   summary_counts?: {
     total_criteria: number;
@@ -211,36 +267,9 @@ export interface TopSummaryLine {
 }
 
 function getTopSummaryItems(allCriteria: any[], submissionClauses: any[], topCard?: any): TopSummaryLine[] {
-  // If new eligibility engine provides a 3-section top card, render directly:
+  // If new eligibility engine or Vision pipeline provides a 3-section top card, render directly:
   if (topCard?.financial && topCard?.technical && topCard?.others) {
-    const toStatus = (s: string): 'PASS' | 'FAIL' | 'CANNOT CHECK' => {
-      if (s === 'Eligible') return 'PASS';
-      if (s === 'Cannot determine') return 'CANNOT CHECK';
-      return 'FAIL';
-    };
-    return [
-      {
-        id: 'financial',
-        label: 'Financial',
-        status: toStatus(topCard.financial.status),
-        reason: topCard.financial.summary_line,
-        pages: topCard.financial.page_refs || 'Document Source'
-      },
-      {
-        id: 'technical',
-        label: 'Technical',
-        status: toStatus(topCard.technical.status),
-        reason: topCard.technical.summary_line,
-        pages: topCard.technical.page_refs || 'Document Source'
-      },
-      {
-        id: 'documents',
-        label: 'Others',
-        status: toStatus(topCard.others.status),
-        reason: topCard.others.summary_line,
-        pages: topCard.others.page_refs || 'Document Source'
-      }
-    ];
+    return mapTopCardItems(topCard) as TopSummaryLine[];
   }
 
   // 1. FINANCIAL
@@ -363,12 +392,12 @@ export interface EligibilityCheckerProps {
 
 export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialTender }) => {
   const [companies, setCompanies] = useState<CompanyRecord[]>([]);
-  const [selectedJvPartnerId, setSelectedJvPartnerId] = useState<string>('comp-divija-02');
+  const [selectedJvPartnerId, setSelectedJvPartnerId] = useState<string>('');
   const [selectedCategory, setSelectedCategory] = useState<string>('RHDS');
   const [tenderFile, setTenderFile] = useState<File | null>(null);
   const [tenderTitleInput, setTenderTitleInput] = useState<string>('');
   const [analyzing, setAnalyzing] = useState<boolean>(false);
-  const [activeAnalysisOption, setActiveAnalysisOption] = useState<'desire' | 'jv' | 'combined'>('combined');
+  const [activeAnalysisOption, setActiveAnalysisOption] = useState<'desire' | 'jv' | 'combined'>('desire');
   const [report, setReport] = useState<DynamicTenderEvaluationReport | null>(null);
   const [isStoredReport, setIsStoredReport] = useState<boolean>(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
@@ -479,10 +508,14 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
       if (res.ok && data && data.status !== 'error') {
         const rep = data.evaluation_report || data.report;
         if (rep) {
+          if (data.pipeline) rep.pipeline = data.pipeline;
           if (data.top_card) rep.top_card = data.top_card;
           if (data.sections) rep.sections = data.sections;
           if (data.rendered_text) rep.rendered_text = data.rendered_text;
           if (data.verdict) rep.verdict = data.verdict;
+          if (!selectedJvPartnerId || rep?.jv_evaluation?.poolingPermitted === false) {
+            setActiveAnalysisOption('desire');
+          }
           setReport(rep);
           setIsStoredReport(false);
         } else {
@@ -525,17 +558,15 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     average_turnover: 271.94,
     net_worth: 52.62
   };
-  const jvComp = companies.find(c => c.id === selectedJvPartnerId) || companies.find(c => c.type === 'JV Partner') || {
-    id: 'comp-jv-default',
-    name: 'JV Partner',
-    type: 'JV Partner',
-    average_turnover: 0,
-    net_worth: 0
-  };
+  const jvResolution = resolveJvSelection(selectedJvPartnerId, companies, report);
+  const jvComp = jvResolution.selectedPartner;
 
   // Dynamic clause & score evaluator for each perspective (Desire alone / JV alone / Combined)
   const getPerspectiveData = () => {
     if (!report) return null;
+    if (isVisionPipelineReport(report)) {
+      return deriveVisionPerspectiveData(report, jvResolution, activeAnalysisOption);
+    }
     const rawClauses = report.clauses_breakdown || [];
 
     // Extract Header Details (10 Fields)
@@ -687,12 +718,13 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
 
     const activeEval = activeAnalysisOption === 'desire' ? desireEval : activeAnalysisOption === 'jv' ? jvEval : combinedEval;
 
-    let badge = `OPTION 3 — DESIRE + ${jvComp.name} COMBINED`;
-    let entityName = `Combined JV Consortium (Desire Energy + ${jvComp.name})`;
+    const jvDisplayName = jvComp?.name || 'No JV Partner Selected';
+    let badge = `OPTION 3 — DESIRE + ${jvDisplayName} COMBINED`;
+    let entityName = `Combined JV Consortium (Desire Energy + ${jvDisplayName})`;
     let verdict = 'Eligible Through JV';
     let recommendation = `BID (Combined Consortium achieves ${activeEval.pctStr} qualification)`;
 
-    if (activeAnalysisOption === 'desire') {
+    if (activeAnalysisOption === 'desire' || !jvComp) {
       badge = 'OPTION 1 — DESIRE ENERGY ALONE';
       entityName = 'Desire Energy Alone';
       if (activeEval.isEligible) {
@@ -706,17 +738,17 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
         recommendation = `JV MANDATORY — Desire Energy satisfies ${activeEval.pctStr} of checked criteria (gaps in technical experience or thresholds)`;
       }
     } else if (activeAnalysisOption === 'jv') {
-      badge = `OPTION 2 — ${jvComp.name.toUpperCase()} ALONE`;
-      entityName = `${jvComp.name} Alone`;
+      badge = `OPTION 2 — ${jvDisplayName.toUpperCase()} ALONE`;
+      entityName = `${jvDisplayName} Alone`;
       if (activeEval.isEligible) {
         verdict = 'Partner Fully Qualified Standalone';
-        recommendation = `PARTNER QUALIFIED STANDALONE — ${jvComp.name} satisfies 100% of criteria standalone.`;
+        recommendation = `PARTNER QUALIFIED STANDALONE — ${jvDisplayName} satisfies 100% of criteria standalone.`;
       } else if (activeEval.uncheckedCriteria.length > 0 && activeEval.passedCriteria.length === activeEval.checkedCriteria.length) {
         verdict = `Cannot determine: ${activeEval.uncheckedCriteria.length} criteria need data`;
         recommendation = `PARTNER DATA PENDING — ${activeEval.uncheckedCriteria.length} criteria need partner verification.`;
       } else {
         verdict = 'Partner Ineligible Standalone';
-        recommendation = `INSUFFICIENT STANDALONE — ${jvComp.name} satisfies ${activeEval.pctStr} standalone. Must join Desire Energy via Option 3 Consortium.`;
+        recommendation = `INSUFFICIENT STANDALONE — ${jvDisplayName} satisfies ${activeEval.pctStr} standalone. Must join Desire Energy via Option 3 Consortium.`;
       }
     } else {
       const isNewEngine = Boolean(report?.top_card || report?.rendered_text);
@@ -725,10 +757,10 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
       } else {
         if (desireEval.isEligible) {
           verdict = 'Fully Eligible Consortium (Desire Already 100% Standalone Qualified)';
-          recommendation = `BID STANDALONE OR CONSORTIUM — Desire Energy is 100% Standalone Qualified. Formed JV with ${jvComp.name} for financial pooling.`;
+          recommendation = `BID STANDALONE OR CONSORTIUM — Desire Energy is 100% Standalone Qualified. Formed JV with ${jvDisplayName} for financial pooling.`;
         } else if (activeEval.isEligible) {
           verdict = 'Fully Eligible Through JV Consortium';
-          recommendation = `BID THROUGH JV CONSORTIUM — Desire Energy + ${jvComp.name} satisfies 100% of qualification criteria.`;
+          recommendation = `BID THROUGH JV CONSORTIUM — Desire Energy + ${jvDisplayName} satisfies 100% of qualification criteria.`;
         } else if (activeEval.uncheckedCriteria.length > 0 && activeEval.passedCriteria.length === activeEval.checkedCriteria.length) {
           verdict = `Cannot determine: ${activeEval.uncheckedCriteria.length} criteria need data`;
           recommendation = `CONSORTIUM DATA PENDING — ${activeEval.uncheckedCriteria.length} criteria need verified documents. All ${activeEval.checkedCriteria.length} checked criteria passed.`;
@@ -783,128 +815,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
       return;
     }
 
-    const dateStr = new Date().toLocaleDateString('en-IN', {
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit'
-    });
-
-    const html = `
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>Tender Eligibility Report - ${fmtVal(report.tender_id, 'Evaluation')}</title>
-          <style>
-            @page { size: A4 portrait; margin: 12mm; }
-            body { font-family: 'Segoe UI', Roboto, sans-serif; color: #0f172a; background: #fff; margin: 0; padding: 0; font-size: 9.5pt; line-height: 1.4; }
-            .header { border-bottom: 3px solid #059669; padding-bottom: 8px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: flex-start; }
-            .logo { font-size: 15pt; font-weight: 800; color: #065f46; letter-spacing: 0.5px; }
-            .sub-logo { font-size: 8pt; color: #475569; font-weight: 600; font-family: monospace; }
-            .report-meta { text-align: right; font-size: 8pt; color: #475569; }
-            .summary-card { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; margin-bottom: 12px; }
-            .grid-10 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-bottom: 12px; font-size: 8pt; }
-            .hdr-item { background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; }
-            .hdr-lbl { font-size: 7pt; font-weight: bold; color: #64748b; text-transform: uppercase; display: block; }
-            .hdr-val { font-weight: bold; color: #0f172a; margin-top: 2px; }
-            table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 8pt; }
-            th { background: #0f172a; color: #f8fafc; font-family: monospace; font-size: 7.5pt; text-transform: uppercase; text-align: left; padding: 6px; }
-            td { border-bottom: 1px solid #e2e8f0; padding: 6px; vertical-align: top; }
-            tr:nth-child(even) { background: #f8fafc; }
-            .badge-match { background: #d1fae5; color: #065f46; font-weight: bold; padding: 2px 6px; border-radius: 8px; }
-            .badge-fail { background: #fee2e2; color: #991b1b; font-weight: bold; padding: 2px 6px; border-radius: 8px; }
-            .badge-missing { background: #f1f5f9; color: #475569; font-weight: bold; padding: 2px 6px; border-radius: 8px; }
-            .footer { margin-top: 20px; border-top: 1px solid #e2e8f0; padding-top: 6px; font-size: 7.5pt; color: #94a3b8; text-align: center; }
-          </style>
-        </head>
-        <body>
-          <div class="header">
-            <div>
-              <div class="logo">DESIRE ENERGY SOLUTIONS</div>
-              <div class="sub-logo">TENDER QUALIFICATION & ELIGIBILITY REPORT</div>
-            </div>
-            <div class="report-meta">
-              <div><strong>Date:</strong> ${dateStr}</div>
-              <div><strong>Perspective:</strong> ${perspective.badge}</div>
-              <div><strong>Document:</strong> ${fmtVal(report.filename, 'Tender PDF')}</div>
-            </div>
-          </div>
-
-          <div class="summary-card">
-            <h2 style="margin: 0 0 6px 0; font-size: 11pt; color: #064e3b;">${fmtVal(report.tender_title)}</h2>
-            <div style="font-size: 8.5pt;"><strong>Verdict:</strong> ${perspective.verdict} | <strong>Score:</strong> ${perspective.fulfilled_pct} (passed ${perspective.summary_counts.matched} ÷ checked ${perspective.summary_counts.checked_count})</div>
-          </div>
-
-          <div class="grid-10">
-            <div class="hdr-item"><span class="hdr-lbl">Tender Value</span><div class="hdr-val">${perspective.headerDetails.tenderValue}</div></div>
-            <div class="hdr-item"><span class="hdr-lbl">EMD Amount</span><div class="hdr-val">${perspective.headerDetails.emd}</div></div>
-            <div class="hdr-item"><span class="hdr-lbl">Tender Fee</span><div class="hdr-val">${perspective.headerDetails.fee}</div></div>
-            <div class="hdr-item"><span class="hdr-lbl">PBG / Deposit</span><div class="hdr-val">${perspective.headerDetails.pbg}</div></div>
-            <div class="hdr-item"><span class="hdr-lbl">Solvency Req.</span><div class="hdr-val">${perspective.headerDetails.solvencyRequired}</div></div>
-            <div class="hdr-item"><span class="hdr-lbl">Defect Liability</span><div class="hdr-val">${perspective.headerDetails.defectLiability}</div></div>
-            <div class="hdr-item"><span class="hdr-lbl">Completion Period</span><div class="hdr-val">${perspective.headerDetails.completionPeriod}</div></div>
-            <div class="hdr-item"><span class="hdr-lbl">O&M Period</span><div class="hdr-val">${perspective.headerDetails.omPeriod}</div></div>
-            <div class="hdr-item"><span class="hdr-lbl">Pre-Bid Date</span><div class="hdr-val">${perspective.headerDetails.preBidDate}</div></div>
-            <div class="hdr-item"><span class="hdr-lbl">Publish Date</span><div class="hdr-val">${perspective.headerDetails.publishDate}</div></div>
-          </div>
-
-          <h3 style="font-size: 9.5pt; color: #064e3b; margin: 10px 0 4px 0;">Top Summary Evaluation Card</h3>
-          <table style="margin-top: 0; width: 100%;">
-            <thead>
-              <tr>
-                <th style="width: 25%;">Category</th>
-                <th style="width: 50%;">One-Line Reason</th>
-                <th style="width: 15%;">Clause Page</th>
-                <th style="width: 10%;">Verdict</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${(perspective.topSummaryItems || []).map((item: any) => `
-                <tr>
-                  <td><strong>${item.label}</strong></td>
-                  <td>${item.reason}</td>
-                  <td><span style="font-family: monospace; font-size: 7.5pt;">${item.pages}</span></td>
-                  <td>
-                    <span class="${item.status === 'PASS' ? 'badge-match' : (item.status === 'FAIL' ? 'badge-fail' : 'badge-missing')}">
-                      ${item.status}
-                    </span>
-                  </td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-
-          <h3 style="font-size: 9.5pt; color: #064e3b; margin: 14px 0 4px 0;">Qualification Criteria (${perspective.checkedCriteria.length} Checked Rows)</h3>
-          <table>
-            <thead>
-              <tr>
-                <th>Clause & Group</th>
-                <th>Requirement & Threshold</th>
-                <th>Actual Capability</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${perspective.checkedCriteria.map((c: any) => `
-                <tr>
-                  <td><strong>${fmtVal(c.clause_no)}</strong><br/>${fmtVal(c.clause_title)}</td>
-                  <td>${fmtVal(c.tender_requirement)}</td>
-                  <td>${fmtVal(c.active_val)}</td>
-                  <td><span class="${c.active_status === 'MATCH' ? 'badge-match' : 'badge-fail'}">${c.active_status}</span></td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-
-          <div class="footer" style="margin-top: 24px; border-top: 1px solid #cbd5e1; padding-top: 8px; font-size: 8pt; color: #64748b; display: flex; justify-content: space-between; align-items: center;">
-            <span>Generated by Desire Energy AI Engine. Verified against Audited Company Master Data (CIN: <strong>U40106RJ2011PTC034878</strong>).</span>
-            <span>Report Build: <strong style="font-family: monospace; color: #0f172a;">${report?.build_info?.commit_sha || report?.build_info?.commit_hash || getBuildStamp().commit_sha}</strong> | Env: <strong style="font-family: monospace; color: #0f172a;">${report?.build_info?.vercel_env || getBuildStamp().vercel_env}</strong> | Built: <strong style="font-family: monospace; color: #0f172a;">${report?.build_info?.build_time || getBuildStamp().build_time}</strong></span>
-          </div>
-        </body>
-      </html>
-    `;
-
+    const html = buildPrintableEligibilityReportHtml(report, perspective, getBuildStamp());
     printWindow.document.write(html);
     printWindow.document.close();
   };
@@ -988,10 +899,16 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
             <GitMerge className="w-4 h-4 text-emerald-600 shrink-0" />
             <span className="text-xs text-slate-700 dark:text-slate-300 font-medium">Select JV Partner for Evaluation:</span>
             <select
+              aria-label="Select JV Partner"
               value={selectedJvPartnerId}
-              onChange={(e) => setSelectedJvPartnerId(e.target.value)}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setSelectedJvPartnerId(nextId);
+                if (!nextId) setActiveAnalysisOption('desire');
+              }}
               className="bg-slate-100 dark:bg-[#15233c] border border-slate-200 dark:border-[#263752] rounded-xl px-3 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono"
             >
+              <option value="">Select JV Partner</option>
               {companies.filter(c => c.type === 'JV Partner').map(c => (
                 <option key={c.id} value={c.id}>{c.name} (Avg ₹{c.average_turnover} Cr | Net Worth: ₹{c.net_worth} Cr)</option>
               ))}
@@ -1093,41 +1010,45 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                 </span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => setActiveAnalysisOption('jv')}
-                className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-2 transition-all shrink-0 cursor-pointer ${
-                  activeAnalysisOption === 'jv'
-                    ? 'bg-emerald-700 dark:bg-emerald-600 text-white shadow-md shadow-emerald-900/20'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                <Building2 className="w-4 h-4" />
-                <span>OPTION 2 — JV ALONE ({jvComp.name})</span>
-                <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${
-                  activeAnalysisOption === 'jv' ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
-                }`}>
-                  {perspective.tabScores.jv}
-                </span>
-              </button>
+              {jvComp && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActiveAnalysisOption('jv')}
+                    className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-2 transition-all shrink-0 cursor-pointer ${
+                      activeAnalysisOption === 'jv'
+                        ? 'bg-emerald-700 dark:bg-emerald-600 text-white shadow-md shadow-emerald-900/20'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    <Building2 className="w-4 h-4" />
+                    <span>OPTION 2 — JV ALONE ({jvComp.name})</span>
+                    <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${
+                      activeAnalysisOption === 'jv' ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
+                    }`}>
+                      {perspective.tabScores.jv}
+                    </span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => setActiveAnalysisOption('combined')}
-                className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-2 transition-all shrink-0 cursor-pointer ${
-                  activeAnalysisOption === 'combined'
-                    ? 'bg-emerald-700 dark:bg-emerald-600 text-white shadow-md shadow-emerald-900/20'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                <GitMerge className="w-4 h-4" />
-                <span>OPTION 3 — DESIRE + {jvComp.name} COMBINED</span>
-                <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${
-                  activeAnalysisOption === 'combined' ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
-                }`}>
-                  {perspective.tabScores.combined}
-                </span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveAnalysisOption('combined')}
+                    className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center space-x-2 transition-all shrink-0 cursor-pointer ${
+                      activeAnalysisOption === 'combined'
+                        ? 'bg-emerald-700 dark:bg-emerald-600 text-white shadow-md shadow-emerald-900/20'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    <GitMerge className="w-4 h-4" />
+                    <span>OPTION 3 — DESIRE + {jvComp.name} COMBINED</span>
+                    <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${
+                      activeAnalysisOption === 'combined' ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
+                    }`}>
+                      {perspective.tabScores.combined}
+                    </span>
+                  </button>
+                </>
+              )}
             </div>
 
             {/* Download Report Button */}
@@ -1157,7 +1078,17 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                 }`}>
                   {perspective.verdict}
                 </span>
-                {!perspective.isNewEngine && (
+                {(perspective as any).isVisionReport && (
+                  <>
+                    <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-indigo-100 text-indigo-900 dark:bg-indigo-950 dark:text-indigo-200 border border-indigo-300 dark:border-indigo-800">
+                      Corporate Qualification: {(perspective as any).corporateQualificationStatus}
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-cyan-100 text-cyan-900 dark:bg-cyan-950 dark:text-cyan-200 border border-cyan-300 dark:border-cyan-800">
+                      Proposal Readiness: {(perspective as any).proposalReadinessStatus}
+                    </span>
+                  </>
+                )}
+                {!perspective.isNewEngine && !(perspective as any).isVisionReport && (
                   <span className="text-xs font-mono text-emerald-700 dark:text-emerald-400 font-bold">
                     Score: {perspective.fulfilled_pct} ({perspective.summary_counts.matched} passed ÷ {perspective.summary_counts.checked_count} checked)
                   </span>
@@ -1165,6 +1096,11 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
               </div>
               <h2 className="text-lg font-bold text-slate-900 dark:text-white">{fmtVal(report.tender_title)}</h2>
               <p className="text-xs text-slate-600 dark:text-slate-300 max-w-3xl leading-relaxed font-medium">{perspective.executive_summary}</p>
+              {(perspective as any).isVisionReport && (perspective as any).jvResolution?.policyNotice && (
+                <p className="text-[11px] font-mono text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800/80 px-2.5 py-1 rounded-lg inline-block">
+                  JV Policy ({(perspective as any).jvResolution.policyStatus}): {(perspective as any).jvResolution.policyNotice}
+                </p>
+              )}
             </div>
 
             <div className="p-4 rounded-xl bg-slate-50 dark:bg-[#15233c] border border-slate-200 dark:border-[#263752] shrink-0 text-center space-y-1">
@@ -1238,9 +1174,41 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
               </span>
             </div>
             <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              Scoring Rule: Score = passed ({perspective.summary_counts.matched}) ÷ checked ({perspective.summary_counts.checked_count})
+              {(perspective as any).isVisionReport
+                ? `Deterministic Evaluation: ${perspective.summary_counts.matched} PASS / ${perspective.summary_counts.not_eligible} FAIL / ${perspective.summary_counts.data_missing} CANNOT CHECK`
+                : `Scoring Rule: Score = passed (${perspective.summary_counts.matched}) ÷ checked (${perspective.summary_counts.checked_count})`}
             </div>
           </div>
+
+          {/* VISION EXTRACTION WARNINGS / INCOMPLETE EXTRACTION / UNRESOLVED CONFLICTS */}
+          {(perspective as any).isVisionReport &&
+            ((perspective as any).auditWarnings?.length > 0 ||
+              (perspective as any).completenessBlocked ||
+              (perspective as any).hasUnresolvedConflicts) && (
+            <div className="glass-card p-5 rounded-2xl border-2 border-amber-400 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/40 space-y-2">
+              <div className="flex items-center space-x-2 text-amber-950 dark:text-amber-200 font-bold text-xs font-mono uppercase tracking-wider">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>Extraction Completeness, Verification & Conflict Notices</span>
+              </div>
+              {(perspective as any).missingPages?.length > 0 && (
+                <p className="text-xs font-mono text-amber-900 dark:text-amber-200">
+                  Missing / Unprocessed Pages: {(perspective as any).missingPages.join(', ')}
+                </p>
+              )}
+              {(perspective as any).unreadablePages?.length > 0 && (
+                <p className="text-xs font-mono text-amber-900 dark:text-amber-200">
+                  Unreadable Pages: {(perspective as any).unreadablePages.join(', ')}
+                </p>
+              )}
+              {(perspective as any).auditWarnings?.length > 0 && (
+                <ul className="list-disc pl-5 space-y-1 text-xs text-amber-950 dark:text-amber-100">
+                  {(perspective as any).auditWarnings.map((w: string, i: number) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
           {/* Directive 5: TOP SUMMARY CARD (financial, technical, registration and licences, JV rule, documents) */}
           <div className="glass-card p-6 rounded-2xl border-2 border-emerald-500/30 bg-white dark:bg-[#0b1426] shadow-md space-y-4">
@@ -1343,7 +1311,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
             </div>
           )}
 
-          {/* 4.b QUALIFICATION CRITERIA (CHECKED & SCORED ROWS IN STRICT 5-GROUP ORDER) */}
+          {/* 4.b QUALIFICATION CRITERIA (FINANCIAL -> TECHNICAL -> OTHERS OR LEGACY 5-GROUP) */}
           <div className="glass-card p-6 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-4 bg-white dark:bg-[#0b1426]">
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
               <div className="flex items-center space-x-2">
@@ -1351,12 +1319,16 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                   (b) Qualification Criteria ({perspective.checkedCriteria.length} Evaluated Rows)
                 </h3>
-                <span className="px-2.5 py-0.5 rounded text-[10px] font-mono bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 font-bold">
-                  SCORE: {perspective.fulfilled_pct}
-                </span>
+                {!(perspective as any).isVisionReport && (
+                  <span className="px-2.5 py-0.5 rounded text-[10px] font-mono bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800 font-bold">
+                    SCORE: {perspective.fulfilled_pct}
+                  </span>
+                )}
               </div>
               <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                Order: Registration → JV Rule → Financial → Technical → Certificate Rules
+                {(perspective as any).isVisionReport
+                  ? 'Order: Financial → Technical → Others'
+                  : 'Order: Registration → JV Rule → Financial → Technical → Certificate Rules'}
               </span>
             </div>
 
@@ -1365,10 +1337,14 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-[#263752] text-slate-700 dark:text-teal-300 font-medium font-mono text-[10px] uppercase tracking-wider bg-slate-100 dark:bg-[#111c33]">
                     <th className="p-3">Clause & Category</th>
-                    <th className="p-3">Requirement & Threshold (% of BoQ)</th>
-                    {activeAnalysisOption === 'desire' && <th className="p-3 text-emerald-800 dark:text-emerald-400 font-bold">Desire Energy Actual</th>}
-                    {activeAnalysisOption === 'jv' && <th className="p-3 text-purple-800 dark:text-purple-400 font-bold">{jvComp.name} Actual</th>}
-                    {activeAnalysisOption === 'combined' && (
+                    <th className="p-3">Requirement & Threshold</th>
+                    {(activeAnalysisOption === 'desire' || (perspective as any).isVisionReport) && (
+                      <th className="p-3 text-emerald-800 dark:text-emerald-400 font-bold">Desire Energy &amp; Evidence</th>
+                    )}
+                    {!(perspective as any).isVisionReport && activeAnalysisOption === 'jv' && (
+                      <th className="p-3 text-purple-800 dark:text-purple-400 font-bold">{jvComp?.name || 'JV Partner'} Actual</th>
+                    )}
+                    {!(perspective as any).isVisionReport && activeAnalysisOption === 'combined' && (
                       <>
                         <th className="p-3 text-emerald-800 dark:text-emerald-400 font-bold">Desire Energy</th>
                         <th className="p-3 text-purple-800 dark:text-purple-400 font-bold">JV Partner</th>
@@ -1376,19 +1352,26 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                       </>
                     )}
                     <th className="p-3">Status</th>
-                    <th className="p-3">Gap & Notes</th>
+                    <th className="p-3">Explanation & Notes</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {perspective.checkedCriteria.map((item: any, idx: number) => {
-                    const statusVal = item.active_status;
+                    const isVis = Boolean((perspective as any).isVisionReport);
+                    const statusVal = isVis ? (item.evaluation_status || 'CANNOT CHECK') : item.active_status;
                     const grp = getCriterionGroup(item);
+                    const evidenceRefs = Array.isArray(item.company_evidence_refs) ? item.company_evidence_refs : [];
                     return (
                       <tr key={idx} className="hover:bg-slate-50/80 dark:hover:bg-slate-850/50 transition-colors">
                         <td className="p-3">
-                          <span className="font-mono text-[10px] text-emerald-700 dark:text-emerald-400 font-semibold block">{fmtVal(item.clause_no)} ({fmtVal(item.page_ref)})</span>
+                          <span className="font-mono text-[10px] text-emerald-700 dark:text-emerald-400 font-semibold block">
+                            {item.criterion_id ? `[${item.criterion_id}] ` : ''}{fmtVal(item.clause_no)} ({fmtVal(item.page_ref)})
+                          </span>
                           <span className="font-semibold text-slate-900 dark:text-white block">{fmtVal(item.clause_title)}</span>
-                          <span className="text-[9px] font-mono text-slate-400 uppercase tracking-tight block mt-0.5">{grp.groupName}</span>
+                          <span className="text-[9px] font-mono text-slate-400 uppercase tracking-tight block mt-0.5">
+                            {isVis ? fmtVal(item.requirement_type, 'Others') : grp.groupName}
+                            {isVis && item.verification_status ? ` • ${item.verification_status}` : ''}
+                          </span>
                         </td>
                         <td className="p-3 text-slate-600 dark:text-slate-300">
                           <div>{fmtVal(item.tender_requirement)}</div>
@@ -1397,10 +1380,30 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                               Threshold: {fmtVal(item.required_value)}
                             </div>
                           )}
+                          {isVis && item.extracted_value !== null && item.extracted_value !== undefined && (
+                            <div className="font-mono text-[10px] text-slate-500 mt-0.5">
+                              Extracted: {String(item.extracted_value)}{item.extracted_unit ? ` ${item.extracted_unit}` : ''}
+                            </div>
+                          )}
                         </td>
-                        {activeAnalysisOption === 'desire' && <td className="p-3 text-emerald-800 dark:text-emerald-300 font-mono font-medium">{fmtVal(item.active_val)}</td>}
-                        {activeAnalysisOption === 'jv' && <td className="p-3 text-purple-800 dark:text-purple-300 font-mono font-medium">{fmtVal(item.active_val)}</td>}
-                        {activeAnalysisOption === 'combined' && (
+                        {(activeAnalysisOption === 'desire' || isVis) && (
+                          <td className="p-3 text-emerald-800 dark:text-emerald-300 font-mono font-medium">
+                            <div>{fmtVal(item.active_val)}</div>
+                            {evidenceRefs.length > 0 && (
+                              <ul className="mt-1 space-y-0.5 text-[10px] text-slate-600 dark:text-slate-300 font-sans">
+                                {evidenceRefs.map((r: any, rIdx: number) => (
+                                  <li key={rIdx}>
+                                    <span className="font-mono font-semibold">{r.sourceDocument}</span> [{r.sourcePageOrRef}] — {r.verificationStatus}
+                                    {r.validUpto ? ` (Valid: ${r.validUpto})` : ''}
+                                    {r.isExpired ? ' [EXPIRED]' : ''}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </td>
+                        )}
+                        {!isVis && activeAnalysisOption === 'jv' && <td className="p-3 text-purple-800 dark:text-purple-300 font-mono font-medium">{fmtVal(item.active_val)}</td>}
+                        {!isVis && activeAnalysisOption === 'combined' && (
                           <>
                             <td className="p-3 text-emerald-800 dark:text-emerald-300 font-mono">{fmtVal(item.desire_value)}</td>
                             <td className="p-3 text-purple-800 dark:text-purple-300 font-mono">{fmtVal(item.jv_value)}</td>
@@ -1410,16 +1413,24 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                         <td className="p-3">
                           <span
                             className={`inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold ${
-                              statusVal === 'MATCH'
+                              statusVal === 'MATCH' || statusVal === 'PASS'
                                 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800'
-                                : 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 border border-rose-300 dark:border-rose-800'
+                                : statusVal === 'INFO'
+                                  ? 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-slate-300 dark:border-slate-700'
+                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 border border-rose-300 dark:border-rose-800'
                             }`}
                           >
-                            {statusVal === 'MATCH' ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> : <XCircle className="w-3.5 h-3.5 text-rose-600" />}
-                            <span>{statusVal === 'MATCH' ? 'MATCH (100%)' : 'NOT MATCHING'}</span>
+                            {statusVal === 'MATCH' || statusVal === 'PASS' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : statusVal === 'INFO' ? (
+                              <Info className="w-3.5 h-3.5 text-slate-500" />
+                            ) : (
+                              <XCircle className="w-3.5 h-3.5 text-rose-600" />
+                            )}
+                            <span>{isVis ? statusVal : (statusVal === 'MATCH' ? 'MATCH (100%)' : 'NOT MATCHING')}</span>
                           </span>
                         </td>
-                        <td className="p-3 text-slate-700 dark:text-slate-300 font-medium text-[11px]">{fmtVal(item.gap_notes, 'None')}</td>
+                        <td className="p-3 text-slate-700 dark:text-slate-300 font-medium text-[11px]">{fmtVal(item.explanation || item.gap_notes, 'None')}</td>
                       </tr>
                     );
                   })}
@@ -1468,7 +1479,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                         <td className="p-2.5">
                           <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-200 text-amber-900 border border-amber-300">
                             <HelpCircle className="w-3.5 h-3.5 text-amber-700" />
-                            <span>CANNOT BE CHECKED</span>
+                            <span>{(perspective as any).isVisionReport ? 'CANNOT CHECK' : 'CANNOT BE CHECKED'}</span>
                           </span>
                         </td>
                         <td className="p-2.5 text-slate-600 dark:text-slate-400 font-mono text-[11px]">
@@ -1578,6 +1589,30 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
               </div>
             )}
           </div>
+
+          {/* HISTORICAL REFERENCE CONTEXT (NON-EVALUATIVE ONLY) */}
+          {(perspective as any).isVisionReport && (perspective as any).referenceHints?.length > 0 && (
+            <div className="glass-card p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0e1930] space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
+                <span className="text-xs font-mono font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider">
+                  Historical Tender Reference Hints ({(perspective as any).referenceHints.length})
+                </span>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold">
+                  NON-EVALUATIVE REFERENCE ONLY (DOES NOT GRANT PASS)
+                </span>
+              </div>
+              <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
+                {(perspective as any).referenceHints.map((h: any, idx: number) => (
+                  <li key={idx} className="font-mono text-[11px]">
+                    <strong>[{h.sourceDataset}]</strong> {h.title}
+                    {h.state ? ` • State: ${h.state}` : ''}
+                    {h.valueCr !== null && h.valueCr !== undefined ? ` • Value: ₹${h.valueCr} Cr` : ''}
+                    {' — '}{h.advisoryNote}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {/* 5. REPORT BUILD AUDIT & COMPANY REGISTRATION FOOTER */}
           <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0c1629] flex flex-col sm:flex-row sm:items-center justify-between text-xs text-slate-500 dark:text-slate-400 gap-3 font-mono">

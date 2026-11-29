@@ -9,6 +9,8 @@
 import { COSTING_CONFIG } from './costingConfig';
 import { fullSha1, normText, normUnit } from './normalize';
 import type { CostingItemFingerprint } from './itemFingerprint';
+import { evaluateLegacyGeminiBillingGate } from '../new-eligibility/billingSafeguards';
+import { ELIGIBILITY_CONFIG } from '../eligibility.config';
 
 // In-memory cache for the process run
 const memoryFingerprintCache = new Map<string, CostingItemFingerprint>();
@@ -69,6 +71,16 @@ export async function extractAiFingerprint(
   if (!COSTING_CONFIG.costingAiEnabled) return null;
   const key = apiKey || process.env.GEMINI_API_KEY;
   if (!key) return null;
+
+  const billingCheck = evaluateLegacyGeminiBillingGate({
+    apiKeyPresent: Boolean(key.trim()),
+    modelName: COSTING_CONFIG.aiModel,
+    developerApiProjectTier: ELIGIBILITY_CONFIG.models.developerApiProjectTierDefault,
+  });
+  if (!billingCheck.permitted) {
+    console.warn(`[COSTING_AI_BILLING_BLOCKED] ${billingCheck.reason || 'Blocked in non-Production runtime.'}`);
+    return null;
+  }
 
   const cacheKey = getFingerprintCacheKey(input);
   if (memoryFingerprintCache.has(cacheKey)) {
@@ -171,6 +183,16 @@ export async function judgeCandidateEquivalence(
   if (!COSTING_CONFIG.costingAiEnabled || candidates.length === 0) return null;
   const key = apiKey || process.env.GEMINI_API_KEY;
   if (!key) return null;
+
+  const billingCheck = evaluateLegacyGeminiBillingGate({
+    apiKeyPresent: Boolean(key.trim()),
+    modelName: COSTING_CONFIG.aiModel,
+    developerApiProjectTier: ELIGIBILITY_CONFIG.models.developerApiProjectTierDefault,
+  });
+  if (!billingCheck.permitted) {
+    console.warn(`[COSTING_AI_BILLING_BLOCKED] ${billingCheck.reason || 'Blocked in non-Production runtime.'}`);
+    return null;
+  }
 
   const judgeKey = fullSha1(
     [

@@ -1,4 +1,6 @@
-import { supabase } from './supabase';
+import { auditDatabaseEnvironment } from './new-eligibility/databaseEnvironmentGuard';
+import { BillingPolicyViolationError, evaluateLegacyGeminiBillingGate } from './new-eligibility/billingSafeguards';
+import { ELIGIBILITY_CONFIG } from './eligibility.config';
 
 export interface TextChunk {
   chunk_index: number;
@@ -88,6 +90,16 @@ export function splitText(
  * Call Gemini Embedding API for text vector generation (768 dimensions)
  */
 export async function embedText(text: string, apiKey: string): Promise<number[]> {
+  const billingCheck = evaluateLegacyGeminiBillingGate({
+    apiKeyPresent: Boolean(apiKey && apiKey.trim()),
+    modelName: 'gemini-embedding-001',
+    developerApiProjectTier: ELIGIBILITY_CONFIG.models.developerApiProjectTierDefault,
+  });
+  if (!billingCheck.permitted) {
+    throw new BillingPolicyViolationError(
+      `[BILLING_SAFEGUARD_BLOCKED] ${billingCheck.reason || 'Gemini embedding call blocked by billing safeguard policy.'}`
+    );
+  }
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key=${apiKey}`;
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -116,6 +128,16 @@ export async function embedText(text: string, apiKey: string): Promise<number[]>
  */
 export async function batchEmbedTexts(texts: string[], apiKey: string): Promise<number[][]> {
   if (texts.length === 0) return [];
+  const billingCheck = evaluateLegacyGeminiBillingGate({
+    apiKeyPresent: Boolean(apiKey && apiKey.trim()),
+    modelName: 'gemini-embedding-001',
+    developerApiProjectTier: ELIGIBILITY_CONFIG.models.developerApiProjectTierDefault,
+  });
+  if (!billingCheck.permitted) {
+    throw new BillingPolicyViolationError(
+      `[BILLING_SAFEGUARD_BLOCKED] ${billingCheck.reason || 'Gemini batch embedding call blocked by billing safeguard policy.'}`
+    );
+  }
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents?key=${apiKey}`;
   const requests = texts.map(t => ({
     model: 'models/gemini-embedding-001',
@@ -212,11 +234,12 @@ export async function retrieveRAGContextForTender(
     ];
 
     try {
-      // Query pgvector RPC for semantic similarity matches across stored chunks
-      const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://udwjptggvaavoemuvjbm.supabase.co';
+      // Query pgvector RPC only when the database environment guard explicitly permits non-Production writes/access
+      const dbAudit = auditDatabaseEnvironment();
+      const supabaseUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
       const supabaseKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-      if (!supabaseKey) {
-        throw new Error('SUPABASE_SERVICE_ROLE_KEY is missing in environment variables for RAG vector search.');
+      if (!dbAudit.writePermitted || !supabaseUrl || !supabaseKey) {
+        throw new Error(`Vector DB blocked or unconfigured (${dbAudit.persistenceMode}): ${dbAudit.reason}`);
       }
 
       if (supabaseUrl && supabaseKey) {
@@ -298,14 +321,12 @@ export async function ingestDocumentInBackground(
   apiKey: string
 ): Promise<{ success: boolean; count: number }> {
   try {
-    const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://udwjptggvaavoemuvjbm.supabase.co';
+    const dbAudit = auditDatabaseEnvironment();
+    const supabaseUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
     const supabaseKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 
-    if (!supabaseKey) {
-      throw new Error('SUPABASE_SERVICE_ROLE_KEY is missing in environment variables for RAG ingestion.');
-    }
-    if (!supabaseUrl || !apiKey) {
-      console.warn('[BACKGROUND_RAG_INGESTION] Missing credentials, skipping background vector indexing.');
+    if (!dbAudit.writePermitted || !supabaseUrl || !supabaseKey) {
+      console.warn(`[BACKGROUND_RAG_INGESTION] Skipping background vector indexing (${dbAudit.persistenceMode}): ${dbAudit.reason}`);
       return { success: false, count: 0 };
     }
 

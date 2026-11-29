@@ -1,0 +1,498 @@
+/**
+ * Resumable Extraction Checkpoint Manager & Coverage Gate
+ *
+ * Condition 5 Guarantees:
+ *  1. Preserves completed batches in memory or atomic JSON checkpoint files
+ *     (and defines a clean ExtractionCheckpointStore contract for future Inngest/DB integration).
+ *  2. Tracks pending, failed, and bisection-needed batches plus per-page dispositions.
+ *  3. Supports idempotent resumption without duplicate extraction of already-completed batches.
+ *  4. Strictly returns INCOMPLETE_EXTRACTION whenever ANY required page or batch remains
+ *     unprocessed, failed, or unreadable — never permitting a false ELIGIBLE verdict.
+ */
+
+import * as fs from 'fs';
+import * as path from 'path';
+import type { PageDisposition } from './dbTypes';
+import type { AdaptiveBatchSpec } from './pdfPageTriage';
+
+export type CheckpointBatchStatus = 'PENDING' | 'COMPLETED' | 'FAILED' | 'NEEDS_BISECTION';
+
+export interface CheckpointBatchRecord {
+  batchIndex: number;
+  pageNumbers: number[];
+  startPage: number;
+  endPage: number;
+  overlapPages: number[];
+  priority: 'CRITICAL' | 'UNCERTAIN' | 'STANDARD';
+  status: CheckpointBatchStatus;
+  attemptCount: number;
+  modelUsed?: string | null;
+  completedAt?: string | null;
+  lastError?: string | null;
+  clausesCount: number;
+  tablesCount: number;
+}
+
+export interface ExtractionCheckpointState {
+  jobId: string;
+  documentSha256: string;
+  filename: string;
+  totalPages: number;
+  pageDispositions: Record<number, PageDisposition>;
+  batches: CheckpointBatchRecord[];
+  extractedClauses: Array<Record<string, any>>;
+  extractedTables: Array<Record<string, any>>;
+  extractedAnchors: Array<Record<string, any>>;
+  ocrFallbackPages: number[];
+  totalPromptTokens: number;
+  totalOutputTokens: number;
+  totalThinkingTokens: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BatchCompletionOutput {
+  modelUsed?: string;
+  pagesProcessed?: Array<{
+    page_number: number;
+    is_scanned_or_degraded?: boolean;
+    has_tables?: boolean;
+    has_qualification_criteria?: boolean;
+  }>;
+  clauses?: Array<Record<string, any>>;
+  tables?: Array<Record<string, any>>;
+  anchors?: Array<Record<string, any>>;
+  promptTokens?: number;
+  outputTokens?: number;
+  thinkingTokens?: number;
+}
+
+export interface CheckpointCoverageReport {
+  isComplete: boolean;
+  verdictStatus: 'READY_FOR_EVALUATION' | 'INCOMPLETE_EXTRACTION';
+  totalPages: number;
+  terminalPagesCount: number;
+  unprocessedPages: number[];
+  failedOrUnreadablePages: number[];
+  totalBatches: number;
+  completedBatches: number;
+  pendingBatches: number[];
+  failedBatches: number[];
+  reason: string;
+}
+
+/**
+ * Storage contract for extraction checkpoints.
+ *
+ * IMPORTANT SERVERLESS BOUNDARY NOTE:
+ *  - `InMemoryCheckpointStore` and `FileCheckpointStore` are strictly for offline tests,
+ *    local development, CLI resumption, and single-request synchronous checkpoints.
+ *  - Local filesystem storage is ephemeral across Vercel serverless invocations and MUST
+ *    NOT be assumed durable across separate HTTP requests in production/preview serverless.
+ *  - Durable cross-invocation checkpointing requires injecting a separately authorized
+ *    remote `ExtractionCheckpointStore` backend (do NOT connect to Production Supabase
+ *    or run migrations without explicit user authorization).
+ */
+export interface ExtractionCheckpointStore {
+  load(jobId: string): Promise<ExtractionCheckpointState | null>;
+  save(state: ExtractionCheckpointState): Promise<void>;
+  findByDocumentHash(documentSha256: string): Promise<ExtractionCheckpointState | null>;
+}
+
+/**
+ * In-memory checkpoint store for unit verification and single-request synchronous runs.
+ * Ephemeral across Vercel serverless invocations.
+ */
+export class InMemoryCheckpointStore implements ExtractionCheckpointStore {
+  private byJobId = new Map<string, ExtractionCheckpointState>();
+  private jobIdByHash = new Map<string, string>();
+
+  async load(jobId: string): Promise<ExtractionCheckpointState | null> {
+    const state = this.byJobId.get(jobId);
+    return state ? JSON.parse(JSON.stringify(state)) : null;
+  }
+
+  async save(state: ExtractionCheckpointState): Promise<void> {
+    const copy: ExtractionCheckpointState = JSON.parse(JSON.stringify(state));
+    this.byJobId.set(state.jobId, copy);
+    this.jobIdByHash.set(state.documentSha256, state.jobId);
+  }
+
+  async findByDocumentHash(documentSha256: string): Promise<ExtractionCheckpointState | null> {
+    const jobId = this.jobIdByHash.get(documentSha256);
+    if (!jobId) return null;
+    return this.load(jobId);
+  }
+}
+
+/**
+ * Atomic file-backed JSON checkpoint store for resumable local/CLI extraction runs and tests.
+ * NOT durable across ephemeral Vercel serverless invocations.
+ */
+export class FileCheckpointStore implements ExtractionCheckpointStore {
+  private readonly dirPath: string;
+
+  constructor(directoryPath: string) {
+    this.dirPath = directoryPath;
+  }
+
+  private filePathForJob(jobId: string): string {
+    const safe = jobId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    return path.join(this.dirPath, `${safe}.checkpoint.json`);
+  }
+
+  async load(jobId: string): Promise<ExtractionCheckpointState | null> {
+    const fp = this.filePathForJob(jobId);
+    if (!fs.existsSync(fp)) return null;
+    const raw = fs.readFileSync(fp, 'utf8');
+    return JSON.parse(raw) as ExtractionCheckpointState;
+  }
+
+  async save(state: ExtractionCheckpointState): Promise<void> {
+    fs.mkdirSync(this.dirPath, { recursive: true });
+    const fp = this.filePathForJob(state.jobId);
+    const tmpFp = `${fp}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpFp, JSON.stringify(state, null, 2), 'utf8');
+    fs.renameSync(tmpFp, fp);
+  }
+
+  async findByDocumentHash(documentSha256: string): Promise<ExtractionCheckpointState | null> {
+    if (!fs.existsSync(this.dirPath)) return null;
+    const files = fs.readdirSync(this.dirPath).filter(f => f.endsWith('.checkpoint.json'));
+    let latest: ExtractionCheckpointState | null = null;
+    for (const f of files) {
+      try {
+        const state = JSON.parse(fs.readFileSync(path.join(this.dirPath, f), 'utf8')) as ExtractionCheckpointState;
+        if (state.documentSha256 === documentSha256) {
+          if (!latest || state.updatedAt > latest.updatedAt) {
+            latest = state;
+          }
+        }
+      } catch {
+        // Ignore corrupt partial files
+      }
+    }
+    return latest;
+  }
+}
+
+/**
+ * Initializes checkpoint state with every page 1..N marked PENDING and all batches PENDING.
+ */
+export function createInitialCheckpointState(params: {
+  jobId: string;
+  documentSha256: string;
+  filename: string;
+  totalPages: number;
+  batches: AdaptiveBatchSpec[];
+}): ExtractionCheckpointState {
+  const now = new Date().toISOString();
+  const pageDispositions: Record<number, PageDisposition> = {};
+  for (let p = 1; p <= params.totalPages; p++) {
+    pageDispositions[p] = 'PENDING';
+  }
+
+  const batchRecords: CheckpointBatchRecord[] = params.batches.map(b => ({
+    batchIndex: b.batchIndex,
+    pageNumbers: [...b.pageNumbers],
+    startPage: b.startPage,
+    endPage: b.endPage,
+    overlapPages: [...b.overlapPages],
+    priority: b.priority,
+    status: 'PENDING',
+    attemptCount: 0,
+    modelUsed: null,
+    completedAt: null,
+    lastError: null,
+    clausesCount: 0,
+    tablesCount: 0
+  }));
+
+  return {
+    jobId: params.jobId,
+    documentSha256: params.documentSha256,
+    filename: params.filename,
+    totalPages: params.totalPages,
+    pageDispositions,
+    batches: batchRecords,
+    extractedClauses: [],
+    extractedTables: [],
+    extractedAnchors: [],
+    ocrFallbackPages: [],
+    totalPromptTokens: 0,
+    totalOutputTokens: 0,
+    totalThinkingTokens: 0,
+    createdAt: now,
+    updatedAt: now
+  };
+}
+
+/**
+ * Idempotently records a completed batch. Re-running on an already-COMPLETED batch
+ * is a strict no-op to prevent duplicate clauses, tables, or token double-counting on resume.
+ */
+export function recordBatchSuccess(
+  state: ExtractionCheckpointState,
+  batchIndex: number,
+  output: BatchCompletionOutput
+): ExtractionCheckpointState {
+  const target = state.batches.find(b => b.batchIndex === batchIndex);
+  if (!target) {
+    throw new Error(`[CHECKPOINT] Unknown batchIndex ${batchIndex}`);
+  }
+  if (target.status === 'COMPLETED') {
+    return state; // Strict idempotency on resume
+  }
+
+  const now = new Date().toISOString();
+  const newClauses: Array<Record<string, any>> = (output.clauses || []).map(c => ({ ...c, _batchIndex: batchIndex }));
+  const newTables: Array<Record<string, any>> = (output.tables || []).map(t => ({ ...t, _batchIndex: batchIndex }));
+  const newAnchors: Array<Record<string, any>> = (output.anchors || []).map(a => ({ ...a, _batchIndex: batchIndex }));
+
+  const nextDispositions: Record<number, PageDisposition> = { ...state.pageDispositions };
+  const ocrSet = new Set<number>(state.ocrFallbackPages);
+  const processedMap = new Map((output.pagesProcessed || []).map(p => [p.page_number, p]));
+
+  for (const pageNum of target.pageNumbers) {
+    const info = processedMap.get(pageNum);
+    const existing = nextDispositions[pageNum];
+    const hasClausesOnPage = newClauses.some(c => Number(c.source_page) === pageNum);
+    const hasTablesOnPage = newTables.some(
+      t => Number(t.start_page) <= pageNum && Number(t.end_page) >= pageNum
+    );
+
+    if (info?.is_scanned_or_degraded) {
+      ocrSet.add(pageNum);
+      if (existing !== 'RELEVANT') {
+        nextDispositions[pageNum] = hasClausesOnPage || hasTablesOnPage ? 'NEEDS_REVIEW' : 'UNREADABLE';
+      }
+    } else if (hasClausesOnPage || hasTablesOnPage || info?.has_qualification_criteria || info?.has_tables) {
+      nextDispositions[pageNum] = 'RELEVANT';
+    } else if (existing !== 'RELEVANT' && existing !== 'NEEDS_REVIEW') {
+      nextDispositions[pageNum] = 'REVIEWED_NO_CRITERIA';
+    }
+  }
+
+  const nextBatches = state.batches.map(b =>
+    b.batchIndex === batchIndex
+      ? {
+          ...b,
+          status: 'COMPLETED' as const,
+          attemptCount: b.attemptCount + 1,
+          modelUsed: output.modelUsed || b.modelUsed || null,
+          completedAt: now,
+          lastError: null,
+          clausesCount: newClauses.length,
+          tablesCount: newTables.length
+        }
+      : b
+  );
+
+  return {
+    ...state,
+    pageDispositions: nextDispositions,
+    batches: nextBatches,
+    extractedClauses: [...state.extractedClauses, ...newClauses],
+    extractedTables: [...state.extractedTables, ...newTables],
+    extractedAnchors: [...state.extractedAnchors, ...newAnchors],
+    ocrFallbackPages: Array.from(ocrSet).sort((a, b) => a - b),
+    totalPromptTokens: state.totalPromptTokens + (output.promptTokens || 0),
+    totalOutputTokens: state.totalOutputTokens + (output.outputTokens || 0),
+    totalThinkingTokens: state.totalThinkingTokens + (output.thinkingTokens || 0),
+    updatedAt: now
+  };
+}
+
+/**
+ * Records a batch failure or MAX_TOKENS truncation requiring bisection.
+ */
+export function recordBatchFailure(
+  state: ExtractionCheckpointState,
+  batchIndex: number,
+  errorMessage: string,
+  markNeedsBisection: boolean = false
+): ExtractionCheckpointState {
+  const target = state.batches.find(b => b.batchIndex === batchIndex);
+  if (!target) {
+    throw new Error(`[CHECKPOINT] Unknown batchIndex ${batchIndex}`);
+  }
+  if (target.status === 'COMPLETED') {
+    return state;
+  }
+
+  const nextDispositions: Record<number, PageDisposition> = { ...state.pageDispositions };
+  for (const pg of target.pageNumbers) {
+    if (nextDispositions[pg] === 'PENDING' || nextDispositions[pg] === 'PROCESSING') {
+      nextDispositions[pg] = 'FAILED';
+    }
+  }
+
+  const nextBatches = state.batches.map(b =>
+    b.batchIndex === batchIndex
+      ? {
+          ...b,
+          status: (markNeedsBisection ? 'NEEDS_BISECTION' : 'FAILED') as CheckpointBatchStatus,
+          attemptCount: b.attemptCount + 1,
+          lastError: errorMessage
+        }
+      : b
+  );
+
+  return {
+    ...state,
+    pageDispositions: nextDispositions,
+    batches: nextBatches,
+    updatedAt: new Date().toISOString()
+  };
+}
+
+/**
+ * Splits an overflowing batch (e.g. due to MAX_TOKENS on a dense table) into two smaller
+ * sub-batches while keeping all already-completed batches and their outputs intact.
+ */
+export function bisectBatchInCheckpoint(
+  state: ExtractionCheckpointState,
+  batchIndex: number
+): ExtractionCheckpointState {
+  const target = state.batches.find(b => b.batchIndex === batchIndex);
+  if (!target) {
+    throw new Error(`[CHECKPOINT] Unknown batchIndex ${batchIndex}`);
+  }
+  if (target.status === 'COMPLETED') {
+    return state;
+  }
+  if (target.pageNumbers.length <= 1) {
+    return recordBatchFailure(
+      state,
+      batchIndex,
+      `Single-page batch [p.${target.startPage}] cannot be bisected further`,
+      false
+    );
+  }
+
+  const mid = Math.ceil(target.pageNumbers.length / 2);
+  const leftPages = target.pageNumbers.slice(0, mid);
+  const rightPages = target.pageNumbers.slice(mid);
+  const maxIdx = state.batches.reduce((m, b) => Math.max(m, b.batchIndex), -1);
+
+  const leftBatch: CheckpointBatchRecord = {
+    batchIndex: maxIdx + 1,
+    pageNumbers: leftPages,
+    startPage: leftPages[0],
+    endPage: leftPages[leftPages.length - 1],
+    overlapPages: target.overlapPages.filter(p => leftPages.includes(p)),
+    priority: target.priority,
+    status: 'PENDING',
+    attemptCount: 0,
+    modelUsed: null,
+    completedAt: null,
+    lastError: null,
+    clausesCount: 0,
+    tablesCount: 0
+  };
+
+  const rightBatch: CheckpointBatchRecord = {
+    batchIndex: maxIdx + 2,
+    pageNumbers: rightPages,
+    startPage: rightPages[0],
+    endPage: rightPages[rightPages.length - 1],
+    overlapPages: target.overlapPages.filter(p => rightPages.includes(p)),
+    priority: target.priority,
+    status: 'PENDING',
+    attemptCount: 0,
+    modelUsed: null,
+    completedAt: null,
+    lastError: null,
+    clausesCount: 0,
+    tablesCount: 0
+  };
+
+  const nextBatches = state.batches
+    .filter(b => b.batchIndex !== batchIndex)
+    .concat([leftBatch, rightBatch])
+    .sort((a, b) => a.startPage - b.startPage || a.batchIndex - b.batchIndex);
+
+  const nextDispositions: Record<number, PageDisposition> = { ...state.pageDispositions };
+  for (const pg of target.pageNumbers) {
+    if (nextDispositions[pg] === 'FAILED') {
+      nextDispositions[pg] = 'PENDING';
+    }
+  }
+
+  return {
+    ...state,
+    pageDispositions: nextDispositions,
+    batches: nextBatches,
+    updatedAt: new Date().toISOString()
+  };
+}
+
+/**
+ * Returns only the batches that still require execution on resume (skipping COMPLETED batches).
+ */
+export function getResumableBatches(state: ExtractionCheckpointState): CheckpointBatchRecord[] {
+  return state.batches.filter(b => b.status !== 'COMPLETED');
+}
+
+/**
+ * Enforces strict completeness gating across all pages 1..N and all batches.
+ * Never returns READY_FOR_EVALUATION while required pages or batches remain unprocessed or failed.
+ */
+export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): CheckpointCoverageReport {
+  const unprocessedPages: number[] = [];
+  const failedOrUnreadablePages: number[] = [];
+  let terminalPagesCount = 0;
+
+  for (let p = 1; p <= state.totalPages; p++) {
+    const disp = state.pageDispositions[p] || 'PENDING';
+    if (disp === 'PENDING' || disp === 'PROCESSING' || disp === 'PROCESSING_RETRY') {
+      unprocessedPages.push(p);
+    } else if (disp === 'FAILED' || disp === 'UNREADABLE' || disp === 'NEEDS_REVIEW_EXHAUSTED') {
+      failedOrUnreadablePages.push(p);
+      terminalPagesCount++;
+    } else {
+      terminalPagesCount++;
+    }
+  }
+
+  const completedBatches = state.batches.filter(b => b.status === 'COMPLETED').length;
+  const pendingBatches = state.batches
+    .filter(b => b.status === 'PENDING' || b.status === 'NEEDS_BISECTION')
+    .map(b => b.batchIndex);
+  const failedBatches = state.batches
+    .filter(b => b.status === 'FAILED')
+    .map(b => b.batchIndex);
+
+  const isComplete =
+    state.totalPages > 0 &&
+    state.batches.length > 0 &&
+    unprocessedPages.length === 0 &&
+    failedOrUnreadablePages.length === 0 &&
+    pendingBatches.length === 0 &&
+    failedBatches.length === 0 &&
+    completedBatches === state.batches.length;
+
+  let reason = `All ${state.totalPages} pages across ${state.batches.length} batch(es) completed with zero failures.`;
+  if (!isComplete) {
+    const parts: string[] = [];
+    if (unprocessedPages.length > 0) parts.push(`${unprocessedPages.length} unprocessed page(s)`);
+    if (failedOrUnreadablePages.length > 0) parts.push(`${failedOrUnreadablePages.length} failed/unreadable page(s)`);
+    if (pendingBatches.length > 0) parts.push(`${pendingBatches.length} pending batch(es)`);
+    if (failedBatches.length > 0) parts.push(`${failedBatches.length} failed batch(es)`);
+    reason = `INCOMPLETE EXTRACTION: ${parts.join(', ')} remaining.`;
+  }
+
+  return {
+    isComplete,
+    verdictStatus: isComplete ? 'READY_FOR_EVALUATION' : 'INCOMPLETE_EXTRACTION',
+    totalPages: state.totalPages,
+    terminalPagesCount,
+    unprocessedPages,
+    failedOrUnreadablePages,
+    totalBatches: state.batches.length,
+    completedBatches,
+    pendingBatches,
+    failedBatches,
+    reason
+  };
+}

@@ -1,5 +1,7 @@
 import { StrictExtractionResult, ExtractedFinancialItem, ExtractedTechnicalItem, ExtractedOtherItem } from './types';
 import { verifyQuoteInExtractedText } from './pdfTextSelector';
+import { BillingPolicyViolationError, evaluateLegacyGeminiBillingGate } from './billingSafeguards';
+import { ELIGIBILITY_CONFIG } from '../eligibility.config';
 
 const MODELS_CHAIN = [
   'gemini-3.6-flash',
@@ -7,6 +9,17 @@ const MODELS_CHAIN = [
 ];
 
 async function callGeminiJson(prompt: string, apiKey: string): Promise<any> {
+  const billingCheck = evaluateLegacyGeminiBillingGate({
+    apiKeyPresent: Boolean(apiKey && apiKey.trim()),
+    modelName: MODELS_CHAIN[0],
+    developerApiProjectTier: ELIGIBILITY_CONFIG.models.developerApiProjectTierDefault,
+  });
+  if (!billingCheck.permitted) {
+    throw new BillingPolicyViolationError(
+      `[BILLING_SAFEGUARD_BLOCKED] ${billingCheck.reason || 'Gemini API call blocked by billing safeguard policy.'}`
+    );
+  }
+
   let lastError: any = null;
 
   for (const model of MODELS_CHAIN) {

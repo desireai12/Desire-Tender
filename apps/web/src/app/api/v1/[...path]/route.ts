@@ -7,7 +7,13 @@ import { crawlGujaratNProcurePortal } from '@/lib/nprocure-crawler';
 import { normalizeStatus } from '@/lib/tender-status';
 import { retrieveRAGContextForTender, ingestDocumentInBackground, INGESTION_TRACKER } from '@/lib/rag';
 import { getBuildStamp } from '@/lib/buildStamp';
-import { runNewEligibilityEvaluation } from '@/lib/new-eligibility';
+import {
+  runNewEligibilityEvaluation,
+  runVisionEligibilityPipeline,
+  formatPipelineResponseForLegacyContract,
+  getPreviewDatabaseIsolationBlock,
+  evaluateLegacyGeminiBillingGate,
+} from '@/lib/new-eligibility';
 import { selectQualificationAndNitPages } from '@/lib/new-eligibility/pdfTextSelector';
 import { ELIGIBILITY_CONFIG } from '@/lib/eligibility.config';
 import { handleCostingRun } from '@/lib/costing/api/costingRoute';
@@ -211,6 +217,21 @@ async function callGeminiAI(prompt: string, apiKey: string): Promise<GeminiCallR
     'gemini-3.6-flash',
     'gemini-3.5-flash-lite'
   ];
+
+  const billingCheck = evaluateLegacyGeminiBillingGate({
+    apiKeyPresent: Boolean(apiKey && apiKey.trim()),
+    modelName: models[0],
+    developerApiProjectTier: ELIGIBILITY_CONFIG.models.developerApiProjectTierDefault,
+  });
+  if (!billingCheck.permitted) {
+    return {
+      data: null,
+      rawText: '',
+      errorCategory: 'AI_AUTH_FAILED',
+      errorDetail: `[BILLING_SAFEGUARD_BLOCKED] ${billingCheck.reason || 'Gemini API call blocked in non-Production environment while Developer API billing tier is UNKNOWN.'}`,
+      lastStatus: 403,
+    };
+  }
 
   let lastStatus = 0;
   let lastErrorDetail = '';
@@ -1115,9 +1136,10 @@ async function getCompaniesFromDatabase(): Promise<any[]> {
     }
   }
 
-  // 2. Try PostgreSQL direct connection
-  const dbUrl = process.env.DATABASE_URL || 'postgresql://postgres.udwjptggvaavoemuvjbm:desireenergy%401234@aws-0-ap-northeast-1.pooler.supabase.com:6543/postgres';
-  if (dbUrl) {
+  // 2. Try PostgreSQL direct connection only when explicitly configured and permitted by Preview/Production DB guard
+  const dbUrl = (process.env.DATABASE_URL || '').trim();
+  const pgIsolation = getPreviewDatabaseIsolationBlock({ customUrl: dbUrl });
+  if (dbUrl && !pgIsolation.blocked) {
     try {
       const { Pool } = require('pg');
       const pool = new Pool({ connectionString: dbUrl, connectionTimeoutMillis: 5000 });
@@ -2653,9 +2675,20 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
     }
   }
 
-  // BOQ SOR Comparison API: delegated to isolated module
+  // BOQ SOR Comparison API: delegated to isolated module (with Option B Preview DB isolation)
   if (subPath === 'sor-comparison' || subPath.startsWith('sor-comparison/')) {
     const supabaseUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+    const dbIsolation = getPreviewDatabaseIsolationBlock({ customUrl: supabaseUrl });
+    if (dbIsolation.blocked) {
+      return NextResponse.json(
+        {
+          status: 'error',
+          error: 'PREVIEW_DB_ISOLATION_BLOCKED',
+          message: `BOQ/SOR database access blocked in ${dbIsolation.runtimeEnv} mode: ${dbIsolation.reason}`,
+        },
+        { status: 503 }
+      );
+    }
     const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
     return await handleSorComparisonRoute(req, { supabaseUrl, serviceKey });
   }
@@ -2663,6 +2696,17 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
   if (subPath === 'costing/run' && method === 'POST') {
     // Same env names as apps/web/src/lib/supabase.ts.
     const supabaseUrl = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+    const dbIsolation = getPreviewDatabaseIsolationBlock({ customUrl: supabaseUrl });
+    if (dbIsolation.blocked) {
+      return NextResponse.json(
+        {
+          status: 'error',
+          error: 'PREVIEW_DB_ISOLATION_BLOCKED',
+          message: `Costing database access blocked in ${dbIsolation.runtimeEnv} mode: ${dbIsolation.reason}`,
+        },
+        { status: 503 }
+      );
+    }
     const supabaseKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
     if (!supabaseUrl) {
       return NextResponse.json({ error: 'SUPABASE_URL (or NEXT_PUBLIC_SUPABASE_URL) environment variable is missing.' }, { status: 500 });
@@ -3216,8 +3260,35 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
       }
       const cleanGeminiKey = geminiKey.replace(/^["']|["']$/g, '').trim();
 
-      // Leave USE_NEW_ENGINE off by default; use legacy engine unless explicitly enabled
+      // Leave USE_VISION_ELIGIBILITY_PIPELINE and USE_NEW_ENGINE off by default; keep active Legacy engine untouched
       const searchParams = req.nextUrl?.searchParams || (req.url ? new URL(req.url, 'http://localhost:3000').searchParams : new URLSearchParams());
+      const useVisionPipeline = process.env.USE_VISION_ELIGIBILITY_PIPELINE === 'true';
+
+      if (useVisionPipeline) {
+        try {
+          const explicitJvPartnerId = String(formJvPartnerId || body.jv_partner_id || '').trim() || undefined;
+          const pipelineRes = await runVisionEligibilityPipeline(formFileBuffer, {
+            tenderTitle: titleInput || filename,
+            filename,
+            geminiApiKey: cleanGeminiKey,
+            jvPartnerId: explicitJvPartnerId,
+          });
+          const formatted = formatPipelineResponseForLegacyContract(pipelineRes, {
+            tenderId: currentTenderId,
+            filename,
+            projectCategory: formCategory || body.project_category || 'EPC',
+          });
+          return NextResponse.json(formatted);
+        } catch (visionErr: any) {
+          // Strict non-fallback boundary: NEVER silently fall back to Legacy PASS on Vision failure or incomplete extraction.
+          console.error('[VISION_ELIGIBILITY_PIPELINE_ERROR]', visionErr);
+          return buildErrorResponse(
+            'UNKNOWN_ERROR',
+            `Vision eligibility pipeline error: ${visionErr?.message || visionErr}`
+          );
+        }
+      }
+
       const useNewEngine = process.env.USE_NEW_ENGINE === 'true' || body.engine === 'new' || searchParams.get('engine') === 'new';
 
       if (useNewEngine) {

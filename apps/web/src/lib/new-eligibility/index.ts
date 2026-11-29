@@ -20,6 +20,28 @@ export * from './datasetFinalizationGate';
 export * from './proposalManager';
 export * from './billingSafeguards';
 export * from './databaseEnvironmentGuard';
+export * from './pdfPageTriage';
+export * from './extractionCheckpoint';
+export * from './tableReconstructor';
+export * from './geminiVisionClient';
+export * from './evidenceVerifier';
+export * from './crossPageConflictDetector';
+export * from './completenessAuditor';
+export {
+  extractTenderJvRules,
+  evaluateJvConsortiumCompliance,
+  buildJvCombinedProfile,
+  runBridgeEligibilityEvaluation,
+  mapVerifiedClausesToExtractionResult,
+  type JvPolicyStatus,
+  type TenderJvRuleDefinition,
+  type JvEvaluationResult,
+  type VerifiedClauseInput,
+} from './evaluatorBridge';
+export * from './verifiedCompanyKnowledge';
+export * from './genericTenderEvaluator';
+export * from './visionEligibilityPipeline';
+export * from './eligibilityUiAdapter';
 export * from './mockData';
 
 export interface EvaluationOptions {

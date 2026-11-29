@@ -171,3 +171,63 @@ export function calculateCostAccounting(
   };
 }
 
+export interface LegacyGeminiBillingGateResult {
+  permitted: boolean;
+  billingStatus: BillingVerificationStatus | 'PRODUCTION_LEGACY_PASSTHROUGH';
+  runtimeEnv: 'production' | 'preview' | 'development';
+  bypassedForProductionLegacy: boolean;
+  reason?: string;
+}
+
+/**
+ * Shared Legacy Gemini billing safeguard:
+ * - Preserves existing Legacy Production behavior when VERCEL_ENV === 'production'.
+ * - In Preview and all non-Production environments, enforces the strict zero-cost billing gate
+ *   (`verifyDeveloperApiFreeTier` + `enforceBillingGate`) defaulting to tier `'UNKNOWN'`.
+ * - Note: The new Vision pipeline (`geminiVisionClient.ts`) enforces its strict gate in ALL environments.
+ */
+export function evaluateLegacyGeminiBillingGate(params: {
+  apiKeyPresent: boolean;
+  modelName: string;
+  developerApiProjectTier?: 'FREE' | 'PAID' | 'PAYG' | 'UNKNOWN';
+  hasGoogleAiProSubscription?: boolean;
+  vercelEnv?: string;
+}): LegacyGeminiBillingGateResult {
+  const rawEnv = (
+    params.vercelEnv ??
+    process.env.VERCEL_ENV ??
+    process.env.NEXT_PUBLIC_VERCEL_ENV ??
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  const runtimeEnv: 'production' | 'preview' | 'development' =
+    rawEnv === 'production' ? 'production' : rawEnv === 'preview' ? 'preview' : 'development';
+
+  if (runtimeEnv === 'production') {
+    return {
+      permitted: true,
+      billingStatus: 'PRODUCTION_LEGACY_PASSTHROUGH',
+      runtimeEnv,
+      bypassedForProductionLegacy: true,
+    };
+  }
+
+  const billingStatus = verifyDeveloperApiFreeTier({
+    apiKeyPresent: params.apiKeyPresent,
+    developerApiProjectTier: params.developerApiProjectTier ?? 'UNKNOWN',
+    hasGoogleAiProSubscription: Boolean(params.hasGoogleAiProSubscription),
+    modelName: params.modelName,
+  });
+  const gate = enforceBillingGate(billingStatus);
+
+  return {
+    permitted: gate.permitted,
+    billingStatus,
+    runtimeEnv,
+    bypassedForProductionLegacy: false,
+    reason: gate.reason,
+  };
+}
+

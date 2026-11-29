@@ -69,8 +69,13 @@ export type TechnicalCombinationFormula =
   | 'LEAD_PLUS_ONE_PARTNER'
   | 'FORMULA_NOT_SPECIFIED';
 
+export type JvPolicyStatus = 'PERMITTED' | 'PROHIBITED' | 'NOT_SPECIFIED';
+
 export interface TenderJvRuleDefinition {
   isJvPermitted: boolean;
+  jvPolicyStatus?: JvPolicyStatus;
+  prohibitionReason?: string;
+  sourcePage?: number;
   maxPartners?: number | null;
   leadMinFinancialSharePercent?: number | null;     // e.g. 0.40, 0.50, or null if not mandated
   partnerMinFinancialSharePercent?: number | null;  // e.g. 0.20, 0.25, or null if not mandated
@@ -127,9 +132,55 @@ export function extractTenderJvRules(clauses: VerifiedClauseInput[]): TenderJvRu
     c.parameterKey?.toLowerCase().includes('jv') ||
     c.summary?.toLowerCase().includes('joint venture') ||
     c.summary?.toLowerCase().includes('consortium') ||
+    c.summary?.toLowerCase().includes('single-entity') ||
     c.verbatimQuote?.toLowerCase().includes('joint venture') ||
-    c.verbatimQuote?.toLowerCase().includes('lead partner')
+    c.verbatimQuote?.toLowerCase().includes('consortium') ||
+    c.verbatimQuote?.toLowerCase().includes('lead partner') ||
+    c.verbatimQuote?.toLowerCase().includes('single entity')
   );
+
+  // Explicit prohibition check FIRST — never treat prohibited/omission clauses as permitted
+  for (const jc of jvClauses) {
+    const text = `${jc.verbatimQuote} ${jc.summary}`.toLowerCase();
+    const isExplicitlyProhibited =
+      /joint\s*venture\s*(?:is|are|shall\s*be)?\s*(?:strictly\s*)?(?:not\s*(?:allowed|permitted|eligible)|prohibited|barred)/i.test(text) ||
+      /consortium\s*(?:is|are|shall\s*be)?\s*(?:strictly\s*)?(?:not\s*(?:allowed|permitted|eligible)|prohibited|barred)/i.test(text) ||
+      /no\s*joint\s*venture|single[- ]entity\s*(?:only|rule)|joint\s*venture\s*\/\s*consortium\s*omission/i.test(text);
+    if (isExplicitlyProhibited) {
+      return {
+        isJvPermitted: false,
+        jvPolicyStatus: 'PROHIBITED',
+        prohibitionReason: `JV Disqualified: JV Prohibited per tender clause (p.${jc.sourcePage}): "${jc.verbatimQuote}"`,
+        sourcePage: jc.sourcePage,
+        leadMinFinancialSharePercent: null,
+        partnerMinFinancialSharePercent: null,
+        leadMinTechnicalSharePercent: 1.0,
+        partnerMinTechnicalSharePercent: null,
+        financialCombinationFormula: 'LEAD_ONLY',
+        technicalCombinationFormula: 'LEAD_ONLY',
+        nonPoolableCredentials: ['financial_turnover', 'technical_work_experience'],
+        tenderClauseQuote: jc.verbatimQuote,
+        isFormulaAmbiguous: false,
+      };
+    }
+  }
+
+  // If no explicit JV clauses exist in the tender, policy is NOT_SPECIFIED (never assume pooling)
+  if (jvClauses.length === 0) {
+    return {
+      isJvPermitted: false,
+      jvPolicyStatus: 'NOT_SPECIFIED',
+      prohibitionReason: 'JV Disqualified: Joint Venture policy is NOT_SPECIFIED in extracted tender clauses; automatic credential pooling is prohibited.',
+      leadMinFinancialSharePercent: null,
+      partnerMinFinancialSharePercent: null,
+      leadMinTechnicalSharePercent: null,
+      partnerMinTechnicalSharePercent: null,
+      financialCombinationFormula: 'FORMULA_NOT_SPECIFIED',
+      technicalCombinationFormula: 'FORMULA_NOT_SPECIFIED',
+      nonPoolableCredentials: [],
+      isFormulaAmbiguous: true,
+    };
+  }
 
   let leadFinShare: number | null = null;
   let partnerFinShare: number | null = null;
@@ -195,6 +246,9 @@ export function extractTenderJvRules(clauses: VerifiedClauseInput[]): TenderJvRu
 
   return {
     isJvPermitted: true,
+    jvPolicyStatus: 'PERMITTED',
+    sourcePage: jvClauses[0]?.sourcePage,
+    tenderClauseQuote: jvClauses[0]?.verbatimQuote,
     leadMinFinancialSharePercent: leadFinShare,
     partnerMinFinancialSharePercent: partnerFinShare,
     leadMinTechnicalSharePercent: leadTechShare,
@@ -314,6 +368,42 @@ export function evaluateJvConsortiumCompliance(
 
   const leadTurnover = getCompanyThreeYearTurnoverAverage(leadPartner);
   const partnerTurnover = getCompanyThreeYearTurnoverAverage(partner);
+
+  // Enforce 3-state JV policy gate FIRST: never pool if PROHIBITED or NOT_SPECIFIED
+  const policyStatus: JvPolicyStatus =
+    rules.jvPolicyStatus ?? (rules.isJvPermitted ? 'PERMITTED' : 'PROHIBITED');
+
+  if (policyStatus !== 'PERMITTED' || !rules.isJvPermitted) {
+    const blockedReason =
+      rules.prohibitionReason ||
+      (policyStatus === 'NOT_SPECIFIED'
+        ? 'JV Disqualified: Joint Venture / Consortium policy is NOT_SPECIFIED in the tender; automatic credential pooling is prohibited.'
+        : 'JV Disqualified: Joint Venture / Consortium participation is prohibited by the tender.');
+    return {
+      isEligibleAsJv: false,
+      disqualificationReason: blockedReason,
+      financialEvaluation: {
+        qualifies: false,
+        requiredThreshold: requiredTurnover,
+        leadAchievedTurnover: leadTurnover,
+        leadRequiredShareAmount: null,
+        leadMeetsThreshold: false,
+        partnerAchievedTurnover: partnerTurnover,
+        partnerRequiredShareAmount: null,
+        partnerMeetsThreshold: false,
+        combinedFinancialCapacity: leadTurnover,
+        formulaUsed: rules.financialCombinationFormula,
+      },
+      technicalEvaluation: {
+        qualifies: false,
+        leadMeetsThreshold: false,
+        partnerMeetsThreshold: false,
+        nonPoolableChecked: true,
+        formulaUsed: rules.technicalCombinationFormula,
+        notes: blockedReason,
+      },
+    };
+  }
 
   const leadFinReq = rules.leadMinFinancialSharePercent !== null && rules.leadMinFinancialSharePercent !== undefined
     ? parseFloat((requiredTurnover * rules.leadMinFinancialSharePercent).toFixed(2))
@@ -467,9 +557,18 @@ export function runBridgeEligibilityEvaluation(
 
   // 2. Extract or apply tender-specific JV Rules
   const extractedJvRules = extractTenderJvRules(clauses);
+  const customPolicyStatus: JvPolicyStatus | undefined =
+    options.customJvRules?.jvPolicyStatus ??
+    (options.customJvRules && typeof options.customJvRules.isJvPermitted === 'boolean'
+      ? (options.customJvRules.isJvPermitted ? 'PERMITTED' : 'PROHIBITED')
+      : undefined);
   const effectiveJvRules: TenderJvRuleDefinition = {
     ...extractedJvRules,
     ...options.customJvRules,
+    ...(customPolicyStatus ? { jvPolicyStatus: customPolicyStatus } : {}),
+    ...(options.customJvRules?.isJvPermitted === true && !options.customJvRules.prohibitionReason
+      ? { prohibitionReason: undefined }
+      : {}),
   };
 
   let jvCheck: JvEvaluationResult | undefined;
