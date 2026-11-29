@@ -48,6 +48,7 @@ interface FileUploadSectionProps {
     tender_reference?: string;
     upload_type: 'new_document' | 'revision';
     target_revision_doc_key?: string;
+    confirm_independent?: boolean;
     gst_basis: GstBasis;
     selected_sheet: string;
     set_active?: boolean;
@@ -73,6 +74,17 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
   } | null>(null);
 
   const [extractError, setExtractError] = useState<string | null>(null);
+  const [identityConflict, setIdentityConflict] = useState<{
+    message: string;
+    documentKey?: string;
+    conflictingFile?: {
+      id: string;
+      filename: string;
+      document_title: string | null;
+      tender_reference: string | null;
+      version_number: number;
+    };
+  } | null>(null);
   const [isConfirming, setIsConfirming] = useState<boolean>(false);
 
   const [selectedFileForModal, setSelectedFileForModal] = useState<{
@@ -90,6 +102,16 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
   const [confirmedTenderRef, setConfirmedTenderRef] = useState('');
   const [uploadType, setUploadType] = useState<'new_document' | 'revision'>('new_document');
   const [targetRevisionDocKey, setTargetRevisionDocKey] = useState('');
+  const [resolvedRevisionTargets, setResolvedRevisionTargets] = useState<
+    Record<
+      string,
+      {
+        filename: string;
+        document_title?: string | null;
+        version_number?: number;
+      }
+    >
+  >({});
   const [isCustomAuth, setIsCustomAuth] = useState(false);
 
   // Server-side file table pagination (DEF-03)
@@ -142,6 +164,8 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
   const handleFileProcess = async (fileObj: File) => {
     setDuplicateNotice(null);
     setExtractError(null);
+    setIdentityConflict(null);
+    setResolvedRevisionTargets({});
     const res = await onUploadFile(fileObj);
     if (!res) return;
 
@@ -161,7 +185,7 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
     setConfirmedDiscipline(res.file.discipline || 'Civil');
     setConfirmedDocTitle(res.file.document_title || res.file.filename.replace(/\.[^/.]+$/, ''));
     setConfirmedTenderRef(res.file.tender_reference || '');
-    setUploadType(res.candidate_revisions && res.candidate_revisions.length > 0 ? 'revision' : 'new_document');
+    setUploadType('new_document');
     setTargetRevisionDocKey(res.candidate_revisions && res.candidate_revisions[0]?.document_key || '');
     setConfirmedGst(res.file.gst_basis);
     setSelectedSheet(res.file.selected_sheet || '');
@@ -187,7 +211,7 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
     }
   };
 
-  const handleConfirmExtraction = async () => {
+  const handleConfirmExtraction = async (options?: { confirmIndependent?: boolean }) => {
     if (!selectedFileForModal || !confirmedState.trim() || isConfirming) return;
     setIsConfirming(true);
     setExtractError(null);
@@ -202,14 +226,27 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
         tender_reference: confirmedTenderRef.trim() || undefined,
         upload_type: uploadType,
         target_revision_doc_key: uploadType === 'revision' ? targetRevisionDocKey : undefined,
+        confirm_independent: Boolean(options?.confirmIndependent),
         gst_basis: confirmedGst,
         selected_sheet: selectedSheet || selectedFileForModal.file.selected_sheet || '',
         set_active: setActiveOnConfirm,
       });
+      setIdentityConflict(null);
+      setResolvedRevisionTargets({});
       setSelectedFileForModal(null);
       await fetchPaginatedFiles(filesPage, filesPageSize);
     } catch (err: any) {
-      setExtractError(err.message || 'Database persistence failed. Please retry.');
+      if (err?.code === 'DOCUMENT_IDENTITY_CONFLICT') {
+        setIdentityConflict({
+          message: err.message,
+          documentKey: err.document_key,
+          conflictingFile: err.conflicting_file,
+        });
+        setExtractError(null);
+      } else {
+        setIdentityConflict(null);
+        setExtractError(err.message || 'Database persistence failed. Please retry.');
+      }
     } finally {
       setIsConfirming(false);
     }
@@ -519,6 +556,7 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                     setConfirmedState(e.target.value);
                     setConfirmedAuthority('');
                     setIsCustomAuth(false);
+                    setIdentityConflict(null);
                   }}
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium"
                 >
@@ -550,6 +588,7 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                         } else {
                           setConfirmedAuthority(e.target.value);
                         }
+                        setIdentityConflict(null);
                       }}
                       className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-medium"
                     >
@@ -568,7 +607,10 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                       <input
                         type="text"
                         value={confirmedAuthority}
-                        onChange={(e) => setConfirmedAuthority(e.target.value)}
+                        onChange={(e) => {
+                          setConfirmedAuthority(e.target.value);
+                          setIdentityConflict(null);
+                        }}
                         placeholder="e.g. UPJN, MJP, GWSSB, CPWD"
                         className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-mono uppercase"
                       />
@@ -594,7 +636,10 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                 <input
                   type="text"
                   value={confirmedYear}
-                  onChange={(e) => setConfirmedYear(e.target.value)}
+                  onChange={(e) => {
+                    setConfirmedYear(e.target.value);
+                    setIdentityConflict(null);
+                  }}
                   placeholder="e.g. 2023, 2024, 2023-24"
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-mono"
                 />
@@ -610,7 +655,10 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                     <button
                       key={disc}
                       type="button"
-                      onClick={() => setConfirmedDiscipline(disc)}
+                      onClick={() => {
+                        setConfirmedDiscipline(disc);
+                        setIdentityConflict(null);
+                      }}
                       className={`px-2.5 py-1.5 rounded-xl border text-center font-medium transition-all ${
                         confirmedDiscipline === disc
                           ? 'border-indigo-600 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 font-bold'
@@ -632,7 +680,10 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                   <input
                     type="text"
                     value={confirmedDocTitle}
-                    onChange={(e) => setConfirmedDocTitle(e.target.value)}
+                    onChange={(e) => {
+                      setConfirmedDocTitle(e.target.value);
+                      setIdentityConflict(null);
+                    }}
                     placeholder="e.g. Civil Works SOR, DLB Working"
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
                   />
@@ -644,7 +695,10 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                   <input
                     type="text"
                     value={confirmedTenderRef}
-                    onChange={(e) => setConfirmedTenderRef(e.target.value)}
+                    onChange={(e) => {
+                      setConfirmedTenderRef(e.target.value);
+                      setIdentityConflict(null);
+                    }}
                     placeholder="e.g. PKG-01, NIT-45, Zone-2"
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-mono"
                   />
@@ -663,7 +717,10 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                       name="upload-type"
                       value="new_document"
                       checked={uploadType === 'new_document'}
-                      onChange={() => setUploadType('new_document')}
+                      onChange={() => {
+                        setUploadType('new_document');
+                        setIdentityConflict(null);
+                      }}
                       className="text-indigo-600 focus:ring-indigo-500 h-4 w-4"
                     />
                     <span className="font-semibold text-slate-800 dark:text-slate-200">New Independent Document</span>
@@ -674,7 +731,10 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                       name="upload-type"
                       value="revision"
                       checked={uploadType === 'revision'}
-                      onChange={() => setUploadType('revision')}
+                      onChange={() => {
+                        setUploadType('revision');
+                        setIdentityConflict(null);
+                      }}
                       className="text-indigo-600 focus:ring-indigo-500 h-4 w-4"
                     />
                     <span className="font-semibold text-slate-800 dark:text-slate-200">Revision / Version of Existing Document</span>
@@ -682,7 +742,7 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                 </div>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   {uploadType === 'new_document'
-                    ? 'This document will be preserved as its own independent rate master. It will never deactivate or conflict with other files.'
+                    ? 'This document will be stored as an independent rate master and will never deactivate existing documents. If another active document shares the exact same identity, you will be prompted to confirm or disambiguate.'
                     : 'This document represents an updated version of an existing schedule and will participate in version switching.'}
                 </p>
 
@@ -697,11 +757,42 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                       className="w-full px-3 py-2 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-mono text-[11px]"
                     >
                       <option value="">-- Choose Target Document to Revise --</option>
-                      {Array.from(new Set(files.filter(f => f.state_confirmed).map(f => f.document_key))).filter(Boolean).map((dk) => (
-                        <option key={dk!} value={dk!}>
-                          {dk}
-                        </option>
-                      ))}
+                      {Array.from(
+                        new Set([
+                          ...files.filter((f) => f.state_confirmed).map((f) => f.document_key),
+                          ...(serverFiles || []).filter((f) => f.state_confirmed).map((f) => f.document_key),
+                          ...(selectedFileForModal?.candidate_revisions || []).map((c: any) => c.document_key),
+                          ...(targetRevisionDocKey ? [targetRevisionDocKey] : []),
+                          ...(identityConflict?.documentKey ? [identityConflict.documentKey] : []),
+                        ]),
+                      )
+                        .filter((dk): dk is string => Boolean(dk))
+                        .map((dk) => {
+                          const allKnownFiles = [...files, ...(serverFiles || [])];
+                          const knownFile =
+                            allKnownFiles.find(
+                              (f) => f.state_confirmed && f.document_key === dk && f.is_active !== false,
+                            ) ||
+                            allKnownFiles.find((f) => f.state_confirmed && f.document_key === dk);
+                          const candidateMatch = (selectedFileForModal?.candidate_revisions || []).find(
+                            (c: any) => c.document_key === dk,
+                          );
+                          const meta =
+                            knownFile ||
+                            candidateMatch ||
+                            resolvedRevisionTargets[dk] ||
+                            (identityConflict && identityConflict.documentKey === dk
+                              ? identityConflict.conflictingFile
+                              : undefined);
+                          const label = meta
+                            ? `${meta.document_title || meta.filename}${meta.version_number ? ` (v${meta.version_number})` : ''} — ${dk}`
+                            : dk;
+                          return (
+                            <option key={dk} value={dk}>
+                              {label}
+                            </option>
+                          );
+                        })}
                     </select>
                   </div>
                 )}
@@ -792,6 +883,68 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                 </label>
               </div>
 
+              {/* Document Identity Conflict (HTTP 409) Resolution Panel */}
+              {identityConflict && (
+                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 space-y-2.5 text-amber-950 dark:text-amber-100 text-xs animate-in fade-in">
+                  <div className="flex items-start space-x-2.5">
+                    <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-bold">Document Identity Conflict Detected</p>
+                      <p className="text-[11px] leading-relaxed">{identityConflict.message}</p>
+                      {identityConflict.conflictingFile && (
+                        <p className="font-mono text-[10px] text-amber-800 dark:text-amber-300">
+                          Existing Active: {identityConflict.conflictingFile.filename} (v{identityConflict.conflictingFile.version_number}
+                          {identityConflict.conflictingFile.document_title ? ` — ${identityConflict.conflictingFile.document_title}` : ''})
+                        </p>
+                      )}
+                      {identityConflict.documentKey && (
+                        <p className="font-mono text-[10px] text-amber-700 dark:text-amber-400 break-all">
+                          Key: {identityConflict.documentKey}
+                        </p>
+                      )}
+                      <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                        You can edit the Document Title or Tender Reference above, confirm below to store this as its own independent series, switch to Revision, or Cancel without changing existing records.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={isConfirming}
+                      onClick={() => handleConfirmExtraction({ confirmIndependent: true })}
+                      className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-semibold text-[11px] transition-colors cursor-pointer"
+                    >
+                      Confirm as Independent Document
+                    </button>
+                    {identityConflict.documentKey && (
+                      <button
+                        type="button"
+                        disabled={isConfirming}
+                        onClick={() => {
+                          const targetKey = identityConflict.documentKey || '';
+                          if (targetKey && identityConflict.conflictingFile) {
+                            setResolvedRevisionTargets((prev) => ({
+                              ...prev,
+                              [targetKey]: {
+                                filename: identityConflict.conflictingFile!.filename,
+                                document_title: identityConflict.conflictingFile!.document_title,
+                                version_number: identityConflict.conflictingFile!.version_number,
+                              },
+                            }));
+                          }
+                          setUploadType('revision');
+                          setTargetRevisionDocKey(targetKey);
+                          setIdentityConflict(null);
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-indigo-400 dark:border-indigo-600 bg-white dark:bg-slate-900 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 disabled:opacity-50 text-indigo-700 dark:text-indigo-300 font-semibold text-[11px] transition-colors cursor-pointer"
+                      >
+                        Switch to Revision of This Document
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Extraction / Persistence Error Banner */}
               {extractError && (
                 <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-start space-x-2.5 text-rose-800 dark:text-rose-300 text-xs animate-in fade-in">
@@ -809,15 +962,22 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
 
             <div className="flex justify-end space-x-3 pt-3 border-t border-slate-100 dark:border-slate-800">
               <button
-                onClick={() => setSelectedFileForModal(null)}
+                type="button"
+                onClick={() => {
+                  setSelectedFileForModal(null);
+                  setIdentityConflict(null);
+                  setResolvedRevisionTargets({});
+                  setExtractError(null);
+                }}
                 disabled={isConfirming}
                 className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
-                onClick={handleConfirmExtraction}
-                disabled={!confirmedState.trim() || isConfirming}
+                type="button"
+                onClick={() => handleConfirmExtraction()}
+                disabled={!confirmedState.trim() || isConfirming || (uploadType === 'revision' && !targetRevisionDocKey)}
                 className="px-5 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 disabled:bg-indigo-400 text-white transition-all shadow-sm flex items-center space-x-1.5 cursor-pointer disabled:cursor-not-allowed"
               >
                 {isConfirming ? (

@@ -25,8 +25,6 @@ import { buildComparisonDataset } from '../comparisonEngine';
 import { generateVerifiedInsights } from '../insightsEngine';
 import { generateComparisonWorkbookBuffer } from '../excelExporter';
 import {
-  saveFileRecord,
-  saveExtractedItems,
   saveFileAndItemsAtomic,
   isPersistentDbRequired,
   saveCanonicalGroup,
@@ -215,19 +213,21 @@ export async function handleSorComparisonRoute(
       const detection = detectStateAndAuthority(file.name, allSheetNames);
       const yearDetailed = detectSorYearDetailed(file.name, allSheetNames);
       const detectedDiscipline = detectDiscipline(`${file.name} ${allSheetNames}`);
+      const defaultTitle = file.name.replace(/\.[^/.]+$/, '');
 
-      // Compute tentative document key with discipline & year (DO NOT group across different disciplines!)
+      // Compute canonical document key using the exact same formula as confirm-and-extract
       const docKey = computeDocumentKey({
         state_name: detection.detected_state,
         authority_code: detection.authority_code,
         sor_year: yearDetailed.detected_sor_year,
         discipline: detectedDiscipline,
+        document_title: defaultTitle,
+        tender_reference: null,
       });
 
-      // 1B. Check for Candidates for Revision
-      // A candidate revision must match confirmed logical key AND require explicit user confirmation
+      // 1B. Check for Candidates for Revision using the exact canonical document key
       const candidateRevisions = Array.from(memoryFiles.values()).filter(
-        (f) => f.document_key === docKey && f.content_fingerprint !== fingerprint
+        (f) => f.document_key === docKey && f.content_fingerprint !== fingerprint && f.status !== 'pending_confirmation',
       );
       const hasCandidateRevision = candidateRevisions.length > 0;
 
@@ -241,8 +241,9 @@ export async function handleSorComparisonRoute(
         document_key: docKey,
         version_number: 1, // Default to 1; becomes v2+ ONLY upon explicit revision confirmation
         is_active: true,
+        is_test: false,
         discipline: detectedDiscipline,
-        document_title: file.name.replace(/\.[^/.]+$/, ''),
+        document_title: defaultTitle,
         tender_reference: null,
         detected_sor_year_raw: yearDetailed.raw_year_text,
         is_revision: false, // Default to independent document
@@ -301,6 +302,7 @@ export async function handleSorComparisonRoute(
         tender_reference,
         upload_type, // 'new_document' | 'revision'
         target_revision_doc_key,
+        confirm_independent,
         gst_basis,
         selected_sheet,
         set_active,
@@ -309,17 +311,41 @@ export async function handleSorComparisonRoute(
       if (!file_id || !state_name) {
         return NextResponse.json({ error: 'file_id and state_name are required' }, { status: 400 });
       }
+      if (upload_type === 'revision' && !target_revision_doc_key) {
+        return NextResponse.json(
+          { error: 'target_revision_doc_key is required when upload_type is "revision".', code: 'REVISION_TARGET_REQUIRED' },
+          { status: 400 },
+        );
+      }
 
-      const fileRecord = memoryFiles.get(file_id);
+      const originalFileRecord = memoryFiles.get(file_id);
+
+      // Idempotent replay guard: if this file_id was already confirmed and persisted, return it without re-persisting or incrementing version
+      if (originalFileRecord && originalFileRecord.status === 'extracted' && originalFileRecord.state_confirmed) {
+        const committedItems = memoryItems.get(file_id) || [];
+        const committedSkipped = memorySkipped.get(file_id) || [];
+        return NextResponse.json({
+          file: originalFileRecord,
+          persisted: true,
+          already_persisted: true,
+          summary: {
+            extracted: committedItems.length,
+            skipped: committedSkipped.length,
+            sampleSkipped: committedSkipped.slice(0, 5),
+            sampleExtracted: committedItems.slice(0, 5),
+          },
+        });
+      }
+
       const buffer = memoryFileBuffers.get(file_id);
-      if (!fileRecord || !buffer) {
+      if (!originalFileRecord || !buffer) {
         return NextResponse.json({ error: 'File session expired or not found' }, { status: 404 });
       }
 
       const wb = new ExcelJS.Workbook();
       await wb.xlsx.load(buffer as any);
 
-      const sheetName = selected_sheet || fileRecord.selected_sheet || wb.worksheets[0].name;
+      const sheetName = selected_sheet || originalFileRecord.selected_sheet || wb.worksheets[0].name;
       const ws = wb.getWorksheet(sheetName);
       if (!ws) {
         return NextResponse.json({ error: `Sheet "${sheetName}" not found in workbook` }, { status: 404 });
@@ -330,127 +356,159 @@ export async function handleSorComparisonRoute(
         return NextResponse.json({ error: `Could not identify header columns in sheet "${sheetName}"` }, { status: 422 });
       }
 
-      const basis: GstBasis = (gst_basis as GstBasis) || fileRecord.gst_basis;
+      const basis: GstBasis = (gst_basis as GstBasis) || originalFileRecord.gst_basis;
       const extraction = extractItemsFromSheet(ws, mapping, {
         file_id,
         state_name,
         gst_basis: basis,
       });
 
-      const confirmedYear = sor_year || fileRecord.sor_year || detectSorYear(fileRecord.filename);
-      const confirmedDiscipline = discipline || fileRecord.discipline || 'Civil';
-      const confirmedTenderRef = tender_reference !== undefined ? tender_reference : fileRecord.tender_reference;
+      const confirmedYear = sor_year || originalFileRecord.sor_year || detectSorYear(originalFileRecord.filename);
+      const confirmedDiscipline = discipline || originalFileRecord.discipline || 'Civil';
+      const confirmedTitle =
+        document_title !== undefined
+          ? (typeof document_title === 'string' ? document_title.trim() : '') || null
+          : originalFileRecord.document_title || null;
+      const confirmedTenderRef =
+        tender_reference !== undefined
+          ? (typeof tender_reference === 'string' ? tender_reference.trim() : '') || null
+          : originalFileRecord.tender_reference || null;
       const isRevision = upload_type === 'revision' && Boolean(target_revision_doc_key);
 
-      // Compute confirmed document key
-      const confirmedDocKey = isRevision && target_revision_doc_key
-        ? target_revision_doc_key
-        : computeDocumentKey({
-            state_name,
-            authority_code: authority_code || fileRecord.authority_code,
-            sor_year: confirmedYear,
-            discipline: confirmedDiscipline,
-            tender_reference: confirmedTenderRef,
-          });
+      // Compute canonical confirmed document key (identical formula to /upload; never auto-revises on title/filename)
+      const confirmedDocKey =
+        isRevision && target_revision_doc_key
+          ? target_revision_doc_key
+          : computeDocumentKey({
+              state_name,
+              authority_code: authority_code || originalFileRecord.authority_code,
+              sor_year: confirmedYear,
+              discipline: confirmedDiscipline,
+              document_title: confirmedTitle,
+              tender_reference: confirmedTenderRef,
+            });
 
-      // Update file record metadata
-      fileRecord.state_name = state_name;
-      fileRecord.state_confirmed = true;
-      fileRecord.authority_code = authority_code || fileRecord.authority_code;
-      fileRecord.sor_year = confirmedYear;
-      fileRecord.discipline = confirmedDiscipline;
-      fileRecord.document_title = document_title || fileRecord.document_title || fileRecord.filename;
-      fileRecord.tender_reference = confirmedTenderRef;
-      fileRecord.document_key = confirmedDocKey;
-      fileRecord.gst_basis = basis;
-      fileRecord.selected_sheet = sheetName;
-      fileRecord.header_row = mapping.headerRow;
-      fileRecord.total_rows = ws.rowCount;
-      fileRecord.extracted_items_count = extraction.items.length;
-      fileRecord.skipped_rows_count = extraction.skippedRows.length;
-      fileRecord.status = 'extracted';
-      fileRecord.is_revision = isRevision;
-      fileRecord.revision_confirmed = isRevision;
-
-      // Sibling versions exist ONLY if user explicitly designated revision OR matches confirmedDocKey
       const siblingVersions = Array.from(memoryFiles.values()).filter(
-        (f) => f.id !== file_id && f.document_key === confirmedDocKey
+        (f) => f.id !== file_id && f.status !== 'pending_confirmation' && f.document_key === confirmedDocKey,
       );
 
+      let candidateVersion = 1;
+      let candidateParentFileId: string | null = null;
       if (isRevision && siblingVersions.length > 0) {
         const maxVer = Math.max(...siblingVersions.map((v) => v.version_number || 1));
-        fileRecord.version_number = Math.max(fileRecord.version_number || 1, maxVer + 1);
-        fileRecord.parent_file_id = siblingVersions[0].parent_file_id || siblingVersions[0].id;
-      } else {
-        fileRecord.version_number = 1;
-        fileRecord.parent_file_id = null;
+        candidateVersion = Math.max(originalFileRecord.version_number || 1, maxVer + 1);
+        candidateParentFileId = siblingVersions[0].parent_file_id || siblingVersions[0].id;
       }
 
       // Never automatically deactivate other documents unless this is an EXPLICIT revision of them
       const shouldSetActive = set_active !== false;
-      fileRecord.is_active = shouldSetActive;
 
-      if (isRevision && shouldSetActive) {
-        for (const sib of siblingVersions) {
-          sib.is_active = false;
-          try {
-            await saveFileRecord(sib);
-          } catch (e) {
-            console.warn('[SOR_DB_WARN] Failed updating sibling is_active:', e);
-          }
-        }
-      }
+      // Build an isolated candidate record; do NOT mutate originalFileRecord, memoryItems, or memorySkipped before DB commit
+      const candidateRecord: SorFileRecord = {
+        ...originalFileRecord,
+        state_name,
+        state_confirmed: true,
+        authority_code: authority_code || originalFileRecord.authority_code,
+        sor_year: confirmedYear,
+        discipline: confirmedDiscipline,
+        document_title: confirmedTitle,
+        tender_reference: confirmedTenderRef,
+        document_key: confirmedDocKey,
+        gst_basis: basis,
+        selected_sheet: sheetName,
+        header_row: mapping.headerRow,
+        total_rows: ws.rowCount,
+        extracted_items_count: extraction.items.length,
+        skipped_rows_count: extraction.skippedRows.length,
+        status: 'extracted',
+        is_revision: isRevision,
+        revision_confirmed: isRevision,
+        version_number: candidateVersion,
+        parent_file_id: candidateParentFileId,
+        is_active: shouldSetActive,
+      };
 
-      memoryItems.set(file_id, extraction.items);
-      memorySkipped.set(file_id, extraction.skippedRows);
-
-      // Persist to Supabase DB with PostgreSQL atomic transaction & race condition protection
+      // Persist to Supabase DB inside a single atomic PostgreSQL transaction
       let dbPersisted = false;
+      let committedRecord: SorFileRecord = candidateRecord;
       const requireDb = isPersistentDbRequired();
 
       try {
-        const siblingIdsToDeactivate =
-          isRevision && shouldSetActive && siblingVersions.length > 0
-            ? siblingVersions.map((s) => s.id)
-            : undefined;
-
-        const saved = await saveFileAndItemsAtomic(fileRecord, extraction.items, siblingIdsToDeactivate);
-        if (saved && saved.id !== fileRecord.id) {
-          // A concurrent instance already stored this exact content fingerprint
+        const saved = await saveFileAndItemsAtomic(candidateRecord, extraction.items, {
+          isRevision,
+          targetRevisionDocKey: isRevision ? target_revision_doc_key : undefined,
+          confirmIndependent: Boolean(confirm_independent),
+        });
+        if (saved && saved.id !== candidateRecord.id) {
+          // A concurrent instance already stored this exact content fingerprint; clear redundant pending session
+          memoryFiles.delete(file_id);
+          memoryFileBuffers.delete(file_id);
           return NextResponse.json({
             is_duplicate: true,
-            fingerprint: fileRecord.content_fingerprint,
+            fingerprint: candidateRecord.content_fingerprint,
             message: `Concurrent upload resolved: identical file content stored under "${saved.filename}".`,
             existing_file: saved,
             file: saved,
           });
         }
+        // Authoritative committed metadata from DB transaction
+        committedRecord = {
+          ...candidateRecord,
+          document_key: saved.document_key,
+          version_number: saved.version_number,
+          parent_file_id: saved.parent_file_id,
+        };
         dbPersisted = true;
       } catch (dbErr: any) {
+        if (dbErr?.code === 'DOCUMENT_IDENTITY_CONFLICT') {
+          // Pending upload session (memoryFiles + memoryFileBuffers) remains untouched for retry/disambiguation
+          return NextResponse.json(
+            {
+              error: dbErr.message,
+              code: 'DOCUMENT_IDENTITY_CONFLICT',
+              conflicting_file: dbErr.conflictingFile,
+              document_key: confirmedDocKey,
+            },
+            { status: 409 },
+          );
+        }
+        if (dbErr?.code === 'REVISION_TARGET_NOT_FOUND') {
+          return NextResponse.json(
+            { error: dbErr.message, code: 'REVISION_TARGET_NOT_FOUND' },
+            { status: 409 },
+          );
+        }
+        if (dbErr?.code === 'ITEM_PROVENANCE_ERROR') {
+          return NextResponse.json(
+            { error: dbErr.message, code: 'ITEM_PROVENANCE_ERROR' },
+            { status: 422 },
+          );
+        }
+
         const errorRef = crypto.randomUUID();
         // Sanitize error message: scrub connection strings, passwords, or credentials before logging
         const rawMsg = typeof dbErr?.message === 'string' ? dbErr.message : 'Database operation failed';
         const sanitizedMsg = rawMsg
-          .replace(/postgresql:\/\/[^@\s]+@/gi, 'postgresql://***@')
-          .replace(/password=[^\s;]+/gi, 'password=***')
+          .replace(/postgres(?:ql)?:\/\/[^@\s]+@/gi, 'postgresql://***@')
+          .replace(/(?:password|pwd)\s*=\s*(?:'[^']*'|"[^"]*"|[^\s;]+)/gi, 'password=***')
+          .replace(/(?:user|username)\s*=\s*(?:'[^']*'|"[^"]*"|[^\s;]+)/gi, 'user=***')
           .slice(0, 300);
 
+        const isConfigError = rawMsg.includes('DATABASE_URL') || dbErr?.code === 'DB_CONFIG_ERROR';
+        const sanitizedCode = dbErr?.code || (isConfigError ? 'DB_CONFIG_ERROR' : 'UNKNOWN');
+
         console.error(`[SOR_DB_PERSIST_ERROR] [Correlation: ${errorRef}]`, {
-          code: dbErr?.code || 'UNKNOWN',
+          code: sanitizedCode,
           message: sanitizedMsg,
         });
         if (requireDb) {
-          // In deployed / strict persistence mode, a DB write failure MUST return HTTP 503
-          // Clean up in-memory cache to prevent phantom files or locked duplicate hashes
-          memoryFiles.delete(file_id);
-          memoryItems.delete(file_id);
-          memorySkipped.delete(file_id);
-          memoryFileBuffers.delete(file_id);
-
+          // Preserve untouched pending file session and workbook buffer so Retry with the same file_id succeeds
           return NextResponse.json(
             {
-              error: 'Database persistence failed. The file could not be permanently saved. Please check database connectivity and retry.',
-              code: 'DB_PERSISTENCE_FAILED',
+              error: isConfigError
+                ? 'Database configuration error: DATABASE_URL is not configured or unreachable in this environment.'
+                : 'Database persistence failed. The file could not be permanently saved. Please check database connectivity and retry.',
+              code: isConfigError ? 'DB_CONFIG_ERROR' : (dbErr?.code ? `DB_ERROR_${dbErr.code}` : 'DB_PERSISTENCE_FAILED'),
               correlation_id: errorRef,
             },
             { status: 503 },
@@ -461,11 +519,24 @@ export async function handleSorComparisonRoute(
         }
       }
 
+      // Only after successful persistence (or non-strict dev fallback): transition session & populate memory stores
+      memoryFiles.set(file_id, committedRecord);
+      memoryItems.set(file_id, extraction.items);
+      memorySkipped.set(file_id, extraction.skippedRows);
+      memoryFileBuffers.delete(file_id);
+      if (isRevision && shouldSetActive) {
+        for (const sib of Array.from(memoryFiles.values())) {
+          if (sib.id !== file_id && sib.document_key === committedRecord.document_key) {
+            sib.is_active = false;
+          }
+        }
+      }
+
       // Refresh canonical groups with active files
       await ensureGroupsHydrated(true);
 
       return NextResponse.json({
-        file: fileRecord,
+        file: committedRecord,
         mapping,
         persisted: dbPersisted,
         summary: {
@@ -485,7 +556,7 @@ export async function handleSorComparisonRoute(
         return NextResponse.json({ error: 'file_id is required' }, { status: 400 });
       }
       const targetFile = memoryFiles.get(file_id);
-      if (!targetFile) {
+      if (!targetFile || targetFile.status === 'pending_confirmation') {
         return NextResponse.json({ error: 'File not found' }, { status: 404 });
       }
       const docKey =
@@ -495,6 +566,7 @@ export async function handleSorComparisonRoute(
           authority_code: targetFile.authority_code,
           sor_year: targetFile.sor_year,
           discipline: targetFile.discipline,
+          document_title: targetFile.document_title,
           tender_reference: targetFile.tender_reference,
         });
 
@@ -527,7 +599,9 @@ export async function handleSorComparisonRoute(
         success: true,
         active_file_id: targetFile.id,
         document_key: docKey,
-        files: Array.from(memoryFiles.values()),
+        files: Array.from(memoryFiles.values()).filter(
+          (f) => f.is_test !== true && f.status !== 'pending_confirmation',
+        ),
       });
     }
 
@@ -609,7 +683,9 @@ export async function handleSorComparisonRoute(
           // Fallback to in-memory files
         }
 
-        let filtered = Array.from(memoryFiles.values()).filter((f) => f.is_test !== true);
+        let filtered = Array.from(memoryFiles.values()).filter(
+          (f) => f.is_test !== true && f.status !== 'pending_confirmation',
+        );
         if (stateFilter && stateFilter !== 'all') {
           filtered = filtered.filter((f) => f.state_name?.toLowerCase() === stateFilter.toLowerCase());
         }
@@ -625,7 +701,9 @@ export async function handleSorComparisonRoute(
         return NextResponse.json(paginateArray(filtered, page, pageSize));
       }
       return NextResponse.json({
-        files: Array.from(memoryFiles.values()).filter((f) => f.is_test !== true),
+        files: Array.from(memoryFiles.values()).filter(
+          (f) => f.is_test !== true && f.status !== 'pending_confirmation',
+        ),
       });
     }
 
@@ -1341,7 +1419,9 @@ export async function handleSorComparisonRoute(
       }
 
       await ensureGroupsHydrated();
-      const files = Array.from(memoryFiles.values()).filter((f) => f.is_active !== false);
+      const files = Array.from(memoryFiles.values()).filter(
+        (f) => f.is_active !== false && f.status !== 'pending_confirmation' && f.is_test !== true,
+      );
       const groups = Array.from(memoryGroups.values());
 
       let totalItems = 0;
@@ -1350,7 +1430,7 @@ export async function handleSorComparisonRoute(
 
       for (const [fileId, items] of Array.from(memoryItems.entries())) {
         const file = memoryFiles.get(fileId);
-        if (file?.is_active === false) continue;
+        if (!file || file.is_active === false || file.status === 'pending_confirmation' || file.is_test === true) continue;
         for (const it of items) {
           totalItems++;
           if (it.state_name) {
@@ -1378,7 +1458,7 @@ export async function handleSorComparisonRoute(
         if (g.status !== 'active') continue;
         const mems = (g.members || []).filter((m) => {
           const f = m.file_id ? memoryFiles.get(m.file_id) : undefined;
-          return f ? f.is_active !== false && f.is_test !== true : true;
+          return f ? f.is_active !== false && f.is_test !== true && f.status !== 'pending_confirmation' : true;
         });
 
         const proposalStates = new Set(mems.map((m) => m.state_name));
@@ -1424,7 +1504,7 @@ export async function handleSorComparisonRoute(
           g.is_test !== true &&
           (g.members || []).some((m) => {
             const f = m.file_id ? memoryFiles.get(m.file_id) : undefined;
-            return f ? f.is_active !== false && f.is_test !== true : false;
+            return f ? f.is_active !== false && f.is_test !== true && f.status !== 'pending_confirmation' : false;
           }),
       );
 

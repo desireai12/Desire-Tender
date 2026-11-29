@@ -109,6 +109,7 @@ export const BoqSorComparisonView: React.FC = () => {
     tender_reference?: string;
     upload_type: 'new_document' | 'revision';
     target_revision_doc_key?: string;
+    confirm_independent?: boolean;
     gst_basis: GstBasis;
     selected_sheet: string;
     set_active?: boolean;
@@ -127,7 +128,12 @@ export const BoqSorComparisonView: React.FC = () => {
         const errMsg = errJson.correlation_id
           ? `${errJson.error} [Ref: ${errJson.correlation_id}]`
           : (errJson.error || `Extraction and persistence failed with status ${res.status}`);
-        throw new Error(errMsg);
+        const err: any = new Error(errMsg);
+        err.status = res.status;
+        err.code = errJson.code;
+        err.conflicting_file = errJson.conflicting_file;
+        err.document_key = errJson.document_key;
+        throw err;
       }
 
       const data = await res.json();

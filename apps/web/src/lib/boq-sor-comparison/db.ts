@@ -21,17 +21,173 @@ import type {
 
 let pool: Pool | null = null;
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export class DocumentIdentityConflictError extends Error {
+  code = 'DOCUMENT_IDENTITY_CONFLICT';
+  conflictingFile: {
+    id: string;
+    filename: string;
+    document_title: string | null;
+    tender_reference: string | null;
+    version_number: number;
+  };
+  documentKey: string;
+
+  constructor(
+    conflictingFile: {
+      id: string;
+      filename: string;
+      document_title: string | null;
+      tender_reference: string | null;
+      version_number: number;
+    },
+    documentKey: string,
+  ) {
+    super(
+      `An active document already exists for "${documentKey}" ("${conflictingFile.filename}", v${conflictingFile.version_number}). Confirm a distinct title/tender reference, confirm independent creation, or explicitly upload as a revision.`,
+    );
+    this.name = 'DocumentIdentityConflictError';
+    this.conflictingFile = conflictingFile;
+    this.documentKey = documentKey;
+  }
+}
+
+export class RevisionTargetNotFoundError extends Error {
+  code = 'REVISION_TARGET_NOT_FOUND';
+  documentKey: string;
+
+  constructor(documentKey: string) {
+    super(`Cannot upload revision: target document key "${documentKey}" does not exist in database.`);
+    this.name = 'RevisionTargetNotFoundError';
+    this.documentKey = documentKey;
+  }
+}
+
+export class ItemProvenanceError extends Error {
+  code = 'ITEM_PROVENANCE_ERROR';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'ItemProvenanceError';
+  }
+}
+
+export interface SaveFileAtomicOptions {
+  isRevision?: boolean;
+  targetRevisionDocKey?: string;
+  confirmIndependent?: boolean;
+  siblingVersionsToDeactivate?: string[];
+}
+
+function assertValidUuid(val: unknown, label: string): string {
+  if (typeof val !== 'string' || !UUID_REGEX.test(val)) {
+    throw new Error(`Invalid UUID supplied for ${label}: "${String(val)}"`);
+  }
+  return val;
+}
+
+function toStrictBoolean(val: any): boolean {
+  if (val === true || val === 1 || val === 'true' || val === '1') {
+    return true;
+  }
+  return false;
+}
+
+const VALID_GST_BASES = new Set(['ex_gst', 'incl_gst', 'unknown']);
+
+function prepareSorItemValues(
+  item: SorItemRecord,
+  fallbackFile?: Partial<Pick<SorFileRecord, 'state_name' | 'gst_basis' | 'selected_sheet' | 'is_test'>>,
+): any[] {
+  const itemId = item.id ? assertValidUuid(item.id, 'sor_items.id') : generateUUID();
+  item.id = itemId;
+  const fileId = assertValidUuid(item.file_id, 'sor_items.file_id');
+
+  const rawState = item.state_name ?? fallbackFile?.state_name;
+  const stateName = typeof rawState === 'string' ? rawState.trim() : '';
+  if (!stateName) {
+    throw new ItemProvenanceError(`Item provenance error (row ${String(item.source_row)}): state_name is required.`);
+  }
+
+  const rawSheet = item.sheet_name ?? fallbackFile?.selected_sheet;
+  const sheetName = typeof rawSheet === 'string' ? rawSheet.trim() : '';
+  if (!sheetName) {
+    throw new ItemProvenanceError(`Item provenance error (row ${String(item.source_row)}): sheet_name is required.`);
+  }
+
+  const sourceRow = item.source_row;
+  if (typeof sourceRow !== 'number' || !Number.isInteger(sourceRow) || sourceRow < 1) {
+    throw new ItemProvenanceError(
+      `Item provenance error (sheet "${sheetName}"): source_row must be an integer >= 1 (received ${String(sourceRow)}).`,
+    );
+  }
+
+  if (typeof item.raw_description !== 'string' || typeof item.full_description !== 'string') {
+    throw new ItemProvenanceError(
+      `Item provenance error (sheet "${sheetName}", row ${sourceRow}): raw_description and full_description must be strings.`,
+    );
+  }
+  if (item.raw_description.trim() === '' && item.full_description.trim() === '') {
+    throw new ItemProvenanceError(
+      `Item provenance error (sheet "${sheetName}", row ${sourceRow}): description cannot be completely blank.`,
+    );
+  }
+
+  const gstBasis = item.gst_basis || fallbackFile?.gst_basis;
+  if (!gstBasis || !VALID_GST_BASES.has(gstBasis)) {
+    throw new ItemProvenanceError(
+      `Item provenance error (sheet "${sheetName}", row ${sourceRow}): invalid gst_basis "${String(gstBasis)}".`,
+    );
+  }
+
+  return [
+    itemId,
+    fileId,
+    stateName,
+    item.item_no || null,
+    item.raw_description,
+    item.parent_description || null,
+    item.section_heading || null,
+    item.full_description,
+    item.unit || null,
+    item.unit_norm || null,
+    item.quantity ?? null,
+    item.rate_as_stated ?? null,
+    item.rate_ex_gst ?? null,
+    item.rate_incl_gst ?? null,
+    gstBasis,
+    item.amount ?? null,
+    item.category || null,
+    toStrictBoolean(item.is_addon),
+    toStrictBoolean(item.is_percentage_based),
+    toStrictBoolean(item.is_lump_sum),
+    toStrictBoolean(item.rate_derived),
+    item.flag_notes || null,
+    sheetName,
+    sourceRow,
+    Boolean(fallbackFile?.is_test),
+  ];
+}
+
 export function getDbPool(): Pool {
   if (!pool) {
-    const connStr = process.env.DATABASE_URL;
-    if (!connStr || typeof connStr !== 'string' || !connStr.trim()) {
+    const connStr = (process.env.DATABASE_URL || '').trim();
+    if (!connStr) {
       throw new Error('[DB_CONFIG_ERROR] DATABASE_URL environment variable is required and must be configured.');
     }
+    if (!connStr.startsWith('postgres://') && !connStr.startsWith('postgresql://')) {
+      throw new Error('[DB_CONFIG_ERROR] DATABASE_URL must start with postgresql:// or postgres://');
+    }
     pool = new Pool({
-      connectionString: connStr.trim(),
+      connectionString: connStr,
       ssl: { rejectUnauthorized: false },
       max: 10,
       idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+    });
+    pool.on('error', (err) => {
+      console.error('[SOR_DB_POOL_ERROR]', sanitizeDbError(err).message);
     });
   }
   return pool;
@@ -74,16 +230,18 @@ export function computeMappingHash(fullDesc: string, unit: string | null, stateN
 
 // 1. Files & Items Persistence
 export async function saveFileRecord(file: SorFileRecord): Promise<SorFileRecord> {
+  assertValidUuid(file.id, 'sor_files.id');
   const db = getDbPool();
   try {
-    // Attempt insert with complete versioning and fingerprinting schema
+    // Attempt insert with complete 26-column metadata, versioning, and fingerprinting schema
     await db.query(
       `INSERT INTO public.sor_files (
         id, filename, file_size, storage_path, detected_state, detection_confidence,
         state_confirmed, state_name, authority_code, sor_year, gst_basis,
         selected_sheet, header_row, total_rows, extracted_items_count, skipped_rows_count, status,
-        content_fingerprint, document_key, version_number, parent_file_id, is_active
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+        content_fingerprint, document_key, version_number, parent_file_id, is_active,
+        is_test, discipline, document_title, tender_reference
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
       ON CONFLICT (id) DO UPDATE SET
         state_confirmed = EXCLUDED.state_confirmed,
         state_name = EXCLUDED.state_name,
@@ -98,7 +256,11 @@ export async function saveFileRecord(file: SorFileRecord): Promise<SorFileRecord
         document_key = COALESCE(EXCLUDED.document_key, sor_files.document_key),
         version_number = COALESCE(EXCLUDED.version_number, sor_files.version_number),
         parent_file_id = COALESCE(EXCLUDED.parent_file_id, sor_files.parent_file_id),
-        is_active = COALESCE(EXCLUDED.is_active, sor_files.is_active);`,
+        is_active = COALESCE(EXCLUDED.is_active, sor_files.is_active),
+        is_test = EXCLUDED.is_test,
+        discipline = COALESCE(EXCLUDED.discipline, sor_files.discipline),
+        document_title = COALESCE(EXCLUDED.document_title, sor_files.document_title),
+        tender_reference = COALESCE(EXCLUDED.tender_reference, sor_files.tender_reference);`,
       [
         file.id,
         file.filename,
@@ -106,80 +268,39 @@ export async function saveFileRecord(file: SorFileRecord): Promise<SorFileRecord
         file.storage_path || null,
         file.detected_state || null,
         file.detection_confidence || 'LOW',
-        file.state_confirmed,
+        Boolean(file.state_confirmed),
         file.state_name || null,
         file.authority_code || null,
         file.sor_year || null,
         file.gst_basis,
         file.selected_sheet || null,
-        file.header_row || null,
+        file.header_row ?? null,
         file.total_rows || 0,
-        file.extracted_items_count,
-        file.skipped_rows_count,
+        file.extracted_items_count ?? 0,
+        file.skipped_rows_count ?? 0,
         file.status,
         file.content_fingerprint || null,
         file.document_key || null,
         file.version_number || 1,
         file.parent_file_id || null,
-        file.is_active !== undefined ? file.is_active : true,
+        file.is_active !== undefined ? Boolean(file.is_active) : true,
+        Boolean(file.is_test),
+        file.discipline || null,
+        file.document_title ?? null,
+        file.tender_reference ?? null,
       ],
     );
     return file;
   } catch (err: any) {
-    // Graceful recovery for PostgreSQL unique constraint collision (Code 23505)
-    // Occurs when another concurrent instance wins the insert race with the identical content_fingerprint
-    if (err?.code === '23505') {
-      if (file.content_fingerprint) {
-        console.warn(`[SOR_DB_RACE_DETECTED] Concurrent upload collision for hash ${file.content_fingerprint}. Fetching existing record.`);
-        const existing = await findFileByFingerprint(file.content_fingerprint);
-        if (existing) {
-          return existing;
-        }
+    // Graceful recovery for content fingerprint unique constraint collision (Code 23505)
+    if (err?.code === '23505' && err?.constraint === 'uq_sor_files_content_fingerprint' && file.content_fingerprint) {
+      console.warn(`[SOR_DB_RACE_DETECTED] Concurrent upload collision for hash ${file.content_fingerprint}. Fetching existing record.`);
+      const existing = await findFileByFingerprint(file.content_fingerprint);
+      if (existing) {
+        return existing;
       }
     }
-
-    if (err?.code === '42703') {
-      // Column does not exist in target database yet; fall back gracefully to legacy schema
-      await db.query(
-        `INSERT INTO public.sor_files (
-          id, filename, file_size, storage_path, detected_state, detection_confidence,
-          state_confirmed, state_name, authority_code, sor_year, gst_basis,
-          selected_sheet, header_row, total_rows, extracted_items_count, skipped_rows_count, status
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-        ON CONFLICT (id) DO UPDATE SET
-          state_confirmed = EXCLUDED.state_confirmed,
-          state_name = EXCLUDED.state_name,
-          authority_code = EXCLUDED.authority_code,
-          sor_year = EXCLUDED.sor_year,
-          gst_basis = EXCLUDED.gst_basis,
-          selected_sheet = EXCLUDED.selected_sheet,
-          extracted_items_count = EXCLUDED.extracted_items_count,
-          skipped_rows_count = EXCLUDED.skipped_rows_count,
-          status = EXCLUDED.status;`,
-        [
-          file.id,
-          file.filename,
-          file.file_size || 0,
-          file.storage_path || null,
-          file.detected_state || null,
-          file.detection_confidence || 'LOW',
-          file.state_confirmed,
-          file.state_name || null,
-          file.authority_code || null,
-          file.sor_year || null,
-          file.gst_basis,
-          file.selected_sheet || null,
-          file.header_row || null,
-          file.total_rows || 0,
-          file.extracted_items_count,
-          file.skipped_rows_count,
-          file.status,
-        ],
-      );
-      return file;
-    } else {
-      throw err;
-    }
+    throw err;
   }
 }
 
@@ -194,52 +315,26 @@ function generateUUID(): string {
   });
 }
 
-export async function saveExtractedItems(items: SorItemRecord[]): Promise<void> {
+export async function saveExtractedItems(items: SorItemRecord[], isTest = false): Promise<void> {
   if (items.length === 0) return;
+  // Validate all provenance requirements upfront before writing any batch
+  const preparedRows = items.map((item) => prepareSorItemValues(item, { is_test: isTest }));
   const db = getDbPool();
 
   const chunkSize = 50;
-  for (let c = 0; c < items.length; c += chunkSize) {
-    const chunk = items.slice(c, c + chunkSize);
+  for (let c = 0; c < preparedRows.length; c += chunkSize) {
+    const chunk = preparedRows.slice(c, c + chunkSize);
     const valuePlaceholders: string[] = [];
     const values: any[] = [];
     let pIdx = 1;
 
-    for (const item of chunk) {
-      if (!item.id) {
-        item.id = generateUUID();
-      }
+    for (const rowValues of chunk) {
       const p: string[] = [];
-      for (let i = 0; i < 24; i++) {
+      for (let i = 0; i < 25; i++) {
         p.push(`$${pIdx++}`);
       }
       valuePlaceholders.push(`(${p.join(', ')})`);
-      values.push(
-        item.id,
-        item.file_id,
-        item.state_name,
-        item.item_no || null,
-        item.raw_description,
-        item.parent_description || null,
-        item.section_heading || null,
-        item.full_description,
-        item.unit || null,
-        item.unit_norm || null,
-        item.quantity ?? null,
-        item.rate_as_stated ?? null,
-        item.rate_ex_gst ?? null,
-        item.rate_incl_gst ?? null,
-        item.gst_basis,
-        item.amount ?? null,
-        item.category || null,
-        item.is_addon,
-        item.is_percentage_based,
-        item.is_lump_sum,
-        item.rate_derived,
-        item.flag_notes || null,
-        item.sheet_name,
-        item.source_row,
-      );
+      values.push(...rowValues);
     }
 
     const query = `INSERT INTO public.sor_items (
@@ -247,7 +342,7 @@ export async function saveExtractedItems(items: SorItemRecord[]): Promise<void> 
       section_heading, full_description, unit, unit_norm, quantity,
       rate_as_stated, rate_ex_gst, rate_incl_gst, gst_basis, amount,
       category, is_addon, is_percentage_based, is_lump_sum, rate_derived,
-      flag_notes, sheet_name, source_row
+      flag_notes, sheet_name, source_row, is_test
     ) VALUES ${valuePlaceholders.join(', ')}
     ON CONFLICT (id) DO UPDATE SET
       rate_as_stated = EXCLUDED.rate_as_stated,
@@ -258,18 +353,134 @@ export async function saveExtractedItems(items: SorItemRecord[]): Promise<void> 
   }
 }
 
-// 1B. Atomic File & Extracted Items Persistence (Phase 4.3.8.1 Transaction Protection)
+// 1B. Atomic File, Revision & Extracted Items Persistence (Single PostgreSQL Transaction)
 export async function saveFileAndItemsAtomic(
   file: SorFileRecord,
   items: SorItemRecord[],
-  siblingVersionsToDeactivate?: string[],
+  optionsOrSiblings?: string[] | SaveFileAtomicOptions,
 ): Promise<SorFileRecord> {
+  // Validate identifiers, explicit siblings, and every item's provenance BEFORE touching the database
+  assertValidUuid(file.id, 'sor_files.id');
+  const opts: SaveFileAtomicOptions = Array.isArray(optionsOrSiblings)
+    ? { siblingVersionsToDeactivate: optionsOrSiblings, isRevision: optionsOrSiblings.length > 0 }
+    : (optionsOrSiblings || {});
+
+  const validatedSiblings = (opts.siblingVersionsToDeactivate || []).map((sid) =>
+    assertValidUuid(sid, 'siblingVersionsToDeactivate'),
+  );
+  const preparedItemRows = items.map((item) => prepareSorItemValues(item, file));
+
+  const willBeActive = file.is_active !== undefined ? Boolean(file.is_active) : true;
+  const isTest = Boolean(file.is_test);
+  const isRevision = Boolean(opts.isRevision);
+
   const pool = getDbPool();
   const client = await pool.connect();
   try {
+    // 1. Begin transaction & acquire advisory lock on target document identity
     await client.query('BEGIN');
 
-    // 1. Insert/update the file record within transaction
+    const lockKey = opts.targetRevisionDocKey || file.document_key || '';
+    if (lockKey) {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [lockKey]);
+    }
+
+    // 2. Validate target revision and document identity inside the lock
+    if (isRevision) {
+      const targetDocKey = opts.targetRevisionDocKey || file.document_key || '';
+      if (!targetDocKey) {
+        throw new RevisionTargetNotFoundError('');
+      }
+      if (file.document_key && file.document_key !== targetDocKey) {
+        throw new Error(
+          `Revision document_key mismatch: expected "${targetDocKey}", got "${file.document_key}".`,
+        );
+      }
+      file.document_key = targetDocKey;
+
+      const existingVersions = await client.query(
+        `SELECT id, version_number, parent_file_id, is_active
+         FROM public.sor_files
+         WHERE document_key = $1 AND is_test = $2 AND id != $3
+         ORDER BY version_number ASC`,
+        [targetDocKey, isTest, file.id],
+      );
+
+      if (existingVersions.rows.length === 0) {
+        throw new RevisionTargetNotFoundError(targetDocKey);
+      }
+
+      const maxVer = Math.max(...existingVersions.rows.map((r: any) => Number(r.version_number) || 1));
+      file.version_number = Math.max(file.version_number || 1, maxVer + 1);
+      file.parent_file_id = existingVersions.rows[0].parent_file_id || existingVersions.rows[0].id;
+    } else if (willBeActive && file.document_key) {
+      // Independent new_document uploads MUST NOT silently deactivate an existing active document
+      const conflictRes = await client.query(
+        `SELECT id, filename, document_title, tender_reference, version_number
+         FROM public.sor_files
+         WHERE document_key = $1 AND is_active = true AND is_test = $2 AND id != $3
+         LIMIT 1`,
+        [file.document_key, isTest, file.id],
+      );
+
+      if (conflictRes.rows.length > 0) {
+        const cRow = conflictRes.rows[0];
+        if (!opts.confirmIndependent) {
+          throw new DocumentIdentityConflictError(
+            {
+              id: cRow.id,
+              filename: cRow.filename,
+              document_title: cRow.document_title || null,
+              tender_reference: cRow.tender_reference || null,
+              version_number: Number(cRow.version_number) || 1,
+            },
+            file.document_key,
+          );
+        }
+
+        // Deterministic ordinal series assignment only on explicit confirmIndependent confirmation
+        const baseKey = file.document_key;
+        const seriesRes = await client.query(
+          `SELECT document_key FROM public.sor_files
+           WHERE (document_key = $1 OR document_key LIKE $2) AND is_test = $3`,
+          [baseKey, `${baseKey}::series_%`, isTest],
+        );
+        let maxSeries = 1;
+        for (const r of seriesRes.rows) {
+          const dk = String(r.document_key || '');
+          const m = dk.match(/::series_(\d+)$/);
+          if (m) {
+            const n = parseInt(m[1], 10);
+            if (n > maxSeries) maxSeries = n;
+          }
+        }
+        const assignedKey = `${baseKey}::series_${maxSeries + 1}`;
+        file.document_key = assignedKey;
+        await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [assignedKey]);
+      }
+    }
+
+    // 3. Deactivate previous active version (single canonical UPDATE, ONLY for explicit active revisions)
+    if (isRevision && willBeActive && file.document_key) {
+      if (validatedSiblings.length > 0) {
+        await client.query(
+          `UPDATE public.sor_files
+           SET is_active = false
+           WHERE (document_key = $1 OR id = ANY($4::uuid[]))
+             AND id != $2 AND is_active = true AND is_test = $3`,
+          [file.document_key, file.id, isTest, validatedSiblings],
+        );
+      } else {
+        await client.query(
+          `UPDATE public.sor_files
+           SET is_active = false
+           WHERE document_key = $1 AND id != $2 AND is_active = true AND is_test = $3`,
+          [file.document_key, file.id, isTest],
+        );
+      }
+    }
+
+    // 4. Insert/update the file record with all explicit metadata columns inside SAVEPOINT
     await client.query('SAVEPOINT sp_file_insert');
     try {
       await client.query(
@@ -277,8 +488,9 @@ export async function saveFileAndItemsAtomic(
           id, filename, file_size, storage_path, detected_state, detection_confidence,
           state_confirmed, state_name, authority_code, sor_year, gst_basis,
           selected_sheet, header_row, total_rows, extracted_items_count, skipped_rows_count, status,
-          content_fingerprint, document_key, version_number, parent_file_id, is_active
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+          content_fingerprint, document_key, version_number, parent_file_id, is_active,
+          is_test, discipline, document_title, tender_reference
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
         ON CONFLICT (id) DO UPDATE SET
           state_confirmed = EXCLUDED.state_confirmed,
           state_name = EXCLUDED.state_name,
@@ -293,7 +505,11 @@ export async function saveFileAndItemsAtomic(
           document_key = COALESCE(EXCLUDED.document_key, sor_files.document_key),
           version_number = COALESCE(EXCLUDED.version_number, sor_files.version_number),
           parent_file_id = COALESCE(EXCLUDED.parent_file_id, sor_files.parent_file_id),
-          is_active = COALESCE(EXCLUDED.is_active, sor_files.is_active);`,
+          is_active = COALESCE(EXCLUDED.is_active, sor_files.is_active),
+          is_test = EXCLUDED.is_test,
+          discipline = COALESCE(EXCLUDED.discipline, sor_files.discipline),
+          document_title = COALESCE(EXCLUDED.document_title, sor_files.document_title),
+          tender_reference = COALESCE(EXCLUDED.tender_reference, sor_files.tender_reference);`,
         [
           file.id,
           file.filename,
@@ -301,145 +517,59 @@ export async function saveFileAndItemsAtomic(
           file.storage_path || null,
           file.detected_state || null,
           file.detection_confidence || 'LOW',
-          file.state_confirmed,
+          Boolean(file.state_confirmed),
           file.state_name || null,
           file.authority_code || null,
           file.sor_year || null,
           file.gst_basis,
           file.selected_sheet || null,
-          file.header_row || null,
+          file.header_row ?? null,
           file.total_rows || 0,
-          file.extracted_items_count,
-          file.skipped_rows_count,
+          file.extracted_items_count ?? 0,
+          file.skipped_rows_count ?? 0,
           file.status,
           file.content_fingerprint || null,
           file.document_key || null,
           file.version_number || 1,
           file.parent_file_id || null,
-          file.is_active !== undefined ? file.is_active : true,
+          willBeActive,
+          isTest,
+          file.discipline || null,
+          file.document_title ?? null,
+          file.tender_reference ?? null,
         ],
       );
       await client.query('RELEASE SAVEPOINT sp_file_insert');
     } catch (insertErr: any) {
-      if (insertErr?.code === '23505' && file.content_fingerprint) {
+      await client.query('ROLLBACK TO SAVEPOINT sp_file_insert');
+      if (
+        insertErr?.code === '23505' &&
+        insertErr?.constraint === 'uq_sor_files_content_fingerprint' &&
+        file.content_fingerprint
+      ) {
         await client.query('ROLLBACK');
         const existing = await findFileByFingerprint(file.content_fingerprint);
         if (existing) return existing;
-        throw insertErr;
       }
-      if (insertErr?.code === '42703') {
-        // Fallback for missing versioning columns on unmigrated database
-        await client.query('ROLLBACK TO SAVEPOINT sp_file_insert');
-        await client.query(
-          `INSERT INTO public.sor_files (
-            id, filename, file_size, storage_path, detected_state, detection_confidence,
-            state_confirmed, state_name, authority_code, sor_year, gst_basis,
-            selected_sheet, header_row, total_rows, extracted_items_count, skipped_rows_count, status
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-          ON CONFLICT (id) DO UPDATE SET
-            state_confirmed = EXCLUDED.state_confirmed,
-            state_name = EXCLUDED.state_name,
-            authority_code = EXCLUDED.authority_code,
-            sor_year = EXCLUDED.sor_year,
-            gst_basis = EXCLUDED.gst_basis,
-            selected_sheet = EXCLUDED.selected_sheet,
-            extracted_items_count = EXCLUDED.extracted_items_count,
-            skipped_rows_count = EXCLUDED.skipped_rows_count,
-            status = EXCLUDED.status;`,
-          [
-            file.id,
-            file.filename,
-            file.file_size || 0,
-            file.storage_path || null,
-            file.detected_state || null,
-            file.detection_confidence || 'LOW',
-            file.state_confirmed,
-            file.state_name || null,
-            file.authority_code || null,
-            file.sor_year || null,
-            file.gst_basis,
-            file.selected_sheet || null,
-            file.header_row || null,
-            file.total_rows || 0,
-            file.extracted_items_count,
-            file.skipped_rows_count,
-            file.status,
-          ],
-        );
-      } else {
-        await client.query('ROLLBACK TO SAVEPOINT sp_file_insert');
-        throw insertErr;
-      }
+      throw insertErr;
     }
 
-    // 2. If deactivating sibling versions (for revision uploads)
-    if (siblingVersionsToDeactivate && siblingVersionsToDeactivate.length > 0) {
-      const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-      for (const sibId of siblingVersionsToDeactivate) {
-        if (!sibId || typeof sibId !== 'string' || !UUID_REGEX.test(sibId)) {
-          throw new Error(`Invalid UUID supplied for sibling deactivation: "${sibId}"`);
-        }
-      }
-
-      await client.query('SAVEPOINT sp_deactivate_siblings');
-      try {
-        await client.query(
-          `UPDATE public.sor_files SET is_active = false WHERE id = ANY($1::uuid[])`,
-          [siblingVersionsToDeactivate],
-        );
-        await client.query('RELEASE SAVEPOINT sp_deactivate_siblings');
-      } catch (deactErr: any) {
-        await client.query('ROLLBACK TO SAVEPOINT sp_deactivate_siblings');
-        if (deactErr?.code !== '42703') {
-          throw deactErr;
-        }
-      }
-    }
-
-    // 3. Batch insert items within the same client transaction
-    if (items.length > 0) {
+    // 5. Batch insert validated items within the same transaction
+    if (preparedItemRows.length > 0) {
       const chunkSize = 50;
-      for (let c = 0; c < items.length; c += chunkSize) {
-        const chunk = items.slice(c, c + chunkSize);
+      for (let c = 0; c < preparedItemRows.length; c += chunkSize) {
+        const chunk = preparedItemRows.slice(c, c + chunkSize);
         const valuePlaceholders: string[] = [];
         const values: any[] = [];
         let pIdx = 1;
 
-        for (const item of chunk) {
-          if (!item.id) {
-            item.id = generateUUID();
-          }
+        for (const rowValues of chunk) {
           const p: string[] = [];
-          for (let i = 0; i < 24; i++) {
+          for (let i = 0; i < 25; i++) {
             p.push(`$${pIdx++}`);
           }
           valuePlaceholders.push(`(${p.join(', ')})`);
-          values.push(
-            item.id,
-            item.file_id,
-            item.state_name,
-            item.item_no || null,
-            item.raw_description,
-            item.parent_description || null,
-            item.section_heading || null,
-            item.full_description,
-            item.unit || null,
-            item.unit_norm || null,
-            item.quantity ?? null,
-            item.rate_as_stated ?? null,
-            item.rate_ex_gst ?? null,
-            item.rate_incl_gst ?? null,
-            item.gst_basis,
-            item.amount ?? null,
-            item.category || null,
-            item.is_addon,
-            item.is_percentage_based,
-            item.is_lump_sum,
-            item.rate_derived,
-            item.flag_notes || null,
-            item.sheet_name,
-            item.source_row,
-          );
+          values.push(...rowValues);
         }
 
         const query = `INSERT INTO public.sor_items (
@@ -447,7 +577,7 @@ export async function saveFileAndItemsAtomic(
           section_heading, full_description, unit, unit_norm, quantity,
           rate_as_stated, rate_ex_gst, rate_incl_gst, gst_basis, amount,
           category, is_addon, is_percentage_based, is_lump_sum, rate_derived,
-          flag_notes, sheet_name, source_row
+          flag_notes, sheet_name, source_row, is_test
         ) VALUES ${valuePlaceholders.join(', ')}
         ON CONFLICT (id) DO UPDATE SET
           rate_as_stated = EXCLUDED.rate_as_stated,
@@ -458,6 +588,25 @@ export async function saveFileAndItemsAtomic(
       }
     }
 
+    // 6. Verify expected file and item persistence before commit
+    const verifyFileRes = await client.query(`SELECT id FROM public.sor_files WHERE id = $1`, [file.id]);
+    if (verifyFileRes.rows.length !== 1) {
+      throw new Error(`Persistence verification failed: sor_files record "${file.id}" not found before commit.`);
+    }
+    if (preparedItemRows.length > 0) {
+      const verifyItemsRes = await client.query(
+        `SELECT COUNT(*)::int AS cnt FROM public.sor_items WHERE file_id = $1`,
+        [file.id],
+      );
+      const insertedCount = Number(verifyItemsRes.rows[0]?.cnt ?? 0);
+      if (insertedCount !== preparedItemRows.length) {
+        throw new Error(
+          `Persistence verification failed: expected ${preparedItemRows.length} sor_items for file "${file.id}", found ${insertedCount}.`,
+        );
+      }
+    }
+
+    // 7. Commit atomic transaction
     await client.query('COMMIT');
     return file;
   } catch (err: any) {
@@ -698,12 +847,8 @@ export async function addUnitConversion(
 }
 
 // 7. DB Hydration Helpers
-export async function loadFilesFromDb(): Promise<SorFileRecord[]> {
-  const db = getDbPool();
-  const res = await db.query(
-    `SELECT * FROM public.sor_files WHERE is_test = false ORDER BY created_at ASC`
-  );
-  return res.rows.map((r: any) => ({
+function mapRowToSorFileRecord(r: any): SorFileRecord {
+  return {
     id: r.id,
     filename: r.filename,
     file_size: r.file_size,
@@ -714,6 +859,12 @@ export async function loadFilesFromDb(): Promise<SorFileRecord[]> {
     state_name: r.state_name,
     authority_code: r.authority_code,
     sor_year: r.sor_year,
+    discipline: r.discipline || undefined,
+    document_title: r.document_title ?? null,
+    tender_reference: r.tender_reference ?? null,
+    detected_sor_year_raw: r.detected_sor_year_raw,
+    is_revision: r.is_revision,
+    revision_confirmed: r.revision_confirmed,
     gst_basis: r.gst_basis,
     selected_sheet: r.selected_sheet,
     header_row: r.header_row,
@@ -726,48 +877,27 @@ export async function loadFilesFromDb(): Promise<SorFileRecord[]> {
     version_number: r.version_number ? Number(r.version_number) : 1,
     parent_file_id: r.parent_file_id || undefined,
     is_active: r.is_active !== undefined ? Boolean(r.is_active) : true,
+    is_test: r.is_test !== undefined ? Boolean(r.is_test) : false,
     created_at: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
-  }));
+  };
+}
+
+export async function loadFilesFromDb(): Promise<SorFileRecord[]> {
+  const db = getDbPool();
+  const res = await db.query(
+    `SELECT * FROM public.sor_files WHERE is_test = false ORDER BY created_at ASC`
+  );
+  return res.rows.map(mapRowToSorFileRecord);
 }
 
 export async function findFileByFingerprint(fingerprint: string): Promise<SorFileRecord | null> {
   const db = getDbPool();
-  try {
-    const res = await db.query(
-      `SELECT * FROM public.sor_files WHERE content_fingerprint = $1 AND is_test = false LIMIT 1`,
-      [fingerprint],
-    );
-    if (res.rows.length === 0) return null;
-    const r = res.rows[0];
-    return {
-      id: r.id,
-      filename: r.filename,
-      file_size: r.file_size,
-      storage_path: r.storage_path,
-      detected_state: r.detected_state,
-      detection_confidence: r.detection_confidence,
-      state_confirmed: r.state_confirmed,
-      state_name: r.state_name,
-      authority_code: r.authority_code,
-      sor_year: r.sor_year,
-      gst_basis: r.gst_basis,
-      selected_sheet: r.selected_sheet,
-      header_row: r.header_row,
-      total_rows: r.total_rows,
-      extracted_items_count: r.extracted_items_count,
-      skipped_rows_count: r.skipped_rows_count,
-      status: r.status,
-      content_fingerprint: r.content_fingerprint || undefined,
-      document_key: r.document_key || undefined,
-      version_number: r.version_number ? Number(r.version_number) : 1,
-      parent_file_id: r.parent_file_id || undefined,
-      is_active: r.is_active !== undefined ? Boolean(r.is_active) : true,
-      created_at: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
-    };
-  } catch {
-    // If column doesn't exist yet, return null gracefully
-    return null;
-  }
+  const res = await db.query(
+    `SELECT * FROM public.sor_files WHERE content_fingerprint = $1 AND is_test = false LIMIT 1`,
+    [fingerprint],
+  );
+  if (res.rows.length === 0) return null;
+  return mapRowToSorFileRecord(res.rows[0]);
 }
 
 export async function setActiveVersionInDb(fileId: string, documentKey: string): Promise<void> {
@@ -989,37 +1119,7 @@ export async function getPaginatedFilesFromDb(params: PaginationParams): Promise
   `;
   const filesRes = await db.query(filesQuery, [...values, pageSize, offset]);
 
-  const files: SorFileRecord[] = filesRes.rows.map((r: any) => ({
-    id: r.id,
-    filename: r.filename,
-    file_size: r.file_size,
-    storage_path: r.storage_path,
-    detected_state: r.detected_state,
-    detection_confidence: r.detection_confidence,
-    state_confirmed: r.state_confirmed,
-    state_name: r.state_name,
-    authority_code: r.authority_code,
-    sor_year: r.sor_year,
-    discipline: r.discipline,
-    document_title: r.document_title,
-    tender_reference: r.tender_reference,
-    detected_sor_year_raw: r.detected_sor_year_raw,
-    is_revision: r.is_revision,
-    revision_confirmed: r.revision_confirmed,
-    gst_basis: r.gst_basis,
-    selected_sheet: r.selected_sheet,
-    header_row: r.header_row,
-    total_rows: r.total_rows,
-    extracted_items_count: r.extracted_items_count,
-    skipped_rows_count: r.skipped_rows_count,
-    status: r.status,
-    content_fingerprint: r.content_fingerprint || undefined,
-    document_key: r.document_key || undefined,
-    version_number: r.version_number ? Number(r.version_number) : 1,
-    parent_file_id: r.parent_file_id || undefined,
-    is_active: r.is_active !== undefined ? Boolean(r.is_active) : true,
-    created_at: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
-  }));
+  const files: SorFileRecord[] = filesRes.rows.map(mapRowToSorFileRecord);
 
   const totalPages = Math.ceil(total / pageSize);
   return {

@@ -548,9 +548,33 @@ export interface DocumentIdentityParams {
 }
 
 /**
- * Computes logical document identity key from state, authority, discipline, year, and tender reference.
- * Prevents distinct engineering disciplines (Civil, Electrical, Mechanical) or independent tenders
- * from being combined into the same version history.
+ * Deterministic 32-bit FNV-1a hex digest used solely to preserve distinction
+ * when punctuation or symbols differ across titles/references.
+ */
+function fnv1aHex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function normalizeScopeSegment(raw: string): string {
+  const collapsed = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!collapsed) return '';
+  const slug = collapsed.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'untitled';
+  if (/[^a-z0-9 ]/.test(collapsed)) {
+    return `${slug}~${fnv1aHex(collapsed)}`;
+  }
+  return slug;
+}
+
+/**
+ * Computes logical document identity key from state, authority, discipline, year,
+ * document_title, and tender_reference.
+ * Produces identical canonical keys across `/upload` and `/confirm-and-extract`,
+ * keeps punctuation-only title differences distinct, and never uses random UUIDs.
  */
 export function computeDocumentKey(
   paramsOrState?: DocumentIdentityParams | string | null,
@@ -563,6 +587,7 @@ export function computeDocumentKey(
   let authority: string;
   let year: string;
   let disc: string;
+  let title: string;
   let tender: string;
 
   if (paramsOrState && typeof paramsOrState === 'object') {
@@ -570,22 +595,36 @@ export function computeDocumentKey(
     authority = paramsOrState.authority_code || 'unassigned_auth';
     year = paramsOrState.sor_year || 'unspecified_year';
     disc = paramsOrState.discipline || 'civil';
+    title = paramsOrState.document_title || '';
     tender = paramsOrState.tender_reference || '';
   } else {
     state = (paramsOrState as string) || 'unassigned_state';
     authority = authorityCode || 'unassigned_auth';
     year = sorYear || 'unspecified_year';
     disc = discipline || 'civil';
+    title = '';
     tender = tenderRef || '';
   }
 
-  const s = state.trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
-  const a = authority.trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
-  const d = disc.trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
-  const y = year.trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
-  const t = tender.trim() ? `::${tender.trim().toLowerCase().replace(/[^a-z0-9]/g, '_')}` : '';
+  const s = state.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'unassigned_state';
+  const a = authority.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'unassigned_auth';
+  const d = disc.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'civil';
+  const y = year.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'unspecified_year';
 
-  return `${s}::${a}::${d}::${y}${t}`;
+  const base = `${s}::${a}::${d}::${y}`;
+  const titleSeg = normalizeScopeSegment(title);
+  const refSeg = normalizeScopeSegment(tender);
+
+  if (titleSeg && refSeg && titleSeg !== refSeg) {
+    return `${base}::${titleSeg}::ref_${refSeg}`;
+  }
+  if (refSeg) {
+    return `${base}::ref_${refSeg}`;
+  }
+  if (titleSeg) {
+    return `${base}::${titleSeg}`;
+  }
+  return base;
 }
 
 /**
