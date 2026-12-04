@@ -18,6 +18,48 @@
 import type { GenericCompanyEvidenceRef } from './genericTenderEvaluator';
 
 export type UiDisplayStatus = 'PASS' | 'FAIL' | 'CANNOT CHECK' | 'INFO';
+export type EvaluationJvMode = 'desire_alone' | 'with_jv';
+
+export interface JvSubmissionValidationResult {
+  valid: boolean;
+  jvMode: EvaluationJvMode;
+  effectiveJvPartnerId: string;
+  error: string | null;
+}
+
+/**
+ * Validates submission-time JV configuration:
+ * - Default mode `'desire_alone'` never attaches or injects a JV partner.
+ * - `'with_jv'` requires an explicitly selected non-empty JV partner ID.
+ */
+export function validateEligibilitySubmissionJvConfig(
+  jvMode: EvaluationJvMode,
+  selectedJvPartnerId: string
+): JvSubmissionValidationResult {
+  const cleanId = String(selectedJvPartnerId || '').trim();
+  if (jvMode === 'with_jv') {
+    if (!cleanId) {
+      return {
+        valid: false,
+        jvMode: 'with_jv',
+        effectiveJvPartnerId: '',
+        error: 'Please select a JV Partner before running With JV analysis, or switch to Desire Alone.',
+      };
+    }
+    return {
+      valid: true,
+      jvMode: 'with_jv',
+      effectiveJvPartnerId: cleanId,
+      error: null,
+    };
+  }
+  return {
+    valid: true,
+    jvMode: 'desire_alone',
+    effectiveJvPartnerId: '',
+    error: null,
+  };
+}
 
 export const fmtSafeVal = (
   val: unknown,
@@ -50,8 +92,8 @@ export function isVisionPipelineReport(report: any): boolean {
   if (!report || typeof report !== 'object') return false;
   return Boolean(
     report.pipeline === 'vision_c4_generic' ||
-      report.subjective_ai_scoring_disabled === true ||
-      report.score_mode === 'DETERMINISTIC_NON_PERCENTAGE'
+    report.subjective_ai_scoring_disabled === true ||
+    report.score_mode === 'DETERMINISTIC_NON_PERCENTAGE'
   );
 }
 
@@ -74,24 +116,24 @@ export function resolveJvSelection(
   const hasSelectedPartner = cleanId.length > 0;
   const foundPartner = hasSelectedPartner
     ? companies.find((c) => c.id === cleanId) || {
-        id: cleanId,
-        name: cleanId,
-        type: 'JV Partner',
-      }
+      id: cleanId,
+      name: cleanId,
+      type: 'JV Partner',
+    }
     : null;
 
   const jvEval = report?.jv_evaluation;
   const policyStatus: 'PERMITTED' | 'PROHIBITED' | 'NOT_SPECIFIED' =
     jvEval?.policyStatus === 'PERMITTED' ||
-    jvEval?.policyStatus === 'PROHIBITED' ||
-    jvEval?.policyStatus === 'NOT_SPECIFIED'
+      jvEval?.policyStatus === 'PROHIBITED' ||
+      jvEval?.policyStatus === 'NOT_SPECIFIED'
       ? jvEval.policyStatus
       : 'NOT_SPECIFIED';
 
   const poolingPermitted = Boolean(
     hasSelectedPartner &&
-      policyStatus === 'PERMITTED' &&
-      jvEval?.poolingPermitted === true
+    policyStatus === 'PERMITTED' &&
+    jvEval?.poolingPermitted === true
   );
 
   let policyNotice = 'No JV partner selected — evaluating Desire Energy Alone.';
@@ -242,6 +284,47 @@ export interface VisionNormalizedCriterion {
   page_ref: string;
   source_page: number | null;
   company_evidence_refs: GenericCompanyEvidenceRef[];
+  audited_category?: string;
+  parameter_key?: string;
+  materiality?: string;
+  measurement_conditions?: string;
+  missing_evidence?: string | null;
+  review_status?: string;
+  interpreted_requirement?: string;
+  extracted_company_values?: string;
+  comparison_or_calculation_performed?: string | null;
+  ai_verification_reasoning?: string;
+  evidence_assessment_state?: string | null;
+  rule_constraint_applied?: string | null;
+  verification_mode?: string;
+  verification_model_used?: string | null;
+}
+
+export type CanonicalOverallVerdictDisplay =
+  | 'ELIGIBLE'
+  | 'NOT ELIGIBLE'
+  | 'CANNOT DETERMINE'
+  | 'INCOMPLETE EXTRACTION';
+
+export interface CanonicalCriterionCounts {
+  total: number;
+  financial: number;
+  technical: number;
+  others: number;
+  checklistTermsScope: number;
+  passCount: number;
+  failCount: number;
+  cannotCheckCount: number;
+  infoCount: number;
+}
+
+export interface BannerPresentationSummary {
+  canonicalOverallVerdict: CanonicalOverallVerdictDisplay;
+  compactOverallVerdictBadge: 'ELIGIBLE' | 'NOT ELIGIBLE' | 'CANNOT DETERMINE' | 'INCOMPLETE';
+  bannerVerdictText: string;
+  corporateQualificationLabel: 'PASS' | 'FAIL' | 'CANNOT CHECK';
+  proposalReadinessLabel: 'READY' | 'INCOMPLETE';
+  verdictTone: 'emerald' | 'amber' | 'rose';
 }
 
 export interface DerivedVisionPerspectiveData {
@@ -253,6 +336,7 @@ export interface DerivedVisionPerspectiveData {
   overallVerdict: string;
   corporateQualificationStatus: string;
   proposalReadinessStatus: string;
+  bannerPresentation: BannerPresentationSummary;
   isNewEngine: true;
   rendered_text?: string;
   score: null;
@@ -282,6 +366,7 @@ export interface DerivedVisionPerspectiveData {
     submission_items: number;
     contract_items: number;
   };
+  canonical_counts: CanonicalCriterionCounts;
   orderedCriteria: VisionNormalizedCriterion[];
   checkedCriteria: VisionNormalizedCriterion[];
   uncheckedCriteria: VisionNormalizedCriterion[];
@@ -338,8 +423,11 @@ export function deriveVisionPerspectiveData(
     ? report.clauses_breakdown
     : [];
 
-  // Reconstruct ordered clauses strictly in Financial -> Technical -> Others order
-  const normalizedAll: VisionNormalizedCriterion[] = rawClauses.map((c: any, idx: number) => {
+  // Reconstruct ordered clauses strictly in Financial -> Technical -> Others order,
+  // using the same canonical deduplication signature as the 4-tab view model.
+  const seenVisionKeys = new Set<string>();
+  const normalizedAll: VisionNormalizedCriterion[] = [];
+  rawClauses.forEach((c: any, idx: number) => {
     const evalStatus = normalizeCriterionDisplayStatus(c);
     const reqTypeRaw = String(c?.requirement_type || 'Others');
     const requirementType: 'Financial' | 'Technical' | 'Others' =
@@ -359,13 +447,21 @@ export function deriveVisionPerspectiveData(
       ? c.company_evidence_refs
       : [];
 
-    return {
-      criterion_id: fmtSafeVal(c?.criterion_id || c?.clause_no, `CRIT_${idx + 1}`),
-      clause_no: fmtSafeVal(c?.clause_no || c?.clause_number, `C-${idx + 1}`),
+    const critId = fmtSafeVal(c?.criterion_id || c?.clause_no, `CRIT_${idx + 1}`);
+    const clauseNo = fmtSafeVal(c?.clause_no || c?.clause_number, `C-${idx + 1}`);
+    const sourcePage = typeof c?.source_page === 'number' ? c.source_page : null;
+    const tenderReq = fmtSafeVal(c?.tender_requirement, 'Not Specified in Document');
+    const dedupSig = buildCriterionDedupSignature(critId, clauseNo, sourcePage, tenderReq);
+    if (seenVisionKeys.has(dedupSig)) return;
+    seenVisionKeys.add(dedupSig);
+
+    normalizedAll.push({
+      criterion_id: critId,
+      clause_no: clauseNo,
       clause_title: fmtSafeVal(c?.clause_title, 'Extracted Criterion'),
       requirement_type: requirementType,
       clause_group: clauseGroup,
-      tender_requirement: fmtSafeVal(c?.tender_requirement, 'Not Specified in Document'),
+      tender_requirement: tenderReq,
       required_value: fmtSafeVal(c?.required_value, fmtSafeVal(c?.tender_requirement)),
       extracted_value: c?.extracted_value ?? null,
       extracted_unit: c?.extracted_unit ?? null,
@@ -380,13 +476,27 @@ export function deriveVisionPerspectiveData(
       gap_notes: fmtSafeVal(c?.explanation || c?.gap_notes, 'None'),
       explanation: fmtSafeVal(c?.explanation || c?.gap_notes, 'Evaluated deterministically.'),
       required_doc: fmtSafeVal(c?.required_doc, 'Upload verified supporting document'),
+      audited_category: c?.audited_category,
+      parameter_key: c?.parameter_key,
+      materiality: c?.materiality,
+      measurement_conditions: c?.measurement_conditions,
+      missing_evidence: c?.missing_evidence ?? null,
+      review_status: c?.review_status,
+      interpreted_requirement: c?.interpreted_requirement,
+      extracted_company_values: c?.extracted_company_values,
+      comparison_or_calculation_performed: c?.comparison_or_calculation_performed ?? null,
+      ai_verification_reasoning: c?.ai_verification_reasoning,
+      evidence_assessment_state: c?.evidence_assessment_state ?? null,
+      rule_constraint_applied: c?.rule_constraint_applied ?? null,
+      verification_mode: c?.verification_mode,
+      verification_model_used: c?.verification_model_used ?? null,
       page_ref: fmtSafeVal(
         c?.page_ref,
-        c?.source_page ? `Page ${c.source_page}` : 'Not Specified in Document'
+        sourcePage ? `Page ${sourcePage}` : 'Not Specified in Document'
       ),
-      source_page: typeof c?.source_page === 'number' ? c.source_page : null,
+      source_page: sourcePage,
       company_evidence_refs: evidenceRefs,
-    };
+    });
   });
 
   normalizedAll.sort(
@@ -414,6 +524,36 @@ export function deriveVisionPerspectiveData(
   );
   const passedCount = qualificationCriteria.filter((c) => c.evaluation_status === 'PASS').length;
   const failedCount = qualificationCriteria.filter((c) => c.evaluation_status === 'FAIL').length;
+
+  const canonicalClassified = normalizedAll.map((c) => ({
+    category: classifyUnifiedCategory(c).category,
+    evaluation_status: c.evaluation_status,
+  }));
+  const canonicalCounts = computeCanonicalCriterionCounts(canonicalClassified);
+  const pendingProposalCount = deduplicateProposalReadinessItems(
+    report?.dual_evaluation?.proposal_readiness?.missing_items,
+    normalizedAll
+      .filter((c) => classifyUnifiedCategory(c).category === 'Checklist / Terms / Scope')
+      .map((c) => ({
+        criterion_id: c.criterion_id,
+        clause_number: c.clause_no,
+        source_page: c.source_page,
+        requirement_summary: c.clause_title,
+        evaluation_status: c.evaluation_status,
+      }))
+  ).length;
+  const bannerPresentation = deriveBannerPresentationSummary(
+    report,
+    canonicalClassified,
+    pendingProposalCount
+  );
+  const canonicalExecutiveSummary =
+    canonicalClassified.length > 0
+      ? buildCanonicalCategorySummaryText(canonicalClassified, true)
+      : fmtSafeVal(
+          report?.executive_summary || report?.summary_line,
+          'Deterministic Vision eligibility evaluation completed.'
+        );
 
   const pageNums = normalizedAll
     .map((c) => c.source_page ?? parseInt(c.page_ref.replace(/\D/g, ''), 10))
@@ -501,20 +641,20 @@ export function deriveVisionPerspectiveData(
 
   const referenceHints = Array.isArray(report?.reference_hints)
     ? report.reference_hints.map((h: any) => ({
-        sourceDataset: fmtSafeVal(h?.sourceDataset, 'historical_tenders'),
-        recordId: fmtSafeVal(h?.recordId, 'N/A'),
-        title: fmtSafeVal(h?.title, 'Historical Reference'),
-        state: h?.state ?? null,
-        department: h?.department ?? null,
-        valueCr: typeof h?.valueCr === 'number' && !Number.isNaN(h.valueCr) ? h.valueCr : null,
-        status: h?.status ?? null,
-        isProofOfEligibility: false as const,
-        nonEvaluativeOnly: true as const,
-        advisoryNote: fmtSafeVal(
-          h?.advisoryNote,
-          'Non-evaluative historical context only — never establishes eligibility.'
-        ),
-      }))
+      sourceDataset: fmtSafeVal(h?.sourceDataset, 'historical_tenders'),
+      recordId: fmtSafeVal(h?.recordId, 'N/A'),
+      title: fmtSafeVal(h?.title, 'Historical Reference'),
+      state: h?.state ?? null,
+      department: h?.department ?? null,
+      valueCr: typeof h?.valueCr === 'number' && !Number.isNaN(h.valueCr) ? h.valueCr : null,
+      status: h?.status ?? null,
+      isProofOfEligibility: false as const,
+      nonEvaluativeOnly: true as const,
+      advisoryNote: fmtSafeVal(
+        h?.advisoryNote,
+        'Non-evaluative historical context only — never establishes eligibility.'
+      ),
+    }))
     : [];
 
   return {
@@ -529,21 +669,19 @@ export function deriveVisionPerspectiveData(
     overallVerdict,
     corporateQualificationStatus: corpStatus,
     proposalReadinessStatus: propStatus,
+    bannerPresentation,
     isNewEngine: true,
     rendered_text: report?.rendered_text,
     score: null,
-    fulfilled_pct: `${corpStatus} (${passedCount} PASS / ${failedCount} FAIL / ${uncheckedCriteria.length} CANNOT CHECK)`,
+    fulfilled_pct: `${bannerPresentation.corporateQualificationLabel} (${canonicalCounts.passCount} PASS / ${canonicalCounts.failCount} FAIL / ${canonicalCounts.cannotCheckCount} CANNOT CHECK)`,
     recommendation: fmtSafeVal(
       report?.recommendation,
       'Review deterministic clause findings and verified company evidence.'
     ),
     headerDetails,
     dynamicPageRange,
-    totalClauseCount: normalizedAll.length,
-    executive_summary: fmtSafeVal(
-      report?.executive_summary || report?.summary_line,
-      'Deterministic Vision eligibility evaluation completed.'
-    ),
+    totalClauseCount: canonicalCounts.total,
+    executive_summary: canonicalExecutiveSummary,
     summary_counts: {
       total_criteria: qualificationCriteria.length,
       checked_count: checkedCriteria.length,
@@ -553,6 +691,7 @@ export function deriveVisionPerspectiveData(
       submission_items: submissionClauses.length,
       contract_items: contractClauses.length,
     },
+    canonical_counts: canonicalCounts,
     orderedCriteria: normalizedAll,
     checkedCriteria,
     uncheckedCriteria,
@@ -560,9 +699,9 @@ export function deriveVisionPerspectiveData(
     contractClauses,
     topSummaryItems: mapTopCardItems(report?.top_card, report?.sections),
     tabScores: {
-      desire: corpStatus,
+      desire: bannerPresentation.compactOverallVerdictBadge,
       jv: jvResolution.hasSelectedPartner ? jvResolution.policyStatus : 'NO PARTNER',
-      combined: jvResolution.poolingPermitted ? verdict : 'POOLING BLOCKED',
+      combined: jvResolution.poolingPermitted ? bannerPresentation.compactOverallVerdictBadge : 'POOLING BLOCKED',
     },
     auditWarnings,
     missingPages,
@@ -604,8 +743,9 @@ export function buildPrintableEligibilityReportHtml(
     ? perspective.auditWarnings
     : [];
 
+  const bannerPres: BannerPresentationSummary | undefined = perspective?.bannerPresentation;
   const summaryLine = isVision
-    ? `<strong>Verdict:</strong> ${escapeHtml(perspective.verdict)} | <strong>Corporate Qualification:</strong> ${escapeHtml(perspective.corporateQualificationStatus)} | <strong>Proposal Readiness:</strong> ${escapeHtml(perspective.proposalReadinessStatus)} | <strong>JV Mode:</strong> ${escapeHtml(perspective.jvResolution?.policyStatus || 'DESIRE_ALONE')}`
+    ? `<strong>Verdict:</strong> ${escapeHtml(bannerPres?.bannerVerdictText ?? perspective.verdict)} | <strong>Corporate Qualification:</strong> ${escapeHtml(bannerPres?.corporateQualificationLabel ?? perspective.corporateQualificationStatus)} | <strong>Proposal Readiness:</strong> ${escapeHtml(bannerPres?.proposalReadinessLabel ?? perspective.proposalReadinessStatus)} | <strong>JV Mode:</strong> ${escapeHtml(perspective.jvResolution?.policyStatus || 'DESIRE_ALONE')}`
     : `<strong>Verdict:</strong> ${escapeHtml(perspective.verdict)} | <strong>Score:</strong> ${escapeHtml(perspective.fulfilled_pct ?? 'N/A')} (passed ${perspective?.summary_counts?.matched ?? 0} ÷ checked ${perspective?.summary_counts?.checked_count ?? 0})`;
 
   const renderBadgeClass = (st: string) => {
@@ -718,11 +858,11 @@ export function buildPrintableEligibilityReportHtml(
           </thead>
           <tbody>
             ${rowsToPrint.map((c: any) => {
-              const statusLabel = isVision ? (c.evaluation_status || 'CANNOT CHECK') : (c.active_status || 'CANNOT BE CHECKED');
-              const refsHtml = Array.isArray(c.company_evidence_refs) && c.company_evidence_refs.length > 0
-                ? `<div style="margin-top:3px;font-size:7pt;color:#475569;">${c.company_evidence_refs.map((r: any) => `${escapeHtml(r.sourceDocument)} [${escapeHtml(r.sourcePageOrRef)}] (${escapeHtml(r.verificationStatus)}${r.validUpto ? `, valid=${escapeHtml(r.validUpto)}` : ''}${r.isExpired ? ', EXPIRED' : ''})`).join('; ')}</div>`
-                : '';
-              return `
+    const statusLabel = isVision ? (c.evaluation_status || 'CANNOT CHECK') : (c.active_status || 'CANNOT BE CHECKED');
+    const refsHtml = Array.isArray(c.company_evidence_refs) && c.company_evidence_refs.length > 0
+      ? `<div style="margin-top:3px;font-size:7pt;color:#475569;">${c.company_evidence_refs.map((r: any) => `${escapeHtml(r.sourceDocument)} [${escapeHtml(r.sourcePageOrRef)}] (${escapeHtml(r.verificationStatus)}${r.validUpto ? `, valid=${escapeHtml(r.validUpto)}` : ''}${r.isExpired ? ', EXPIRED' : ''})`).join('; ')}</div>`
+      : '';
+    return `
                 <tr>
                   <td><strong>${escapeHtml(fmtSafeVal(c.requirement_type))}</strong><br/>${escapeHtml(fmtSafeVal(c.clause_no))} (${escapeHtml(fmtSafeVal(c.page_ref))})<br/>${escapeHtml(fmtSafeVal(c.clause_title))}</td>
                   <td>${escapeHtml(fmtSafeVal(c.tender_requirement))}</td>
@@ -731,7 +871,7 @@ export function buildPrintableEligibilityReportHtml(
                   <td>${escapeHtml(fmtSafeVal(c.explanation || c.gap_notes, 'None'))}</td>
                 </tr>
               `;
-            }).join('')}
+  }).join('')}
           </tbody>
         </table>
 
@@ -742,4 +882,936 @@ export function buildPrintableEligibilityReportHtml(
       </body>
     </html>
   `;
+}
+
+// ─── PHASE D3L: UNIFIED 4-TAB CHECK ELIGIBILITY MODEL & GUARDRAILS ───────────
+
+export type CriterionReviewCategory =
+  | 'Financial'
+  | 'Technical'
+  | 'Others'
+  | 'Checklist / Terms / Scope';
+
+export type CriterionReviewerWorkflowStatus = 'VERIFIED' | 'APPROVED' | 'EDITED' | 'REJECTED';
+
+export interface UnifiedCriterionReviewItem {
+  criterion_id: string;
+  clause_number: string;
+  source_page: number | null;
+  category: CriterionReviewCategory;
+  audited_category: string;
+  materiality: string;
+  materiality_group: 'MANDATORY' | 'CONTRACT_INFO';
+  requirement_summary: string;
+  verbatim_quote: string;
+  parameter_key: string;
+  extracted_value: string | number | null;
+  extracted_unit: string | null;
+  measurement_conditions: string;
+  company_evidence_summary: string;
+  company_evidence_refs: GenericCompanyEvidenceRef[];
+  evidence_sources: string[];
+  verification_status: string;
+  review_status: CriterionReviewerWorkflowStatus;
+  evaluation_status: UiDisplayStatus;
+  missing_evidence_or_explanation: string;
+  interpreted_requirement?: string;
+  extracted_company_values?: string;
+  comparison_or_calculation_performed?: string;
+  ai_verification_reasoning?: string;
+  evidence_assessment_state?: string;
+  rule_constraint_applied?: string;
+  verification_mode?: string;
+  verification_model_used?: string | null;
+  edited_value?: string;
+  correction_reason?: string;
+}
+
+export interface UnifiedReconstructedCell {
+  value: string;
+  colSpan: number;
+  rowSpan: number;
+  unit?: string | null;
+  isEmptyStructural?: boolean;
+  uncertaintyFlag?: string;
+  uncertaintyReason?: string | null;
+}
+
+export interface UnifiedReconstructedRow {
+  rowIndex: number;
+  sourcePage: number;
+  isHeaderRow: boolean;
+  isSubtotalOrTotalRow: boolean;
+  cells: UnifiedReconstructedCell[];
+}
+
+export interface UnifiedReconstructedTable {
+  table_index: number;
+  table_identifier: string;
+  title: string;
+  start_page: number;
+  end_page: number;
+  category: string;
+  is_multi_page: boolean;
+  continues_from_previous_page: boolean;
+  continues_to_next_page: boolean;
+  header_levels: Array<{
+    level: number;
+    headers: Array<{ title: string; colSpan: number; rowSpan: number }>;
+  }>;
+  flat_headers: string[];
+  rows: UnifiedReconstructedRow[];
+  footnotes: string[];
+  reconstruction_confidence: number;
+  reliability_status: 'RELIABLE' | 'NEEDS_REVIEW' | 'UNRELIABLE';
+  quality_issues: string[];
+  financial_total_checks: Array<{
+    totalRowIndex: number;
+    colIndex: number;
+    declaredTotal: number;
+    computedSum: number;
+    unit: string | null;
+    matches: boolean;
+    reason: string;
+  }>;
+}
+
+export interface UnifiedDualEvaluationView {
+  corporate_qualification: {
+    status: 'PASS' | 'FAIL' | 'CANNOT CHECK';
+    summary: string;
+    financial_status: 'PASS' | 'FAIL' | 'CANNOT CHECK';
+    technical_status: 'PASS' | 'FAIL' | 'CANNOT CHECK';
+    others_status: 'PASS' | 'FAIL' | 'CANNOT CHECK';
+  };
+  proposal_readiness: {
+    status: 'READY' | 'INCOMPLETE';
+    summary: string;
+    missing_items: string[];
+  };
+  overall_verdict: 'ELIGIBLE' | 'NOT ELIGIBLE' | 'CANNOT DETERMINE' | 'INCOMPLETE EXTRACTION';
+  overall_verdict_text: string;
+  jv_evaluation: {
+    policyStatus: 'PERMITTED' | 'PROHIBITED' | 'NOT_SPECIFIED';
+    selectedPartnerName: string | null;
+    poolingPermitted: boolean;
+    reason: string;
+    sourcePage: number | null;
+    sourceQuote: string | null;
+  };
+  completeness_warnings: string[];
+}
+
+export interface CheckEligibilityFourTabModel {
+  criteria: UnifiedCriterionReviewItem[];
+  counts: {
+    total: number;
+    financial: number;
+    technical: number;
+    others: number;
+    checklistTermsScope: number;
+    passCount: number;
+    failCount: number;
+    cannotCheckCount: number;
+    infoCount: number;
+  };
+  tables: UnifiedReconstructedTable[];
+  dualEvaluation: UnifiedDualEvaluationView;
+  finalReport: {
+    tenderTitle: string;
+    tenderReference: string;
+    filename: string;
+    executiveSummary: string;
+    financialCriteria: UnifiedCriterionReviewItem[];
+    technicalCriteria: UnifiedCriterionReviewItem[];
+    otherCriteria: UnifiedCriterionReviewItem[];
+    missingDocuments: string[];
+    auditWarnings: string[];
+    renderedText: string;
+    markdownReport: string;
+  };
+}
+
+function buildCriterionDedupSignature(
+  critId: string,
+  clauseNo: string,
+  sourcePage: number | null,
+  quote: string
+): string {
+  return `${critId}::${clauseNo}::${sourcePage ?? ''}::${quote.slice(0, 60).toLowerCase()}`;
+}
+
+export function computeCanonicalCriterionCounts(
+  items: Array<{ category: CriterionReviewCategory; evaluation_status: UiDisplayStatus }>
+): CanonicalCriterionCounts {
+  return {
+    total: items.length,
+    financial: items.filter((c) => c.category === 'Financial').length,
+    technical: items.filter((c) => c.category === 'Technical').length,
+    others: items.filter((c) => c.category === 'Others').length,
+    checklistTermsScope: items.filter((c) => c.category === 'Checklist / Terms / Scope').length,
+    passCount: items.filter((c) => c.evaluation_status === 'PASS').length,
+    failCount: items.filter((c) => c.evaluation_status === 'FAIL').length,
+    cannotCheckCount: items.filter((c) => c.evaluation_status === 'CANNOT CHECK').length,
+    infoCount: items.filter((c) => c.evaluation_status === 'INFO').length,
+  };
+}
+
+function formatCategoryCountLine(
+  label: string,
+  items: Array<{ evaluation_status: UiDisplayStatus }>
+): string {
+  const pass = items.filter((i) => i.evaluation_status === 'PASS').length;
+  const fail = items.filter((i) => i.evaluation_status === 'FAIL').length;
+  const cannot = items.filter((i) => i.evaluation_status === 'CANNOT CHECK').length;
+  const info = items.filter((i) => i.evaluation_status === 'INFO').length;
+  return `${label}: ${pass} PASS, ${fail} FAIL, ${cannot} CANNOT CHECK${info > 0 ? `, ${info} INFO` : ''}.`;
+}
+
+export function buildCanonicalCategorySummaryText(
+  items: Array<{ category: CriterionReviewCategory; evaluation_status: UiDisplayStatus }>,
+  includeChecklistSection: boolean = true
+): string {
+  const fin = items.filter((i) => i.category === 'Financial');
+  const tech = items.filter((i) => i.category === 'Technical');
+  const oth = items.filter((i) => i.category === 'Others');
+  const chk = items.filter((i) => i.category === 'Checklist / Terms / Scope');
+  const parts = [
+    formatCategoryCountLine('Financial', fin),
+    formatCategoryCountLine('Technical', tech),
+    formatCategoryCountLine('Others', oth),
+  ];
+  if (includeChecklistSection && chk.length > 0) {
+    parts.push(formatCategoryCountLine('Proposal Readiness / Checklist', chk));
+  }
+  return parts.join(' ');
+}
+
+function extractLeadingCriterionId(text: string): string | null {
+  const match = String(text || '').trim().match(/^\[?([A-Za-z]+_[0-9A-Za-z_-]+)\]?(?=\s|\(|:|$)/);
+  return match ? match[1].toUpperCase() : null;
+}
+
+/**
+ * Deduplicates Proposal Readiness items across backend `dual_evaluation.proposal_readiness.missing_items`
+ * and normalized `checklistCriteria` using canonical criterion IDs so each criterion (e.g. CRIT_08, CRIT_09)
+ * appears exactly once while preserving description, clause/page context, status, and readiness gap reason.
+ */
+export function deduplicateProposalReadinessItems(
+  rawMissingItems: unknown,
+  checklistCriteria: Array<{
+    criterion_id: string;
+    clause_number: string;
+    source_page: number | null;
+    requirement_summary: string;
+    evaluation_status: UiDisplayStatus;
+  }>
+): string[] {
+  const pendingChecklist = checklistCriteria.filter(
+    (c) => c.evaluation_status !== 'PASS' && c.evaluation_status !== 'INFO'
+  );
+  const checklistById = new Map<string, (typeof pendingChecklist)[number]>();
+  for (const c of pendingChecklist) {
+    const key = String(c.criterion_id || '').trim().toUpperCase();
+    if (key && !checklistById.has(key)) {
+      checklistById.set(key, c);
+    }
+  }
+
+  const seenKeys = new Set<string>();
+  const deduped: string[] = [];
+
+  const rawArr = Array.isArray(rawMissingItems) ? rawMissingItems : [];
+  for (const entry of rawArr) {
+    const text = fmtSafeVal(entry, '').trim();
+    if (!text) continue;
+    const critId = extractLeadingCriterionId(text);
+    const dedupKey = critId ? `ID::${critId}` : `TXT::${text.replace(/\s+/g, ' ').toLowerCase()}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+
+    const matchedCrit = critId ? checklistById.get(critId) : undefined;
+    if (matchedCrit) {
+      const hasStatusTag = /\[(PASS|FAIL|CANNOT CHECK|INFO)\]/i.test(text);
+      const colonIdx = text.indexOf(':');
+      const rest = colonIdx >= 0 ? text.slice(colonIdx + 1).trim() : text;
+      const clausePrefix = `${matchedCrit.criterion_id} (${matchedCrit.clause_number}, p.${matchedCrit.source_page ?? 'N/A'})`;
+      const enriched = hasStatusTag
+        ? text
+        : `${clausePrefix} [${matchedCrit.evaluation_status}]: ${rest || matchedCrit.requirement_summary}`;
+      deduped.push(enriched);
+    } else {
+      deduped.push(text);
+    }
+  }
+
+  for (const c of pendingChecklist) {
+    const critId = String(c.criterion_id || '').trim().toUpperCase();
+    const dedupKey = critId
+      ? `ID::${critId}`
+      : `TXT::${c.requirement_summary.replace(/\s+/g, ' ').toLowerCase()}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+    deduped.push(
+      `${c.criterion_id} (${c.clause_number}, p.${c.source_page ?? 'N/A'}) [${c.evaluation_status}]: ${c.requirement_summary}`
+    );
+  }
+
+  return deduped;
+}
+
+function normalizeCorporateQualificationDisplay(
+  raw: unknown,
+  fallbackItems: Array<{ category: CriterionReviewCategory; evaluation_status: UiDisplayStatus }>
+): 'PASS' | 'FAIL' | 'CANNOT CHECK' {
+  const s = String(raw || '').trim().toUpperCase();
+  if (s === 'PASS') return 'PASS';
+  if (s === 'FAIL') return 'FAIL';
+  if (s === 'CANNOT CHECK' || s === 'CANNOT_CHECK') return 'CANNOT CHECK';
+
+  const corpItems = fallbackItems.filter((c) => c.category !== 'Checklist / Terms / Scope');
+  if (corpItems.some((c) => c.evaluation_status === 'FAIL')) return 'FAIL';
+  if (corpItems.length === 0 || corpItems.some((c) => c.evaluation_status === 'CANNOT CHECK')) {
+    return 'CANNOT CHECK';
+  }
+  return 'PASS';
+}
+
+function normalizeProposalReadinessDisplay(
+  raw: unknown,
+  pendingProposalCount: number
+): 'READY' | 'INCOMPLETE' {
+  const s = String(raw || '').trim().toUpperCase();
+  if (s === 'READY' && pendingProposalCount === 0) return 'READY';
+  return 'INCOMPLETE';
+}
+
+function parseExplicitCanonicalVerdict(raw: unknown): CanonicalOverallVerdictDisplay | null {
+  const s = String(raw || '').trim().toUpperCase();
+  if (s === 'ELIGIBLE' || s === 'QUALIFIED_AND_READY') return 'ELIGIBLE';
+  if (s === 'NOT ELIGIBLE' || s === 'DISQUALIFIED') return 'NOT ELIGIBLE';
+  if (s === 'INCOMPLETE EXTRACTION' || s === 'INCOMPLETE_EXTRACTION') return 'INCOMPLETE EXTRACTION';
+  if (
+    s === 'CANNOT DETERMINE' ||
+    s === 'CANNOT_DETERMINE' ||
+    s === 'QUALIFIED_BUT_PROPOSAL_INCOMPLETE'
+  ) {
+    return 'CANNOT DETERMINE';
+  }
+  return null;
+}
+
+/**
+ * Pure presentation mapping for Top Summary Banner, Option tabs, Tab 3, and Tab 4:
+ * - Uses canonical overall verdict from completed assessment (never substitutes Corporate Qualification).
+ * - Maps INCOMPLETE EXTRACTION -> compact display label 'INCOMPLETE'.
+ * - Keeps Corporate Qualification ('PASS' | 'FAIL' | 'CANNOT CHECK') and Proposal Readiness ('READY' | 'INCOMPLETE') strictly separate.
+ */
+export function deriveBannerPresentationSummary(
+  report: any,
+  classifiedCriteria: Array<{ category: CriterionReviewCategory; evaluation_status: UiDisplayStatus }>,
+  pendingProposalCount: number
+): BannerPresentationSummary {
+  const dualFromReport = report?.dual_evaluation;
+  const completenessBlocked = Boolean(
+    report?.completeness_audit &&
+    (report.completeness_audit.canProduceDefinitiveVerdict === false ||
+      report.completeness_audit.isComplete === false)
+  );
+
+  const corpLabel = normalizeCorporateQualificationDisplay(
+    dualFromReport?.corporate_qualification?.status || report?.corporate_qualification_status,
+    classifiedCriteria
+  );
+  const propLabel = normalizeProposalReadinessDisplay(
+    dualFromReport?.proposal_readiness?.status || report?.proposal_readiness_status,
+    pendingProposalCount
+  );
+
+  const explicitCanonical =
+    parseExplicitCanonicalVerdict(report?.canonical_overall_verdict) ??
+    parseExplicitCanonicalVerdict(dualFromReport?.overall_verdict) ??
+    parseExplicitCanonicalVerdict(report?.overall_verdict);
+
+  let canonicalOverallVerdict: CanonicalOverallVerdictDisplay;
+  if (completenessBlocked || explicitCanonical === 'INCOMPLETE EXTRACTION') {
+    canonicalOverallVerdict = 'INCOMPLETE EXTRACTION';
+  } else if (explicitCanonical) {
+    canonicalOverallVerdict = explicitCanonical;
+  } else if (corpLabel === 'FAIL') {
+    canonicalOverallVerdict = 'NOT ELIGIBLE';
+  } else if (corpLabel === 'PASS' && propLabel === 'READY') {
+    canonicalOverallVerdict = 'ELIGIBLE';
+  } else {
+    canonicalOverallVerdict = 'CANNOT DETERMINE';
+  }
+
+  const compactOverallVerdictBadge: BannerPresentationSummary['compactOverallVerdictBadge'] =
+    canonicalOverallVerdict === 'INCOMPLETE EXTRACTION' ? 'INCOMPLETE' : canonicalOverallVerdict;
+
+  const rawVerdictText = fmtSafeVal(report?.verdict, '');
+  let bannerVerdictText: string;
+  if (canonicalOverallVerdict === 'INCOMPLETE EXTRACTION') {
+    bannerVerdictText = 'INCOMPLETE';
+  } else if (
+    canonicalOverallVerdict === 'CANNOT DETERMINE' &&
+    /^cannot determine\b/i.test(rawVerdictText)
+  ) {
+    bannerVerdictText = rawVerdictText;
+  } else if (
+    canonicalOverallVerdict === 'NOT ELIGIBLE' &&
+    /^not eligible\b/i.test(rawVerdictText)
+  ) {
+    bannerVerdictText = rawVerdictText;
+  } else if (
+    canonicalOverallVerdict === 'ELIGIBLE' &&
+    /^eligible\b/i.test(rawVerdictText)
+  ) {
+    bannerVerdictText = rawVerdictText;
+  } else {
+    bannerVerdictText = canonicalOverallVerdict;
+  }
+
+  const verdictTone: BannerPresentationSummary['verdictTone'] =
+    canonicalOverallVerdict === 'ELIGIBLE'
+      ? 'emerald'
+      : canonicalOverallVerdict === 'NOT ELIGIBLE'
+        ? 'rose'
+        : 'amber';
+
+  return {
+    canonicalOverallVerdict,
+    compactOverallVerdictBadge,
+    bannerVerdictText,
+    corporateQualificationLabel: corpLabel,
+    proposalReadinessLabel: propLabel,
+    verdictTone,
+  };
+}
+
+function classifyUnifiedCategory(raw: any): {
+  category: CriterionReviewCategory;
+  auditedCategory: string;
+  materiality: string;
+  materialityGroup: 'MANDATORY' | 'CONTRACT_INFO';
+} {
+  const grp = String(raw?.clause_group || '').toLowerCase();
+  const reqType = String(raw?.requirement_type || raw?.category || '').toLowerCase();
+  const auditedRaw = String(raw?.audited_category || '').toUpperCase();
+  const matRaw = String(raw?.materiality || '').toUpperCase();
+
+  if (
+    grp === 'mandatory_submission' ||
+    grp === 'contract_term' ||
+    raw?.is_eligibility_criterion === false ||
+    auditedRaw.includes('CHECKLIST') ||
+    auditedRaw.includes('SUBMISSION') ||
+    auditedRaw.includes('CONTRACT') ||
+    auditedRaw.includes('SPECS') ||
+    reqType.includes('checklist') ||
+    reqType.includes('submission') ||
+    reqType.includes('contract') ||
+    reqType.includes('scope') ||
+    reqType.includes('specs') ||
+    matRaw.includes('CHECKLIST') ||
+    matRaw.includes('CONTRACT')
+  ) {
+    const isContract =
+      grp === 'contract_term' ||
+      auditedRaw.includes('CONTRACT') ||
+      auditedRaw.includes('SPECS') ||
+      reqType.includes('contract') ||
+      reqType.includes('scope') ||
+      reqType.includes('specs') ||
+      matRaw.includes('CONTRACT');
+    return {
+      category: 'Checklist / Terms / Scope',
+      auditedCategory:
+        auditedRaw || (isContract ? 'CONTRACT_TERMS' : 'BID_SUBMISSION_CHECKLIST'),
+      materiality: matRaw || (isContract ? 'CONTRACTUAL' : 'MANDATORY'),
+      materialityGroup: isContract ? 'CONTRACT_INFO' : 'MANDATORY',
+    };
+  }
+
+  if (reqType.includes('finan') || auditedRaw.includes('FINANCIAL')) {
+    return {
+      category: 'Financial',
+      auditedCategory: auditedRaw || 'FINANCIAL_ELIGIBILITY',
+      materiality: matRaw || 'MANDATORY',
+      materialityGroup: matRaw === 'INFORMATIONAL' ? 'CONTRACT_INFO' : 'MANDATORY',
+    };
+  }
+
+  if (reqType.includes('tech') || auditedRaw.includes('TECHNICAL')) {
+    return {
+      category: 'Technical',
+      auditedCategory: auditedRaw || 'TECHNICAL_ELIGIBILITY',
+      materiality: matRaw || 'MANDATORY',
+      materialityGroup: matRaw === 'INFORMATIONAL' ? 'CONTRACT_INFO' : 'MANDATORY',
+    };
+  }
+
+  return {
+    category: 'Others',
+    auditedCategory: auditedRaw || 'OTHER_ELIGIBILITY',
+    materiality: matRaw || (reqType.includes('info') ? 'INFORMATIONAL' : 'MANDATORY'),
+    materialityGroup:
+      matRaw === 'INFORMATIONAL' || matRaw === 'CONTRACTUAL' ? 'CONTRACT_INFO' : 'MANDATORY',
+  };
+}
+
+function normalizeReconstructedTableItem(raw: any, idx: number): UnifiedReconstructedTable {
+  const headerLevelsRaw = Array.isArray(raw?.header_levels)
+    ? raw.header_levels
+    : Array.isArray(raw?.headers) && typeof raw.headers[0] === 'object' && Array.isArray(raw.headers[0]?.headers)
+      ? raw.headers
+      : Array.isArray(raw?.headers)
+        ? [{ level: 1, headers: raw.headers.map((h: any) => ({ title: fmtSafeVal(h?.title ?? h, ''), colSpan: 1, rowSpan: 1 })) }]
+        : [];
+
+  const headerLevels = headerLevelsRaw.map((lvl: any, li: number) => ({
+    level: Number(lvl?.level) || li + 1,
+    headers: (Array.isArray(lvl?.headers) ? lvl.headers : Array.isArray(lvl?.cells) ? lvl.cells : []).map(
+      (h: any) => ({
+        title: fmtSafeVal(typeof h === 'string' ? h : h?.title ?? h?.value, ''),
+        colSpan: Math.max(1, Number(h?.colSpan ?? h?.col_span) || 1),
+        rowSpan: Math.max(1, Number(h?.rowSpan ?? h?.row_span) || 1),
+      })
+    ),
+  }));
+
+  const leafLevel = headerLevels[headerLevels.length - 1];
+  const flatHeaders: string[] = leafLevel
+    ? leafLevel.headers.map((h: { title: string }) => h.title)
+    : [];
+
+  const startPage = Number(raw?.startPage ?? raw?.start_page) || 1;
+  const endPage = Math.max(startPage, Number(raw?.endPage ?? raw?.end_page) || startPage);
+
+  const rawRows = Array.isArray(raw?.rows) ? raw.rows : [];
+  const rows: UnifiedReconstructedRow[] = rawRows.map((r: any, rIdx: number) => {
+    const rawCells = Array.isArray(r?.cells) ? r.cells : Array.isArray(r) ? r : [];
+    return {
+      rowIndex: Number(r?.rowIndex ?? r?.row_index) || rIdx + 1,
+      sourcePage: Number(r?.sourcePage ?? r?.source_page) || startPage,
+      isHeaderRow: Boolean(r?.isHeaderRow ?? r?.is_header_row),
+      isSubtotalOrTotalRow: Boolean(r?.isSubtotalOrTotalRow ?? r?.is_subtotal_or_total_row),
+      cells: rawCells.map((c: any) =>
+        typeof c === 'object' && c !== null
+          ? {
+            value: fmtSafeVal(c.value, ''),
+            colSpan: Math.max(1, Number(c.colSpan ?? c.col_span) || 1),
+            rowSpan: Math.max(1, Number(c.rowSpan ?? c.row_span) || 1),
+            unit: c.unit ?? null,
+            isEmptyStructural: Boolean(c.isEmptyStructural ?? c.is_empty_structural),
+            uncertaintyFlag: c.uncertaintyFlag ?? c.uncertainty_flag ?? 'NONE',
+            uncertaintyReason: c.uncertaintyReason ?? c.uncertainty_reason ?? null,
+          }
+          : {
+            value: fmtSafeVal(c, ''),
+            colSpan: 1,
+            rowSpan: 1,
+          }
+      ),
+    };
+  });
+
+  const qr = raw?.qualityReport ?? raw?.quality_report;
+  return {
+    table_index: Number(raw?.table_index) || idx + 1,
+    table_identifier: fmtSafeVal(raw?.tableIdentifier ?? raw?.table_identifier, `TBL_${idx + 1}`),
+    title: fmtSafeVal(raw?.title, `Reconstructed Table ${idx + 1}`),
+    start_page: startPage,
+    end_page: endPage,
+    category: fmtSafeVal(raw?.category, 'GENERAL'),
+    is_multi_page: Boolean(raw?.isMultiPage ?? raw?.is_multi_page ?? endPage > startPage),
+    continues_from_previous_page: Boolean(
+      raw?.continuesFromPreviousPage ?? raw?.continues_from_previous_page
+    ),
+    continues_to_next_page: Boolean(raw?.continuesToNextPage ?? raw?.continues_to_next_page),
+    header_levels: headerLevels,
+    flat_headers: flatHeaders,
+    rows,
+    footnotes: Array.isArray(raw?.footnotes) ? raw.footnotes.map((f: any) => fmtSafeVal(f, '')).filter(Boolean) : [],
+    reconstruction_confidence:
+      typeof (raw?.reconstructionConfidence ?? raw?.reconstruction_confidence) === 'number'
+        ? Number(raw?.reconstructionConfidence ?? raw?.reconstruction_confidence)
+        : 0.9,
+    reliability_status:
+      qr?.reliabilityStatus === 'UNRELIABLE' || qr?.reliabilityStatus === 'NEEDS_REVIEW'
+        ? qr.reliabilityStatus
+        : 'RELIABLE',
+    quality_issues: Array.isArray(qr?.issues) ? qr.issues : [],
+    financial_total_checks: Array.isArray(qr?.financialTotalChecks) ? qr.financialTotalChecks : [],
+  };
+}
+
+/**
+ * Pure manual review guardrail: updates reviewer workflow fields ONLY.
+ * NEVER fabricates company_evidence_refs, NEVER alters verification_status,
+ * and NEVER overrides CANNOT CHECK / FAIL into PASS.
+ */
+export function applyCriterionReviewAction(
+  item: UnifiedCriterionReviewItem,
+  action: {
+    type: 'APPROVE' | 'EDIT' | 'REJECT';
+    editedValue?: string;
+    editedUnit?: string;
+    reason?: string;
+  }
+): UnifiedCriterionReviewItem {
+  if (action.type === 'APPROVE') {
+    return {
+      ...item,
+      review_status: 'APPROVED',
+      correction_reason: action.reason || item.correction_reason,
+    };
+  }
+  if (action.type === 'EDIT') {
+    const trimmedVal = String(action.editedValue ?? '').trim();
+    const numericCandidate = trimmedVal !== '' && !isNaN(Number(trimmedVal)) ? Number(trimmedVal) : trimmedVal || item.extracted_value;
+    return {
+      ...item,
+      extracted_value: numericCandidate,
+      extracted_unit: action.editedUnit !== undefined ? (action.editedUnit.trim() || null) : item.extracted_unit,
+      edited_value: trimmedVal || item.edited_value,
+      correction_reason:
+        (action.reason || '').trim() || 'Manual value annotation (session-only; unverified evidence not elevated).',
+      review_status: 'EDITED',
+    };
+  }
+  return {
+    ...item,
+    review_status: 'REJECTED',
+    correction_reason:
+      (action.reason || '').trim() || 'Marked rejected by reviewer in session view.',
+  };
+}
+
+/**
+ * Generates deterministic Markdown report strictly in Financial -> Technical -> Others order.
+ */
+export function buildFinalReportMarkdown(
+  report: any,
+  model: Omit<CheckEligibilityFourTabModel, 'finalReport'> | CheckEligibilityFourTabModel
+): string {
+  const title = fmtSafeVal(report?.tender_title, 'Tender Eligibility Report');
+  const dual = model.dualEvaluation;
+  const sections: Array<{ name: string; items: UnifiedCriterionReviewItem[] }> = [
+    { name: 'Financial Eligibility', items: model.criteria.filter((c) => c.category === 'Financial') },
+    { name: 'Technical Eligibility', items: model.criteria.filter((c) => c.category === 'Technical') },
+    {
+      name: 'Other Conditions & Checklist / Terms',
+      items: model.criteria.filter(
+        (c) => c.category === 'Others' || c.category === 'Checklist / Terms / Scope'
+      ),
+    },
+  ];
+
+  const warnings = dual.completeness_warnings;
+  const missingDocs = model.criteria
+    .filter((c) => c.evaluation_status === 'CANNOT CHECK' || c.evaluation_status === 'FAIL')
+    .map((c) => `${c.criterion_id} (${c.clause_number}, p.${c.source_page ?? 'N/A'}): ${c.missing_evidence_or_explanation}`);
+
+  return [
+    `# ${title}`,
+    '',
+    `- **Overall Verdict:** ${dual.overall_verdict}`,
+    `- **Corporate Qualification:** ${dual.corporate_qualification.status}`,
+    `- **Proposal Readiness:** ${dual.proposal_readiness.status}`,
+    `- **JV Policy (${dual.jv_evaluation.policyStatus}):** ${dual.jv_evaluation.reason}`,
+    '',
+    ...(warnings.length > 0
+      ? ['## Extraction Warnings & Limitations', ...warnings.map((w) => `- ${w}`), '']
+      : []),
+    ...(missingDocs.length > 0
+      ? ['## Missing / Unverified Evidence & Pending Documents', ...missingDocs.map((m) => `- ${m}`), '']
+      : []),
+    ...sections.flatMap((sec) => [
+      `## ${sec.name} (${sec.items.length})`,
+      ...(sec.items.length === 0
+        ? ['_No criteria in this section._']
+        : sec.items.map((c) => {
+          const evText =
+            c.evidence_sources.length > 0 ? c.evidence_sources.join('; ') : 'No verified source cited';
+          return `- **[${c.evaluation_status}]** \`${c.criterion_id}\` (${c.clause_number}, p.${c.source_page ?? 'N/A'}): ${c.requirement_summary} | Evidence: ${c.company_evidence_summary} (${evText}) — ${c.missing_evidence_or_explanation}`;
+        })),
+      '',
+    ]),
+  ].join('\n');
+}
+
+/**
+ * Maps any analyzed report (Vision pipeline OR Legacy contract) into the unified 4-tab
+ * Check Eligibility view model with strict Financial -> Technical -> Others ordering.
+ */
+export function buildCheckEligibilityFourTabModel(
+  report: any,
+  perspective: any,
+  jvResolution: JvSelectionResolution
+): CheckEligibilityFourTabModel {
+  const isVision = Boolean(perspective?.isVisionReport || isVisionPipelineReport(report));
+  const rawList: any[] = isVision
+    ? [
+      ...(Array.isArray(perspective?.orderedCriteria) ? perspective.orderedCriteria : []),
+    ]
+    : Array.isArray(report?.clauses_breakdown)
+      ? [...report.clauses_breakdown]
+      : [];
+
+  const seenKeys = new Set<string>();
+  const rawCriteria: UnifiedCriterionReviewItem[] = [];
+
+  rawList.forEach((raw, idx) => {
+    const classif = classifyUnifiedCategory(raw);
+    const critId = fmtSafeVal(raw?.criterion_id, `CRIT_${String(idx + 1).padStart(2, '0')}`);
+    const clauseNo = fmtSafeVal(raw?.clause_no ?? raw?.clause_number, critId);
+    const parsedPageFromRef =
+      typeof raw?.source_page === 'number'
+        ? raw.source_page
+        : parseInt(String(raw?.page_ref || '').replace(/\D/g, ''), 10) || null;
+    const quote = fmtSafeVal(raw?.tender_requirement ?? raw?.verbatim_quote, 'Not Quoted');
+    const dedupSig = buildCriterionDedupSignature(critId, clauseNo, parsedPageFromRef, quote);
+    if (seenKeys.has(dedupSig)) return;
+    seenKeys.add(dedupSig);
+
+    const evalStatus = normalizeCriterionDisplayStatus(raw);
+    const refs: GenericCompanyEvidenceRef[] = Array.isArray(raw?.company_evidence_refs)
+      ? raw.company_evidence_refs
+      : [];
+    const evidenceSources = refs.map(
+      (r) =>
+        `${r.sourceDocument} [${r.sourcePageOrRef}] — ${r.verificationStatus}${r.validUpto ? ` (Valid: ${r.validUpto})` : ''}${r.isExpired ? ' [EXPIRED]' : ''}`
+    );
+    const companyEvSummary = fmtSafeVal(
+      raw?.active_val ?? raw?.desire_value,
+      refs.length > 0 ? `${refs.length} verified record(s)` : 'No verified company evidence matched'
+    );
+    const explanation = fmtSafeVal(
+      raw?.missing_evidence ?? raw?.explanation ?? raw?.gap_notes,
+      evalStatus === 'PASS'
+        ? 'Satisfied against verified company records.'
+        : 'Verification pending — missing supporting company document.'
+    );
+
+    rawCriteria.push({
+      criterion_id: critId,
+      clause_number: clauseNo,
+      source_page: parsedPageFromRef,
+      category: classif.category,
+      audited_category: classif.auditedCategory,
+      materiality: classif.materiality,
+      materiality_group: classif.materialityGroup,
+      requirement_summary: fmtSafeVal(raw?.clause_title ?? raw?.required_value, quote),
+      verbatim_quote: quote,
+      parameter_key: fmtSafeVal(raw?.parameter_key, classif.auditedCategory),
+      extracted_value: raw?.extracted_value !== undefined ? raw.extracted_value : fmtSafeVal(raw?.required_value, null as any),
+      extracted_unit: raw?.extracted_unit ?? null,
+      measurement_conditions: fmtSafeVal(
+        raw?.measurement_conditions ?? raw?.required_value,
+        'As specified in tender clause'
+      ),
+      company_evidence_summary: companyEvSummary,
+      company_evidence_refs: refs,
+      evidence_sources: evidenceSources,
+      verification_status: fmtSafeVal(raw?.verification_status, 'NEEDS_REVIEW'),
+      review_status:
+        raw?.review_status === 'APPROVED' || raw?.review_status === 'EDITED' || raw?.review_status === 'REJECTED'
+          ? raw.review_status
+          : 'VERIFIED',
+      evaluation_status: evalStatus,
+      missing_evidence_or_explanation: explanation,
+      interpreted_requirement: fmtSafeVal(raw?.interpreted_requirement, fmtSafeVal(raw?.clause_title, quote)),
+      extracted_company_values: fmtSafeVal(raw?.extracted_company_values, companyEvSummary),
+      comparison_or_calculation_performed: fmtSafeVal(
+        raw?.comparison_or_calculation_performed,
+        `Compared requirement (${fmtSafeVal(raw?.required_value, 'as stated')}) vs ${companyEvSummary}`
+      ),
+      ai_verification_reasoning: fmtSafeVal(raw?.ai_verification_reasoning, explanation),
+      evidence_assessment_state: fmtSafeVal(
+        raw?.evidence_assessment_state,
+        evalStatus === 'PASS' && refs.length > 0
+          ? 'EVIDENCE_VERIFIED'
+          : evalStatus === 'FAIL'
+            ? 'EVIDENCE_INSUFFICIENT'
+            : refs.length > 0
+              ? 'EVIDENCE_FOUND'
+              : 'EVIDENCE_UNAVAILABLE'
+      ),
+      rule_constraint_applied: fmtSafeVal(
+        raw?.rule_constraint_applied,
+        'Authoritative deterministic eligibility rules enforced.'
+      ),
+      verification_mode: fmtSafeVal(
+        raw?.verification_mode,
+        isVision ? 'AUTONOMOUS_EVIDENCE_AUDITOR' : 'LEGACY_RULE_AUDIT'
+      ),
+      verification_model_used: raw?.verification_model_used ?? null,
+    });
+  });
+
+  const catRank: Record<CriterionReviewCategory, number> = {
+    Financial: 1,
+    Technical: 2,
+    Others: 3,
+    'Checklist / Terms / Scope': 4,
+  };
+  const criteria = [...rawCriteria].sort((a, b) => catRank[a.category] - catRank[b.category]);
+
+  const financialCriteria = criteria.filter((c) => c.category === 'Financial');
+  const technicalCriteria = criteria.filter((c) => c.category === 'Technical');
+  const otherEligibilityCriteria = criteria.filter((c) => c.category === 'Others');
+  const checklistCriteria = criteria.filter((c) => c.category === 'Checklist / Terms / Scope');
+
+  const rawTables: any[] = Array.isArray(report?.reconstructed_tables) ? report.reconstructed_tables : [];
+  const tables = rawTables.map((t, idx) => normalizeReconstructedTableItem(t, idx));
+
+  const summarizeSectionStatus = (items: UnifiedCriterionReviewItem[]): 'PASS' | 'FAIL' | 'CANNOT CHECK' => {
+    if (items.some((i) => i.evaluation_status === 'FAIL')) return 'FAIL';
+    if (items.some((i) => i.evaluation_status === 'CANNOT CHECK') || items.length === 0) return 'CANNOT CHECK';
+    return 'PASS';
+  };
+
+  const dualFromReport = report?.dual_evaluation;
+  const normalizeGroupStatus = (raw: unknown): 'PASS' | 'FAIL' | 'CANNOT CHECK' | null => {
+    const s = String(raw || '').trim().toUpperCase();
+    if (s === 'PASS') return 'PASS';
+    if (s === 'FAIL') return 'FAIL';
+    if (s === 'CANNOT CHECK' || s === 'CANNOT_CHECK') return 'CANNOT CHECK';
+    return null;
+  };
+  const finStatus =
+    normalizeGroupStatus(dualFromReport?.corporate_qualification?.financial_status) ??
+    normalizeGroupStatus(report?.top_card?.financial?.status) ??
+    summarizeSectionStatus(financialCriteria);
+  const techStatus =
+    normalizeGroupStatus(dualFromReport?.corporate_qualification?.technical_status) ??
+    normalizeGroupStatus(report?.top_card?.technical?.status) ??
+    summarizeSectionStatus(technicalCriteria);
+  const othStatus =
+    normalizeGroupStatus(dualFromReport?.corporate_qualification?.others_status) ??
+    normalizeGroupStatus(report?.top_card?.others?.status) ??
+    summarizeSectionStatus(otherEligibilityCriteria);
+
+  const completenessBlocked = Boolean(
+    report?.completeness_audit &&
+    (report.completeness_audit.canProduceDefinitiveVerdict === false ||
+      report.completeness_audit.isComplete === false)
+  );
+  const warnings: string[] = Array.isArray(report?.audit_warnings)
+    ? [...report.audit_warnings]
+    : Array.isArray(perspective?.auditWarnings)
+      ? [...perspective.auditWarnings]
+      : [];
+  if (completenessBlocked && report?.completeness_audit?.verdictOverrideReason) {
+    const r = String(report.completeness_audit.verdictOverrideReason);
+    if (!warnings.includes(r)) warnings.unshift(r);
+  }
+
+  const uniquePending = deduplicateProposalReadinessItems(
+    dualFromReport?.proposal_readiness?.missing_items,
+    checklistCriteria
+  );
+  const bannerPresentation = deriveBannerPresentationSummary(
+    {
+      ...report,
+      corporate_qualification_status:
+        dualFromReport?.corporate_qualification?.status ||
+        report?.corporate_qualification_status ||
+        perspective?.corporateQualificationStatus ||
+        (finStatus === 'FAIL' || techStatus === 'FAIL' || othStatus === 'FAIL'
+          ? 'FAIL'
+          : finStatus === 'PASS' && techStatus === 'PASS' && othStatus === 'PASS'
+            ? 'PASS'
+            : 'CANNOT_CHECK'),
+      proposal_readiness_status:
+        dualFromReport?.proposal_readiness?.status ||
+        report?.proposal_readiness_status ||
+        perspective?.proposalReadinessStatus ||
+        (uniquePending.length > 0 ? 'INCOMPLETE' : 'READY'),
+    },
+    criteria,
+    uniquePending.length
+  );
+  const corpStatus = bannerPresentation.corporateQualificationLabel;
+  const propStatus = bannerPresentation.proposalReadinessLabel;
+  const overallVerdict = bannerPresentation.canonicalOverallVerdict;
+
+  const canonicalCounts = computeCanonicalCriterionCounts(criteria);
+  const corporateSummaryText =
+    criteria.length > 0
+      ? buildCanonicalCategorySummaryText(criteria, false)
+      : fmtSafeVal(
+          dualFromReport?.corporate_qualification?.summary,
+          `Financial: ${finStatus} | Technical: ${techStatus} | Others: ${othStatus}`
+        );
+  const fullExecutiveSummary =
+    criteria.length > 0
+      ? buildCanonicalCategorySummaryText(criteria, true)
+      : fmtSafeVal(
+          report?.executive_summary ?? perspective?.executive_summary,
+          'Deterministic tender evaluation complete.'
+        );
+
+  const dualEvaluation: UnifiedDualEvaluationView = {
+    corporate_qualification: {
+      status: corpStatus,
+      summary: corporateSummaryText,
+      financial_status: finStatus,
+      technical_status: techStatus,
+      others_status: othStatus,
+    },
+    proposal_readiness: {
+      status: propStatus,
+      summary:
+        propStatus === 'READY'
+          ? 'All tender-specific submission documents and personnel declarations are ready.'
+          : `${uniquePending.length} submission / readiness item(s) require preparation before bid submission.`,
+      missing_items: uniquePending,
+    },
+    overall_verdict: overallVerdict,
+    overall_verdict_text: bannerPresentation.bannerVerdictText,
+    jv_evaluation: {
+      policyStatus: jvResolution.policyStatus,
+      selectedPartnerName: jvResolution.selectedPartner?.name || null,
+      poolingPermitted: jvResolution.poolingPermitted,
+      reason: jvResolution.policyNotice,
+      sourcePage: report?.jv_evaluation?.sourcePage ?? null,
+      sourceQuote: report?.jv_evaluation?.sourceQuote ?? null,
+    },
+    completeness_warnings: warnings,
+  };
+
+  const baseModel = {
+    criteria,
+    counts: canonicalCounts,
+    tables,
+    dualEvaluation,
+  };
+
+  const missingDocuments = criteria
+    .filter((c) => c.evaluation_status === 'CANNOT CHECK' || c.evaluation_status === 'FAIL')
+    .map((c) => `${c.criterion_id} (${c.clause_number}, p.${c.source_page ?? 'N/A'}): ${c.missing_evidence_or_explanation}`);
+
+  const markdownReport = fmtSafeVal(
+    report?.markdown_report,
+    buildFinalReportMarkdown(report, baseModel)
+  );
+
+  return {
+    ...baseModel,
+    finalReport: {
+      tenderTitle: fmtSafeVal(report?.tender_title, 'Uploaded Tender Evaluation'),
+      tenderReference: fmtSafeVal(report?.tender_reference, 'Not Specified in Document'),
+      filename: fmtSafeVal(report?.filename, 'uploaded_tender.pdf'),
+      executiveSummary: fullExecutiveSummary,
+      financialCriteria,
+      technicalCriteria,
+      otherCriteria: [...otherEligibilityCriteria, ...checklistCriteria],
+      missingDocuments,
+      auditWarnings: warnings,
+      renderedText: fmtSafeVal(report?.rendered_text ?? perspective?.rendered_text, markdownReport),
+      markdownReport,
+    },
+  };
 }

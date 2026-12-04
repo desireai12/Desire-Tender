@@ -39,15 +39,138 @@ export interface CostAccountingResult {
   billingStatus: BillingVerificationStatus;
 }
 
+export const ALLOWED_AI_PROVIDER = 'GOOGLE_GEMINI_DEVELOPER_API';
+export const ALLOWED_GEMINI_API_ORIGIN = 'https://generativelanguage.googleapis.com';
+
+/**
+ * Redacts any API key query parameter or Google API key token from log/error messages.
+ */
+export function redactApiKeyFromMessage(message: string): string {
+  return String(message || '')
+    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_API_KEY]')
+    .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]');
+}
+
+/**
+ * Enforces strict single-provider policy: Google Gemini Developer API only.
+ * Blocks OpenAI, Anthropic, AWS Textract, Azure Document Intelligence, Vertex AI, etc.
+ */
+export function assertGoogleGeminiOnlyEndpoint(endpointUrl: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(endpointUrl);
+  } catch {
+    throw new BillingPolicyViolationError(
+      '[PROVIDER_POLICY_VIOLATION] Invalid AI endpoint URL. Only Google Gemini Developer API is permitted.'
+    );
+  }
+  if (parsed.origin !== ALLOWED_GEMINI_API_ORIGIN) {
+    throw new BillingPolicyViolationError(
+      `[PROVIDER_POLICY_VIOLATION] External or separately billed provider origin '${parsed.origin}' is strictly forbidden. Only '${ALLOWED_GEMINI_API_ORIGIN}' (${ALLOWED_AI_PROVIDER}) is allowed.`
+    );
+  }
+}
+
 /**
  * Verified list of models permissible under Developer API Free Tier for our project.
  */
 export const PERMISSIBLE_FREE_MODELS = new Set([
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
   'gemini-2.0-flash-exp',
   'gemini-1.5-flash',
   'gemini-1.5-flash-8b',
-  'gemini-3.5-flash-lite',
 ]);
+
+/**
+ * Explicitly blocked paid-only, retired, or external third-party models.
+ */
+export const PAID_ONLY_OR_BLOCKED_MODELS = new Set([
+  'gemini-2.5-pro',
+  'gemini-1.5-pro',
+  'gemini-3.6-pro',
+  'gemini-4-argon',
+  'gpt-4o',
+  'gpt-4.1',
+  'claude-3-5-sonnet',
+  'claude-sonnet-4',
+  'amazon-textract',
+  'azure-document-intelligence',
+]);
+
+export interface GeminiQuotaClassification {
+  kind:
+    | 'BILLING_REQUIRED'
+    | 'MODEL_UNAVAILABLE_ON_FREE_TIER'
+    | 'HARD_QUOTA_EXHAUSTED'
+    | 'TRANSIENT_RATE_LIMIT'
+    | 'OTHER';
+  userMessage: string;
+  retryable: boolean;
+}
+
+/**
+ * Classifies Gemini API HTTP errors cleanly so quota exhaustion or free-tier restrictions
+ * stop safely without infinite retries or paid fallback.
+ */
+export function classifyGeminiQuotaError(httpStatus: number, errorMessage: string): GeminiQuotaClassification {
+  const cleanMsg = redactApiKeyFromMessage(errorMessage || `HTTP ${httpStatus}`);
+  const lower = cleanMsg.toLowerCase();
+
+  if (
+    httpStatus === 402 ||
+    lower.includes('billing') ||
+    lower.includes('payment') ||
+    lower.includes('credit')
+  ) {
+    return {
+      kind: 'BILLING_REQUIRED',
+      userMessage: `Gemini API call blocked: billing/payment is required (${cleanMsg}). Paid API usage is strictly disabled.`,
+      retryable: false,
+    };
+  }
+
+  if (
+    (httpStatus === 429 || httpStatus === 403 || httpStatus === 400 || httpStatus === 404) &&
+    (/limit:\s*0\b/i.test(cleanMsg) ||
+      lower.includes('not available on the free tier') ||
+      /free_tier[^\n]*0/i.test(cleanMsg))
+  ) {
+    return {
+      kind: 'MODEL_UNAVAILABLE_ON_FREE_TIER',
+      userMessage: `Selected Gemini model is unavailable on this project's Developer API Free Tier (quota limit: 0). Verify free-tier model availability in Google AI Studio without enabling paid billing. Detail: ${cleanMsg}`,
+      retryable: false,
+    };
+  }
+
+  if (
+    httpStatus === 429 &&
+    (/per\s*day|requestsperday|\brpd\b|daily/i.test(cleanMsg) ||
+      /quota exceeded.*day/i.test(cleanMsg))
+  ) {
+    return {
+      kind: 'HARD_QUOTA_EXHAUSTED',
+      userMessage: `Gemini Free Tier daily quota is exhausted (${cleanMsg}). Execution stopped safely with zero paid fallback.`,
+      retryable: false,
+    };
+  }
+
+  if (httpStatus === 429 || httpStatus === 503) {
+    return {
+      kind: 'TRANSIENT_RATE_LIMIT',
+      userMessage: `Gemini Free Tier transient rate limit (${cleanMsg}).`,
+      retryable: true,
+    };
+  }
+
+  return {
+    kind: 'OTHER',
+    userMessage: cleanMsg,
+    retryable: false,
+  };
+}
 
 /**
  * Verifies free-tier eligibility based on explicit Developer API project attributes.
@@ -59,6 +182,11 @@ export const PERMISSIBLE_FREE_MODELS = new Set([
 export function verifyDeveloperApiFreeTier(project: DeveloperApiProjectInfo): BillingVerificationStatus {
   if (!project.apiKeyPresent) {
     return 'BLOCKED';
+  }
+
+  // Reject paid-only or external provider models immediately
+  if (PAID_ONLY_OR_BLOCKED_MODELS.has(project.modelName)) {
+    return project.modelName.startsWith('gemini-') ? 'PAID' : 'BLOCKED';
   }
 
   // Reject paid developer projects

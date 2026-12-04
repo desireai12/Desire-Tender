@@ -2729,7 +2729,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
 
   try {
     let body: any = {};
-    let formCategory = '', formFilename = '', formTenderTitle = '', formJvPartnerId = '';
+    let formCategory = '', formFilename = '', formTenderTitle = '', formJvPartnerId = '', formJvMode = '';
     let formFileBuffer: Buffer | null = null;
 
     if (method === 'POST' || method === 'PATCH' || method === 'PUT') {
@@ -2742,6 +2742,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           formFilename = fileObj?.name || ((fd.get('filename') as string) || '');
           formTenderTitle = (fd.get('tender_title') as string) || '';
           formJvPartnerId = (fd.get('jv_partner_id') as string) || '';
+          formJvMode = (fd.get('jv_mode') as string) || '';
           const docUrlParam = (fd.get('document_url') as string) || (fd.get('file_url') as string) || (fd.get('storage_path') as string) || '';
           if (fileObj) { try { formFileBuffer = Buffer.from(await fileObj.arrayBuffer()); } catch (e) {} }
           if (!formFileBuffer && docUrlParam) {
@@ -3223,7 +3224,20 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
     if ((subPath === 'tender/analyze' || subPath === 'tender/analyze-full') && method === 'POST') {
       const filename = formFilename || body.filename || 'uploaded_document.pdf';
       const titleInput = formTenderTitle || body.tender_title || '';
-      const jvPartnerId = formJvPartnerId || body.jv_partner_id || 'comp-vhp-04';
+      const explicitJvPartnerId = String(formJvPartnerId || body.jv_partner_id || '').trim();
+      const rawJvMode = String(formJvMode || body.jv_mode || '').trim().toLowerCase();
+      const requestedJvMode = rawJvMode === 'with_jv' || explicitJvPartnerId.length > 0 ? 'with_jv' : 'desire_alone';
+      if (requestedJvMode === 'with_jv' && !explicitJvPartnerId) {
+        return NextResponse.json(
+          {
+            status: 'error',
+            error_type: 'JV_PARTNER_REQUIRED',
+            message: 'Please select a JV Partner before running With JV analysis, or switch to Desire Alone.',
+          },
+          { status: 400 }
+        );
+      }
+      const jvPartnerId = requestedJvMode === 'with_jv' ? explicitJvPartnerId : '';
       const inputTenderId = (body.tender_id || body.id || '').trim();
       const currentTenderId = inputTenderId || `tender-${Date.now()}`;
       const isFullMode = subPath === 'tender/analyze-full' || body.mode === 'full' || formCategory === 'full';
@@ -3265,14 +3279,129 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
       const useVisionPipeline = process.env.USE_VISION_ELIGIBILITY_PIPELINE === 'true';
 
       if (useVisionPipeline) {
+        const wantsNdjsonStream =
+          Boolean(req.headers.get('accept')?.includes('application/x-ndjson')) ||
+          searchParams.get('stream') === 'true';
+        const visionPartnerId = requestedJvMode === 'with_jv' ? explicitJvPartnerId : undefined;
+        // Strict Free-tier safeguard: only permit 'FREE' when explicitly verified via server env;
+        // defaults to 'UNKNOWN' (blocked by billingSafeguards.ts) and NEVER permits paid fallback.
+        const rawTierEnv = String(process.env.GEMINI_DEVELOPER_API_TIER || '').trim().toUpperCase();
+        const developerApiProjectTier: 'FREE' | 'PAID' | 'PAYG' | 'UNKNOWN' =
+          rawTierEnv === 'FREE'
+            ? 'FREE'
+            : rawTierEnv === 'PAID'
+              ? 'PAID'
+              : rawTierEnv === 'PAYG'
+                ? 'PAYG'
+                : 'UNKNOWN';
+        const enableLiveGeminiSemanticCheck =
+          developerApiProjectTier === 'FREE' &&
+          process.env.ENABLE_LIVE_GEMINI_SEMANTIC_CHECK !== 'false';
+
+        if (wantsNdjsonStream) {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream({
+            async start(controller) {
+              const sendLine = (obj: Record<string, unknown>) => {
+                try {
+                  controller.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+                } catch {}
+              };
+              try {
+                if (!formFileBuffer) {
+                  sendLine({
+                    type: 'error',
+                    error_type: 'INVALID_INPUT',
+                    message: 'No PDF file buffer was uploaded for Gemini Vision analysis.',
+                  });
+                  controller.close();
+                  return;
+                }
+                const pipelineRes = await runVisionEligibilityPipeline(formFileBuffer, {
+                  tenderTitle: titleInput || filename,
+                  filename,
+                  geminiApiKey: cleanGeminiKey,
+                  developerApiProjectTier,
+                  enableLiveGeminiSemanticCheck,
+                  jvPartnerId: visionPartnerId,
+                  onProgress: (progress) => sendLine({ type: 'progress', progress }),
+                });
+                const batches = pipelineRes.extractionResult?.extraction?.batches || [];
+                const firstBillingOrQuotaFailure = batches.find(
+                  (b) => b.status === 'BILLING_ERROR' || b.status === 'RATE_LIMITED'
+                );
+                if (
+                  firstBillingOrQuotaFailure &&
+                  batches.length > 0 &&
+                  batches.every((b) => b.status === 'BILLING_ERROR' || b.status === 'RATE_LIMITED')
+                ) {
+                  const safeMsg = (firstBillingOrQuotaFailure.errorMessage || 'Gemini Vision request restricted by free-tier billing/quota safeguard.')
+                    .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_API_KEY]')
+                    .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]');
+                  sendLine({
+                    type: 'error',
+                    error_type: firstBillingOrQuotaFailure.status === 'RATE_LIMITED' ? 'AI_QUOTA_EXCEEDED' : 'AI_AUTH_FAILED',
+                    message: safeMsg,
+                    progress: pipelineRes.processingProgress,
+                  });
+                  controller.close();
+                  return;
+                }
+                const formatted = formatPipelineResponseForLegacyContract(pipelineRes, {
+                  tenderId: currentTenderId,
+                  filename,
+                  projectCategory: formCategory || body.project_category || 'EPC',
+                });
+                sendLine({ type: 'result', payload: formatted });
+              } catch (visionErr: any) {
+                console.error('[VISION_ELIGIBILITY_PIPELINE_ERROR]', visionErr);
+                sendLine({
+                  type: 'error',
+                  error_type: 'UNKNOWN_ERROR',
+                  message: `Vision eligibility pipeline error: ${visionErr?.message || visionErr}`,
+                });
+              } finally {
+                try {
+                  controller.close();
+                } catch {}
+              }
+            },
+          });
+          return new NextResponse(stream, {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/x-ndjson; charset=utf-8',
+              'Cache-Control': 'no-cache, no-transform',
+            },
+          });
+        }
+
         try {
-          const explicitJvPartnerId = String(formJvPartnerId || body.jv_partner_id || '').trim() || undefined;
           const pipelineRes = await runVisionEligibilityPipeline(formFileBuffer, {
             tenderTitle: titleInput || filename,
             filename,
             geminiApiKey: cleanGeminiKey,
-            jvPartnerId: explicitJvPartnerId,
+            developerApiProjectTier,
+            enableLiveGeminiSemanticCheck,
+            jvPartnerId: visionPartnerId,
           });
+          const batches = pipelineRes.extractionResult?.extraction?.batches || [];
+          const firstBillingOrQuotaFailure = batches.find(
+            (b) => b.status === 'BILLING_ERROR' || b.status === 'RATE_LIMITED'
+          );
+          if (
+            firstBillingOrQuotaFailure &&
+            batches.length > 0 &&
+            batches.every((b) => b.status === 'BILLING_ERROR' || b.status === 'RATE_LIMITED')
+          ) {
+            const safeMsg = (firstBillingOrQuotaFailure.errorMessage || 'Gemini Vision request restricted by free-tier billing/quota safeguard.')
+              .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_API_KEY]')
+              .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]');
+            return buildErrorResponse(
+              firstBillingOrQuotaFailure.status === 'RATE_LIMITED' ? 'AI_QUOTA_EXCEEDED' : 'AI_AUTH_FAILED',
+              safeMsg
+            );
+          }
           const formatted = formatPipelineResponseForLegacyContract(pipelineRes, {
             tenderId: currentTenderId,
             filename,

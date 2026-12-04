@@ -24,7 +24,10 @@ import { normalizeTextForSearch } from './pdfTextSelector';
 import {
   verifyDeveloperApiFreeTier,
   enforceBillingGate,
-  PERMISSIBLE_FREE_MODELS
+  PERMISSIBLE_FREE_MODELS,
+  assertGoogleGeminiOnlyEndpoint,
+  redactApiKeyFromMessage,
+  classifyGeminiQuotaError
 } from './billingSafeguards';
 import { ELIGIBILITY_CONFIG } from '../eligibility.config';
 import {
@@ -49,13 +52,49 @@ import {
   type StructuredTablePayload,
   type CellUncertaintyFlag
 } from './tableReconstructor';
+import type { ProcessingProgressTracker } from './processingProgressTracker';
 
 // ─── CONSTANTS & PRICING CONFIGURATION ───────────────────────────────────────
 
 export const BATCH_SIZE_DEFAULT = 15;
 export const OVERLAP_PAGES_DEFAULT = 2;
 export const INTER_BATCH_DELAY_MS_DEFAULT = 4500; // 4.5s delay to stay well under Free-Tier 15 RPM limit
+export const MAX_FREE_TIER_RETRIES = 3;
+export const MAX_ESTIMATED_PROMPT_TOKENS_PER_BATCH = 120_000;
 export const STRICT_FREE_TIER_POLICY = true;
+
+export interface VisionTokenEstimate {
+  estimatedPdfTokens: number;
+  estimatedPromptTextTokens: number;
+  totalEstimatedInputTokens: number;
+  maxTokensPerBatch: number;
+  exceedsFreeTierBatchLimit: boolean;
+}
+
+/**
+ * Estimates input token footprint for a sliced PDF batch before sending a request
+ * so oversized slices can be bisected pre-flight instead of wasting free-tier quota.
+ */
+export function estimateVisionBatchTokens(
+  pdfSliceBuffer: Buffer,
+  pageNumbers: number[],
+  prompt: string,
+  maxTokensPerBatch: number = MAX_ESTIMATED_PROMPT_TOKENS_PER_BATCH
+): VisionTokenEstimate {
+  const pageCount = Math.max(1, pageNumbers.length);
+  const byPages = pageCount * 520;
+  const byBytes = Math.ceil((pdfSliceBuffer?.byteLength || 0) / 140);
+  const estimatedPdfTokens = Math.max(byPages, byBytes);
+  const estimatedPromptTextTokens = Math.ceil((prompt || '').length / 4);
+  const totalEstimatedInputTokens = estimatedPdfTokens + estimatedPromptTextTokens;
+  return {
+    estimatedPdfTokens,
+    estimatedPromptTextTokens,
+    totalEstimatedInputTokens,
+    maxTokensPerBatch,
+    exceedsFreeTierBatchLimit: totalEstimatedInputTokens > maxTokensPerBatch
+  };
+}
 
 export interface ModelPricingTier {
   promptCostPerMillion: number;
@@ -69,10 +108,15 @@ export type ModelPricingTable = Record<string, ModelPricingTier>;
  * Standard token market pricing table ($ / 1M tokens) for informational valuation only.
  */
 export const DEFAULT_MODEL_PRICING: ModelPricingTable = {
+  'gemini-3.8-flash': {
+    promptCostPerMillion: 1.50,
+    outputCostPerMillion: 7.50,
+    thinkingCostPerMillion: 7.50
+  },
   'gemini-3.5-flash-lite': {
-    promptCostPerMillion: 0.075,
-    outputCostPerMillion: 0.30,
-    thinkingCostPerMillion: 0.30
+    promptCostPerMillion: 0.30,
+    outputCostPerMillion: 2.50,
+    thinkingCostPerMillion: 2.50
   },
   'gemini-2.5-flash-lite': {
     promptCostPerMillion: 0.075,
@@ -90,9 +134,9 @@ export const DEFAULT_MODEL_PRICING: ModelPricingTable = {
     thinkingCostPerMillion: 0.60
   },
   'default': {
-    promptCostPerMillion: 0.075,
-    outputCostPerMillion: 0.30,
-    thinkingCostPerMillion: 0.30
+    promptCostPerMillion: 0.30,
+    outputCostPerMillion: 2.50,
+    thinkingCostPerMillion: 2.50
   }
 };
 
@@ -122,8 +166,8 @@ export function calculateTokenCost(
 export const COST_PER_PROMPT_TOKEN = 0.075 / 1_000_000;
 export const COST_PER_OUTPUT_TOKEN = 0.30 / 1_000_000;
 
-// Strict Free-Tier model chain: gemini-3.5-flash-lite ONLY. No paid fallbacks.
-export const DEFAULT_MODELS_CHAIN = ['gemini-3.5-flash-lite'];
+// Strict Free-Tier model chain: Gemini 3.8 Flash primary, Gemini 3.5 Flash-Lite free-tier fallback. Zero paid fallbacks.
+export const DEFAULT_MODELS_CHAIN = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
 
 // ─── DATA MODELS & SCHEMAS ──────────────────────────────────────────────────
 
@@ -146,6 +190,9 @@ export interface ExtractedClauseItem {
   parameter_key?: string | null;
   extracted_numeric_value?: number | null;
   extracted_unit?: string | null;
+  required_period?: string | null;
+  reference_period?: string | null;
+  measurement_conditions?: string | null;
   confidence: number;
   taxonomy_group?: string | null;
   alternative_group_id?: string | null;
@@ -251,12 +298,12 @@ export interface VisionBatchResult {
   token_metrics: TokenMetrics;
   attempts: BatchAttemptRecord[];
   status:
-    | 'SUCCESS'
-    | 'RATE_LIMITED'
-    | 'FAILED'
-    | 'OCR_FALLBACK_REQUIRED'
-    | 'BILLING_ERROR'
-    | 'TRUNCATED_NEEDS_BISECTION';
+  | 'SUCCESS'
+  | 'RATE_LIMITED'
+  | 'FAILED'
+  | 'OCR_FALLBACK_REQUIRED'
+  | 'BILLING_ERROR'
+  | 'TRUNCATED_NEEDS_BISECTION';
   ocrFallbackPages: number[];
   errorMessage?: string | null;
 }
@@ -310,6 +357,8 @@ export interface GeminiVisionOptions {
   maxRetries?: number;
   budgetLimitUsd?: number;
   maxPayableCostUsd?: number;
+  maxEstimatedTokensPerBatch?: number;
+  enforceTokenBudgetBisection?: boolean;
   interBatchDelayMs?: number;
   onBatchComplete?: (batchResult: VisionBatchResult) => void;
   /**
@@ -487,18 +536,22 @@ Return JSON strictly matching this schema:
       "alternative_group_id": <string or null>,
       "extracted_numeric_value": <number or null>,
       "extracted_unit": <string or null>,
+      "required_period": <string or null e.g. "Any 3 years", "Each year", "3 years O&M">,
+      "reference_period": <string or null e.g. "Last 5 financial years", "Last 7 years">,
+      "measurement_conditions": <string or null e.g. "Excluding subcontracted works; escalation 10% YoY">,
       "confidence": <number between 0 and 1>
     }
   ]
 }
 
 STRICT EXTRACTION RULES:
-1. Extract EVERY row and EVERY column of EVERY relevant table cleanly without summarization, truncation, or row limits.
-2. Preserve merged cells using explicit "col_span" and "row_span" integers; preserve multi-level stacked headers in "header_levels".
+1. Extract EVERY row and EVERY column of EVERY relevant table cleanly without summarization, truncation, or row limits, and tag "is_subtotal_or_total_row": true on Subtotal / Total rows.
+2. Preserve merged cells using explicit "col_span" and "row_span" integers; preserve multi-level stacked headers in "header_levels"; set "continues_from_previous_page" / "continues_to_next_page" whenever tables cross page breaks.
 3. NEVER drop structurally blank cells — emit { "value": "", "is_empty_structural": true, "col_span": 1, "row_span": 1 } so values stay in their true columns.
-4. Preserve units, quantities, percentages, dates, and currency labels ("Cr", "Lakhs", "MLD", "km", "%") accurately, plus table footnotes/remarks.
-5. If a digit, cell, or column alignment is blurry or uncertain, set "uncertainty_flag" to "UNCLEAR_SCAN" or "AMBIGUOUS_VALUE" with a brief "uncertainty_reason" — never guess a verified figure.
-6. Every "verbatim_quote" must appear word-for-word on that page (${startPage}..${endPage}). Group order: Financial first, Technical second, Others third.`;
+4. Preserve exact unrounded numbers, units, percentages, dates, and currency labels ("Cr", "Lakhs", "INR", "MLD", "km", "%"), plus "required_period", "reference_period", "measurement_conditions", every table footnote / qualifying note marker (*, Note 1, Note 2) and any Corrigendum / Addendum amendment reference.
+5. Extract each genuinely distinct eligibility/submission/contract requirement separately with exact clause number, page number, and word-for-word quotation; avoid emitting duplicate criteria when the identical condition repeats across sections. Never infer or mark a requirement as PASS.
+6. If a digit, cell, or column alignment is blurry or uncertain, set "uncertainty_flag" to "UNCLEAR_SCAN" or "AMBIGUOUS_VALUE" with a brief "uncertainty_reason" — never guess a verified figure.
+7. Every "verbatim_quote" must appear word-for-word on that page (${startPage}..${endPage}). Group order: Financial first, Technical second, Others third.`;
 }
 
 // ─── RUNTIME SCHEMA VALIDATION ──────────────────────────────────────────────
@@ -718,6 +771,9 @@ export function validateExtractionSchema(
       parameter_key: typeof c.parameter_key === 'string' ? c.parameter_key : null,
       extracted_numeric_value: numVal,
       extracted_unit: typeof c.extracted_unit === 'string' ? c.extracted_unit : null,
+      required_period: typeof c.required_period === 'string' ? c.required_period : null,
+      reference_period: typeof c.reference_period === 'string' ? c.reference_period : null,
+      measurement_conditions: typeof c.measurement_conditions === 'string' ? c.measurement_conditions : null,
       confidence: typeof c.confidence === 'number' ? Math.min(1.0, Math.max(0.0, c.confidence)) : 0.85,
       taxonomy_group: typeof c.taxonomy_group === 'string' ? c.taxonomy_group : null,
       alternative_group_id: typeof c.alternative_group_id === 'string' ? c.alternative_group_id : null,
@@ -915,36 +971,54 @@ export async function extractBatchWithGeminiVision(
     ? [options.modelName, ...DEFAULT_MODELS_CHAIN.filter(m => m !== options.modelName)]
     : DEFAULT_MODELS_CHAIN;
 
-  // Filter strictly to permissible free models — never use unapproved fallbacks
-  const modelChain = candidateModels.filter(m => PERMISSIBLE_FREE_MODELS.has(m));
-  if (modelChain.length === 0) {
-    return buildEmptyFailedBatch(
-      range,
-      pageNumbers,
-      candidateModels[0] || 'UNAPPROVED',
-      'BILLING_ERROR',
-      [],
-      `[BILLING_POLICY_VIOLATION] Requested model(s) [${candidateModels.join(', ')}] are not on the permissible free-tier allowlist.`
-    );
+  // Filter strictly to permissible free models — never allow paid/external fallback models
+  const modelChain: string[] = [];
+  for (const candidateModel of candidateModels) {
+    if (!PERMISSIBLE_FREE_MODELS.has(candidateModel)) {
+      if (candidateModel === candidateModels[0]) {
+        return buildEmptyFailedBatch(
+          range,
+          pageNumbers,
+          candidateModel,
+          'BILLING_ERROR',
+          [],
+          `[BILLING_POLICY_VIOLATION] Model '${candidateModel}' is not on the permissible Gemini Developer API Free Tier allowlist.`
+        );
+      }
+      continue;
+    }
+    const candidateBilling = verifyDeveloperApiFreeTier({
+      apiKeyPresent: Boolean(apiKey),
+      developerApiProjectTier: projectTier,
+      hasGoogleAiProSubscription: Boolean(options?.hasGoogleAiProSubscription),
+      modelName: candidateModel
+    });
+    if (enforceBillingGate(candidateBilling).permitted) {
+      modelChain.push(candidateModel);
+    }
   }
 
-  const billingStatus = verifyDeveloperApiFreeTier({
-    apiKeyPresent: Boolean(apiKey),
-    developerApiProjectTier: projectTier,
-    hasGoogleAiProSubscription: Boolean(options?.hasGoogleAiProSubscription),
-    modelName: modelChain[0]
-  });
-  const gate = enforceBillingGate(billingStatus);
-  if (!gate.permitted) {
+  if (modelChain.length === 0) {
+    const primaryRequested = candidateModels[0] || 'UNAPPROVED';
+    const primaryStatus = verifyDeveloperApiFreeTier({
+      apiKeyPresent: Boolean(apiKey),
+      developerApiProjectTier: projectTier,
+      hasGoogleAiProSubscription: Boolean(options?.hasGoogleAiProSubscription),
+      modelName: primaryRequested
+    });
+    const gate = enforceBillingGate(primaryStatus);
+    const reasonMsg = redactApiKeyFromMessage(
+      gate.reason || 'Live Gemini Vision call blocked by zero-cost billing safeguard policy.'
+    );
     return buildEmptyFailedBatch(
       range,
       pageNumbers,
-      modelChain[0],
+      primaryRequested,
       'BILLING_ERROR',
       [
         {
           attemptNumber: 1,
-          model: modelChain[0],
+          model: primaryRequested,
           status: 'BILLING_ERROR',
           promptTokens: 0,
           candidatesTokens: 0,
@@ -954,27 +1028,32 @@ export async function extractBatchWithGeminiVision(
           payableCostUsd: 0.0,
           costUsd: 0,
           latencyMs: 0,
-          error: gate.reason || 'Billing gate blocked execution'
+          error: reasonMsg
         }
       ],
-      gate.reason || 'Live Gemini Vision call blocked by billing safeguard policy.'
+      reasonMsg
     );
   }
 
-  const maxRetries = options?.maxRetries ?? 3;
+  const maxRetries = Math.min(Math.max(0, options?.maxRetries ?? 2), MAX_FREE_TIER_RETRIES);
   const b64Pdf = pdfSliceBuffer.toString('base64');
   const prompt = buildVisionExtractionPrompt(pageNumbers);
 
   let lastError: any = null;
+  let hardQuotaOrBillingHalt = false;
   const attempts: BatchAttemptRecord[] = [];
 
-  for (const model of modelChain) {
+  for (let modelIdx = 0; modelIdx < modelChain.length; modelIdx++) {
+    const model = modelChain[modelIdx];
+    const hasFallbackRemaining = modelIdx < modelChain.length - 1;
+    if (hardQuotaOrBillingHalt) break;
     let attempt = 0;
     while (attempt <= maxRetries) {
       attempt++;
       const t0 = Date.now();
       try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+        assertGoogleGeminiOnlyEndpoint(url);
         const payload = {
           contents: [
             {
@@ -1000,24 +1079,24 @@ export async function extractBatchWithGeminiVision(
 
         const response = await fetch(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(60000)
+          signal: AbortSignal.timeout(hasFallbackRemaining ? 20000 : 60000)
         });
 
         const latencyMs = Date.now() - t0;
 
         if (!response.ok) {
           const errBody = await response.json().catch(() => null);
-          const errMsg = errBody?.error?.message || `HTTP ${response.status}`;
-          lastError = new Error(`[${model}] ${errMsg}`);
+          const rawErrMsg = errBody?.error?.message || `HTTP ${response.status}`;
+          const errMsg = redactApiKeyFromMessage(rawErrMsg);
+          const quotaClass = classifyGeminiQuotaError(response.status, errMsg);
+          lastError = new Error(`[${model}] ${quotaClass.userMessage}`);
 
-          if (
-            response.status === 402 ||
-            errMsg.toLowerCase().includes('billing') ||
-            errMsg.toLowerCase().includes('payment') ||
-            errMsg.toLowerCase().includes('credit')
-          ) {
+          if (quotaClass.kind === 'BILLING_REQUIRED') {
             throw new Error(
               `[BILLING_POLICY_VIOLATION] API call blocked: HTTP ${response.status} (${errMsg}). Strictly zero paid usage allowed.`
             );
@@ -1040,7 +1119,14 @@ export async function extractBatchWithGeminiVision(
           attempts.push({
             attemptNumber: attempts.length + 1,
             model,
-            status: response.status === 429 ? 'RATE_LIMITED' : response.status === 503 ? 'UNAVAILABLE' : 'FAILED',
+            status:
+              quotaClass.kind === 'MODEL_UNAVAILABLE_ON_FREE_TIER'
+                ? 'BILLING_ERROR'
+                : response.status === 429
+                  ? 'RATE_LIMITED'
+                  : response.status === 503
+                    ? 'UNAVAILABLE'
+                    : 'FAILED',
             promptTokens: failPromptTokens,
             candidatesTokens: failCandidatesTokens,
             thinkingTokens: failThinkingTokens,
@@ -1049,10 +1135,18 @@ export async function extractBatchWithGeminiVision(
             payableCostUsd: 0.0,
             costUsd: failMarketValue,
             latencyMs,
-            error: errMsg
+            error: quotaClass.userMessage
           });
 
-          if (response.status === 429 || response.status === 503) {
+          if (
+            quotaClass.kind === 'MODEL_UNAVAILABLE_ON_FREE_TIER' ||
+            quotaClass.kind === 'HARD_QUOTA_EXHAUSTED'
+          ) {
+            hardQuotaOrBillingHalt = true;
+            break;
+          }
+
+          if (quotaClass.retryable) {
             if (attempt <= maxRetries) {
               const backoffMs = Math.min(12000, 2000 * Math.pow(2, attempt - 1)) + Math.random() * 500;
               await new Promise(r => setTimeout(r, backoffMs));
@@ -1196,6 +1290,14 @@ export async function extractBatchWithGeminiVision(
           error: err?.message || String(err)
         });
         if (isBillingErr) throw err;
+        const isTimeoutErr =
+          err?.name === 'TimeoutError' ||
+          err?.name === 'AbortError' ||
+          /timeout|aborted/i.test(String(err?.message || ''));
+        if (isTimeoutErr && hasFallbackRemaining) {
+          // Do not waste 3x retries on a hung primary model when a verified Free-tier fallback is ready
+          break;
+        }
         if (attempt <= maxRetries) {
           await new Promise(r => setTimeout(r, 1500 * attempt));
         }
@@ -1203,21 +1305,26 @@ export async function extractBatchWithGeminiVision(
     }
   }
 
-  const finalStatus = attempts.some(a => a.status === 'RATE_LIMITED') ? 'RATE_LIMITED' : 'FAILED';
+  const finalStatus = attempts.some(a => a.status === 'BILLING_ERROR')
+    ? 'BILLING_ERROR'
+    : attempts.some(a => a.status === 'RATE_LIMITED')
+      ? 'RATE_LIMITED'
+      : 'FAILED';
   return buildEmptyFailedBatch(
     range,
     pageNumbers,
-    'NONE',
+    attempts[attempts.length - 1]?.model || 'NONE',
     finalStatus,
     attempts,
-    lastError?.message || 'All Gemini vision models failed for batch.'
+    redactApiKeyFromMessage(lastError?.message || 'All Gemini vision models failed for batch.')
   );
 }
 
 // ─── DEDUPLICATION & OVERLAP RECONCILIATION ─────────────────────────────────
 
 /**
- * Deduplicates clauses across batches while keeping distinct clauses on different pages.
+ * Deduplicates identical clauses on the same page OR exact duplicate requirements repeated
+ * across tender sections while keeping genuinely distinct criteria intact.
  */
 export function reconcileClauses(
   existingClauses: ExtractedClauseItem[],
@@ -1228,10 +1335,31 @@ export function reconcileClauses(
   for (const nc of newClauses) {
     const normQuote = normalizeTextForSearch(nc.verbatim_quote);
     const isDuplicate = result.some(ec => {
-      if (ec.source_page !== nc.source_page) return false;
       const ecQuote = normalizeTextForSearch(ec.verbatim_quote);
-      if (normQuote === ecQuote) return true;
-      if (nc.clause_number && ec.clause_number && nc.clause_number === ec.clause_number) return true;
+      if (ec.source_page === nc.source_page) {
+        if (normQuote === ecQuote) return true;
+        if (nc.clause_number && ec.clause_number && nc.clause_number === ec.clause_number) return true;
+        return false;
+      }
+
+      // Cross-section duplicate check: only deduplicate when requirement is genuinely identical
+      if (normQuote.length >= 35 && normQuote === ecQuote) {
+        const sameParam = !nc.parameter_key || !ec.parameter_key || nc.parameter_key === ec.parameter_key;
+        const sameVal = ec.extracted_numeric_value === nc.extracted_numeric_value;
+        if (sameParam && sameVal) return true;
+      }
+      if (
+        nc.clause_number &&
+        ec.clause_number &&
+        nc.clause_number === ec.clause_number &&
+        nc.parameter_key &&
+        ec.parameter_key &&
+        nc.parameter_key === ec.parameter_key &&
+        ec.extracted_numeric_value === nc.extracted_numeric_value &&
+        normalizeTextForSearch(nc.summary) === normalizeTextForSearch(ec.summary)
+      ) {
+        return true;
+      }
       return false;
     });
 
@@ -1436,6 +1564,7 @@ export interface ResumableExtractionOptions extends GeminiVisionOptions {
    */
   overrideBatchPlan?: PdfTriageReport['adaptiveBatches'];
   maxBatchesPerInvocation?: number;
+  progressTracker?: ProcessingProgressTracker;
 }
 
 export interface ResumableExtractionResult {
@@ -1479,10 +1608,17 @@ export async function extractResumableMultiBatchDocument(
     });
 
   await store.save(state);
+  const tracker = options?.progressTracker;
+  tracker?.setDocumentTotals(triage.totalPages, state.batches.length);
+  tracker?.hydrateFromCheckpoint(state);
 
   const executedBatches: VisionBatchResult[] = [];
   const maxBatches = options?.maxBatchesPerInvocation ?? Number.POSITIVE_INFINITY;
-  const interBatchDelayMs = options?.interBatchDelayMs ?? 0;
+  const interBatchDelayMs =
+    options?.interBatchDelayMs ?? (options?.customBatchExecutor ? 0 : INTER_BATCH_DELAY_MS_DEFAULT);
+  const completedPagesSet = new Set<number>(
+    state.batches.filter(b => b.status === 'COMPLETED').flatMap(b => b.pageNumbers)
+  );
   let processedInThisRun = 0;
   let bisectedBatchesCount = 0;
   let haltedByRateOrBilling = false;
@@ -1492,7 +1628,52 @@ export async function extractResumableMultiBatchDocument(
     if (remaining.length === 0) break;
 
     const batchSpec = remaining[0];
+    // Duplicate-submission cost guard: if all pages in this batch are already covered by COMPLETED batches, reuse checkpoint
+    if (batchSpec.pageNumbers.length > 0 && batchSpec.pageNumbers.every(p => completedPagesSet.has(p))) {
+      state = recordBatchSuccess(state, batchSpec.batchIndex, {
+        modelUsed: 'checkpoint-reused',
+        pagesProcessed: [],
+        clauses: [],
+        tables: [],
+        anchors: [],
+        promptTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0
+      });
+      await store.save(state);
+      tracker?.recordBatchComplete(
+        batchSpec.batchIndex,
+        batchSpec.pageNumbers,
+        `Reused saved checkpoint for pages [${batchSpec.pageNumbers.join(', ')}]`
+      );
+      continue;
+    }
+
+    tracker?.startBatch(batchSpec.batchIndex, batchSpec.pageNumbers);
     const sliceRes = await slicePdfPagesPureJs(pdfBuffer, batchSpec.pageNumbers);
+    const shouldEnforceTokenBudget =
+      options?.enforceTokenBudgetBisection ?? (!options?.customBatchExecutor || options?.maxEstimatedTokensPerBatch !== undefined);
+    if (shouldEnforceTokenBudget && batchSpec.pageNumbers.length > 1) {
+      const tokenEstimate = estimateVisionBatchTokens(
+        sliceRes.slicedBuffer,
+        batchSpec.pageNumbers,
+        buildVisionExtractionPrompt(batchSpec.pageNumbers),
+        options?.maxEstimatedTokensPerBatch ?? MAX_ESTIMATED_PROMPT_TOKENS_PER_BATCH
+      );
+      if (tokenEstimate.exceedsFreeTierBatchLimit) {
+        state = bisectBatchInCheckpoint(state, batchSpec.batchIndex);
+        bisectedBatchesCount++;
+        tracker?.setTotalBatches(state.batches.length);
+        tracker?.recordBatchRetry(
+          batchSpec.batchIndex,
+          batchSpec.pageNumbers,
+          'Pre-flight token budget exceeded; bisecting batch into smaller slices'
+        );
+        await store.save(state);
+        continue;
+      }
+    }
+
     const range: BatchPageRange = {
       batchIndex: batchSpec.batchIndex,
       startPage: batchSpec.startPage,
@@ -1510,15 +1691,23 @@ export async function extractResumableMultiBatchDocument(
       if (batchSpec.pageNumbers.length > 1) {
         state = bisectBatchInCheckpoint(state, batchSpec.batchIndex);
         bisectedBatchesCount++;
+        tracker?.setTotalBatches(state.batches.length);
+        tracker?.recordBatchRetry(
+          batchSpec.batchIndex,
+          batchSpec.pageNumbers,
+          'MAX_TOKENS output truncation; bisecting batch for complete extraction'
+        );
         await store.save(state);
         continue;
       } else {
+        const errMsg = `Single-page batch [p.${batchSpec.startPage}] hit MAX_TOKENS limit and cannot be bisected further.`;
         state = recordBatchFailure(
           state,
           batchSpec.batchIndex,
-          `Single-page batch [p.${batchSpec.startPage}] hit MAX_TOKENS limit and cannot be bisected further.`,
+          errMsg,
           false
         );
+        tracker?.recordBatchFailure(batchSpec.batchIndex, batchSpec.pageNumbers, errMsg, 'FAILED');
         await store.save(state);
         break;
       }
@@ -1529,11 +1718,18 @@ export async function extractResumableMultiBatchDocument(
       batchResult.status === 'FAILED' ||
       batchResult.status === 'BILLING_ERROR'
     ) {
+      const errMsg = batchResult.errorMessage || `Batch failed with status ${batchResult.status}`;
       state = recordBatchFailure(
         state,
         batchSpec.batchIndex,
-        batchResult.errorMessage || `Batch failed with status ${batchResult.status}`,
+        errMsg,
         false
+      );
+      tracker?.recordBatchFailure(
+        batchSpec.batchIndex,
+        batchSpec.pageNumbers,
+        errMsg,
+        batchResult.status === 'RATE_LIMITED' || batchResult.status === 'BILLING_ERROR' ? 'PAUSED' : 'FAILED'
       );
       await store.save(state);
       haltedByRateOrBilling = true;
@@ -1550,7 +1746,9 @@ export async function extractResumableMultiBatchDocument(
       outputTokens: batchResult.token_metrics.candidatesTokenCount,
       thinkingTokens: batchResult.token_metrics.thinkingTokenCount
     });
+    for (const p of batchSpec.pageNumbers) completedPagesSet.add(p);
     await store.save(state);
+    tracker?.recordBatchComplete(batchSpec.batchIndex, batchSpec.pageNumbers);
 
     if (options?.onBatchComplete) {
       options.onBatchComplete(batchResult);

@@ -80,6 +80,15 @@ export interface TableQualityReport {
     value: string;
     reason?: string;
   }>;
+  financialTotalChecks?: Array<{
+    totalRowIndex: number;
+    colIndex: number;
+    declaredTotal: number;
+    computedSum: number;
+    unit: string | null;
+    matches: boolean;
+    reason: string;
+  }>;
   emptyTableOrMissingRows: boolean;
   requiresHumanReview: boolean;
   issues: string[];
@@ -653,8 +662,87 @@ export function validateTableQuality(table: StructuredTablePayload): TableQualit
     issues.push(`Low reconstruction confidence (${table.reconstructionConfidence.toFixed(2)}).`);
   }
 
+  // Cross-check financial/numeric Total/Subtotal rows against detail rows in the same column
+  const financialTotalChecks: NonNullable<TableQualityReport['financialTotalChecks']> = [];
+  const normalizeUnitKey = (u: string | null): string => {
+    const clean = (u || '').trim().toLowerCase();
+    if (!clean) return '';
+    if (/^cr/.test(clean)) return 'cr';
+    if (/^(?:lakh|lac)/.test(clean)) return 'lakh';
+    return clean;
+  };
+  let sectionStartRow = 0;
+  for (let r = 0; r < grid.length; r++) {
+    const rowObj = table.rows[r];
+    if (!rowObj || rowObj.isHeaderRow) continue;
+    const firstNonEmpty = grid[r]?.find(cell => !cell.isSpanned && String(cell.value || '').trim() !== '');
+    const firstLabel = String(firstNonEmpty?.value || '').trim();
+    const isGrandTotal = /^grand\s+total\b/i.test(firstLabel);
+    const isTotalRow = Boolean(rowObj.isSubtotalOrTotalRow || /^(?:grand\s+|sub[\s-]*)?total\b/i.test(firstLabel));
+    if (!isTotalRow) continue;
+
+    const rowIdx1 = rowObj.rowIndex || r + 1;
+    const lookbackStart = isGrandTotal ? 0 : sectionStartRow;
+    const colLimit = grid[r]?.length || 0;
+
+    for (let c = 0; c < colLimit; c++) {
+      const totalCell = grid[r]?.[c];
+      if (!totalCell || totalCell.isSpanned || totalCell.isEmptyStructural) continue;
+      const parsedTotal =
+        totalCell.numericValue !== undefined && totalCell.numericValue !== null
+          ? { numericValue: totalCell.numericValue, unit: totalCell.unit ?? parseCellNumericalValue(totalCell.value).unit }
+          : parseCellNumericalValue(totalCell.value);
+      if (parsedTotal.numericValue === null) continue;
+
+      const totalUnitKey = normalizeUnitKey(parsedTotal.unit);
+      const detailVals: number[] = [];
+      for (let pr = lookbackStart; pr < r; pr++) {
+        const prevRowObj = table.rows[pr];
+        if (!prevRowObj || prevRowObj.isHeaderRow) continue;
+        const prevFirst = grid[pr]?.find(cell => !cell.isSpanned && String(cell.value || '').trim() !== '');
+        const prevIsTotal = Boolean(
+          prevRowObj.isSubtotalOrTotalRow || /^(?:grand\s+|sub[\s-]*)?total\b/i.test(String(prevFirst?.value || '').trim())
+        );
+        if (prevIsTotal) continue;
+        const detailCell = grid[pr]?.[c];
+        if (!detailCell || detailCell.isSpanned || detailCell.isEmptyStructural) continue;
+        const parsedDetail =
+          detailCell.numericValue !== undefined && detailCell.numericValue !== null
+            ? { numericValue: detailCell.numericValue, unit: detailCell.unit ?? parseCellNumericalValue(detailCell.value).unit }
+            : parseCellNumericalValue(detailCell.value);
+        if (parsedDetail.numericValue === null) continue;
+        if (normalizeUnitKey(parsedDetail.unit) !== totalUnitKey) continue;
+        detailVals.push(parsedDetail.numericValue);
+      }
+
+      if (detailVals.length >= 2) {
+        const computedSum = Number(detailVals.reduce((acc, v) => acc + v, 0).toFixed(4));
+        const declaredTotal = parsedTotal.numericValue;
+        const tolerance = Math.max(0.05, Math.abs(declaredTotal) * 0.01);
+        const matches = Math.abs(computedSum - declaredTotal) <= tolerance;
+        const reason = matches
+          ? `Column ${c + 1} total (${declaredTotal}) matches sum of ${detailVals.length} rows (${computedSum}).`
+          : `Financial total mismatch in column ${c + 1} at row ${rowIdx1}: declared ${declaredTotal}${parsedTotal.unit ? ` ${parsedTotal.unit}` : ''} vs computed sum ${computedSum}.`;
+        financialTotalChecks.push({
+          totalRowIndex: rowIdx1,
+          colIndex: c,
+          declaredTotal,
+          computedSum,
+          unit: parsedTotal.unit,
+          matches,
+          reason
+        });
+        if (!matches) {
+          issues.push(reason);
+        }
+      }
+    }
+    sectionStartRow = r + 1;
+  }
+
   let reliabilityStatus: TableQualityReport['reliabilityStatus'] = 'RELIABLE';
   const totalDataCells = Math.max(1, dataRowsCount * Math.max(1, expectedColumnCount));
+  const hasFinancialTotalMismatch = financialTotalChecks.some(check => !check.matches);
   if (
     inconsistentColumnRows.length >= Math.ceil(grid.length * 0.5) ||
     unreadableCells.length / totalDataCells > 0.3
@@ -664,6 +752,7 @@ export function validateTableQuality(table: StructuredTablePayload): TableQualit
     inconsistentColumnRows.length > 0 ||
     missingOrShiftedCells.length > 0 ||
     unreadableCells.length > 0 ||
+    hasFinancialTotalMismatch ||
     table.reconstructionConfidence < 0.75
   ) {
     reliabilityStatus = 'NEEDS_REVIEW';
@@ -678,6 +767,7 @@ export function validateTableQuality(table: StructuredTablePayload): TableQualit
     inconsistentColumnRows,
     missingOrShiftedCells,
     unreadableCells,
+    ...(financialTotalChecks.length > 0 ? { financialTotalChecks } : {}),
     emptyTableOrMissingRows: false,
     requiresHumanReview: reliabilityStatus !== 'RELIABLE',
     issues

@@ -41,6 +41,8 @@ export {
 export * from './verifiedCompanyKnowledge';
 export * from './genericTenderEvaluator';
 export * from './visionEligibilityPipeline';
+export * from './processingProgressTracker';
+export * from './aiEvidenceVerifier';
 export * from './eligibilityUiAdapter';
 export * from './mockData';
 

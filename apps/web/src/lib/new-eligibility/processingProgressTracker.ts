@@ -1,0 +1,442 @@
+/**
+ * Genuine Event-Driven Tender PDF Processing Progress Tracker (Phase D3M.1)
+ *
+ * Guarantees:
+ *  1. Zero fake timers — progress reflects only real pipeline events and completed pages/batches.
+ *  2. Deduplicated unique page accounting (`Set<number>`) so retries, bisection, overlaps,
+ *     and checkpoint resumes NEVER double-count pages.
+ *  3. Strict separation of Document Reading % (`pagesProcessed / totalPages`) from
+ *     Overall Eligibility Assessment % (100% PDF pages read != 100% verification complete).
+ *  4. Never reports 100% overall completion when extraction or verification is incomplete,
+ *     paused, or failed.
+ */
+
+import type { ExtractionCheckpointState } from './extractionCheckpoint';
+
+export type ProcessingStageKey =
+  | 'PDF_UPLOADED'
+  | 'PDF_VALIDATION_AND_COUNTING'
+  | 'PAGE_PREPARATION_AND_BATCHING'
+  | 'GEMINI_VISION_READING'
+  | 'TABLE_RECONSTRUCTION'
+  | 'CRITERIA_EXTRACTION'
+  | 'COMPANY_EVIDENCE_RETRIEVAL'
+  | 'AI_ELIGIBILITY_VERIFICATION'
+  | 'FINAL_REPORT_GENERATION';
+
+export type ProcessingStageStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'PAUSED';
+
+export type OverallProcessingStatus = 'RUNNING' | 'COMPLETED' | 'PAUSED' | 'FAILED' | 'INCOMPLETE';
+
+export interface ProcessingStageState {
+  key: ProcessingStageKey;
+  order: number;
+  label: string;
+  status: ProcessingStageStatus;
+  detail: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface TenderProcessingProgressSnapshot {
+  filename: string;
+  overallStatus: OverallProcessingStatus;
+  currentStage: ProcessingStageKey;
+  currentStageLabel: string;
+  totalPages: number;
+  pagesProcessed: number;
+  pagesPending: number;
+  /** Document reading completion percentage derived strictly from unique pages processed / total pages. */
+  documentReadingPercent: number;
+  /** End-to-end eligibility assessment percentage across all 9 pipeline stages (never 100% if incomplete/failed/paused). */
+  overallAssessmentPercent: number;
+  /** Alias for UI convenience (= documentReadingPercent while reading, overallAssessmentPercent across full lifecycle). */
+  processingPercent: number;
+  totalBatches: number;
+  completedBatches: number;
+  failedBatches: number;
+  retryCount: number;
+  resumedFromCheckpoint: boolean;
+  currentBatchIndex: number | null;
+  currentPageRange: string | null;
+  statusMessage: string;
+  errorMessage: string | null;
+  stages: ProcessingStageState[];
+  updatedAt: string;
+}
+
+export type ProcessingProgressListener = (snapshot: TenderProcessingProgressSnapshot) => void;
+
+export const PROCESSING_STAGE_DEFINITIONS: ReadonlyArray<{
+  key: ProcessingStageKey;
+  order: number;
+  label: string;
+  weight: number;
+}> = [
+    { key: 'PDF_UPLOADED', order: 1, label: 'PDF uploaded', weight: 4 },
+    { key: 'PDF_VALIDATION_AND_COUNTING', order: 2, label: 'PDF validation and page counting', weight: 6 },
+    { key: 'PAGE_PREPARATION_AND_BATCHING', order: 3, label: 'Page preparation and batching', weight: 6 },
+    { key: 'GEMINI_VISION_READING', order: 4, label: 'Gemini Vision document reading', weight: 44 },
+    { key: 'TABLE_RECONSTRUCTION', order: 5, label: 'Table reconstruction', weight: 8 },
+    { key: 'CRITERIA_EXTRACTION', order: 6, label: 'Tender criteria extraction', weight: 8 },
+    { key: 'COMPANY_EVIDENCE_RETRIEVAL', order: 7, label: 'Company evidence retrieval', weight: 8 },
+    { key: 'AI_ELIGIBILITY_VERIFICATION', order: 8, label: 'AI eligibility verification', weight: 10 },
+    { key: 'FINAL_REPORT_GENERATION', order: 9, label: 'Final report generation', weight: 6 },
+  ];
+
+export function formatPageRangeLabel(pageNumbers: number[]): string | null {
+  const unique = Array.from(
+    new Set(pageNumbers.filter((p) => Number.isInteger(p) && p > 0))
+  ).sort((a, b) => a - b);
+  if (unique.length === 0) return null;
+  if (unique.length === 1) return `Page ${unique[0]}`;
+  const isContiguous = unique.every((p, idx) => idx === 0 || p === unique[idx - 1] + 1);
+  if (isContiguous) {
+    return `Pages ${unique[0]}–${unique[unique.length - 1]}`;
+  }
+  return `Pages ${unique[0]}–${unique[unique.length - 1]} (${unique.length} pp.)`;
+}
+
+export class ProcessingProgressTracker {
+  private readonly filename: string;
+  private totalPages = 0;
+  private readonly completedPages = new Set<number>();
+  private totalBatches = 0;
+  private readonly completedBatchIndices = new Set<number>();
+  private readonly failedBatchIndices = new Set<number>();
+  private retryCount = 0;
+  private resumedFromCheckpoint = false;
+  private currentBatchIndex: number | null = null;
+  private currentPageRange: string | null = null;
+  private overallStatus: OverallProcessingStatus = 'RUNNING';
+  private currentStage: ProcessingStageKey = 'PDF_UPLOADED';
+  private statusMessage = 'PDF received by Check Eligibility pipeline.';
+  private errorMessage: string | null = null;
+  private readonly stages: Map<ProcessingStageKey, ProcessingStageState> = new Map();
+  private readonly listeners: ProcessingProgressListener[] = [];
+
+  constructor(filename: string, onProgress?: ProcessingProgressListener) {
+    this.filename = filename || 'uploaded_tender.pdf';
+    const now = new Date().toISOString();
+    for (const def of PROCESSING_STAGE_DEFINITIONS) {
+      this.stages.set(def.key, {
+        key: def.key,
+        order: def.order,
+        label: def.label,
+        status: def.key === 'PDF_UPLOADED' ? 'COMPLETED' : 'PENDING',
+        detail: def.key === 'PDF_UPLOADED' ? `Uploaded ${this.filename}` : null,
+        startedAt: def.key === 'PDF_UPLOADED' ? now : null,
+        completedAt: def.key === 'PDF_UPLOADED' ? now : null,
+      });
+    }
+    if (onProgress) {
+      this.listeners.push(onProgress);
+    }
+    this.emit();
+  }
+
+  public subscribe(listener: ProcessingProgressListener): void {
+    this.listeners.push(listener);
+  }
+
+  public startStage(stage: ProcessingStageKey, detail?: string): TenderProcessingProgressSnapshot {
+    const now = new Date().toISOString();
+    const st = this.stages.get(stage);
+    if (st) {
+      st.status = 'RUNNING';
+      if (!st.startedAt) st.startedAt = now;
+      if (detail) st.detail = detail;
+    }
+    this.currentStage = stage;
+    this.overallStatus = 'RUNNING';
+    this.statusMessage = detail || st?.label || stage;
+    return this.emit();
+  }
+
+  public completeStage(stage: ProcessingStageKey, detail?: string): TenderProcessingProgressSnapshot {
+    const now = new Date().toISOString();
+    const st = this.stages.get(stage);
+    if (st) {
+      if (!st.startedAt) st.startedAt = now;
+      st.status = 'COMPLETED';
+      st.completedAt = now;
+      if (detail) st.detail = detail;
+    }
+    if (detail) {
+      this.statusMessage = detail;
+    }
+    return this.emit();
+  }
+
+  public setDocumentTotals(totalPages: number, totalBatches?: number): TenderProcessingProgressSnapshot {
+    this.totalPages = Math.max(0, Math.trunc(totalPages));
+    if (typeof totalBatches === 'number' && totalBatches >= 0) {
+      this.totalBatches = Math.trunc(totalBatches);
+    }
+    return this.emit();
+  }
+
+  public setTotalBatches(totalBatches: number): TenderProcessingProgressSnapshot {
+    this.totalBatches = Math.max(this.completedBatchIndices.size, Math.trunc(totalBatches));
+    return this.emit();
+  }
+
+  /**
+   * Restores already-completed pages/batches from an existing extraction checkpoint
+   * without double-counting any page.
+   */
+  public hydrateFromCheckpoint(state: ExtractionCheckpointState): TenderProcessingProgressSnapshot {
+    if (state.totalPages > 0) {
+      this.totalPages = state.totalPages;
+    }
+    this.totalBatches = state.batches.length;
+    let restoredBatchCount = 0;
+    for (const batch of state.batches) {
+      if (batch.status === 'COMPLETED') {
+        restoredBatchCount++;
+        this.completedBatchIndices.add(batch.batchIndex);
+        this.failedBatchIndices.delete(batch.batchIndex);
+        for (const p of batch.pageNumbers) {
+          if (p >= 1 && (this.totalPages === 0 || p <= this.totalPages)) {
+            this.completedPages.add(p);
+          }
+        }
+      } else if (batch.status === 'FAILED') {
+        this.failedBatchIndices.add(batch.batchIndex);
+      }
+    }
+    if (restoredBatchCount > 0) {
+      this.resumedFromCheckpoint = true;
+      this.statusMessage = `Resumed from saved checkpoint (${this.completedPages.size}/${this.totalPages} pages already processed).`;
+    }
+    return this.emit();
+  }
+
+  public startBatch(batchIndex: number, pageNumbers: number[], detail?: string): TenderProcessingProgressSnapshot {
+    this.currentStage = 'GEMINI_VISION_READING';
+    this.currentBatchIndex = batchIndex;
+    this.currentPageRange = formatPageRangeLabel(pageNumbers);
+    const st = this.stages.get('GEMINI_VISION_READING');
+    if (st) {
+      st.status = 'RUNNING';
+      if (!st.startedAt) st.startedAt = new Date().toISOString();
+      st.detail =
+        detail ||
+        `Processing batch ${batchIndex + 1}${this.totalBatches > 0 ? ` of ${this.totalBatches}` : ''} (${this.currentPageRange || 'pages'})`;
+    }
+    this.statusMessage = st?.detail || 'Gemini Vision document reading in progress';
+    return this.emit();
+  }
+
+  /**
+   * Records retry or MAX_TOKENS bisection without double-counting any pages.
+   */
+  public recordBatchRetry(batchIndex: number, pageNumbers: number[], reason: string): TenderProcessingProgressSnapshot {
+    this.retryCount++;
+    this.currentBatchIndex = batchIndex;
+    this.currentPageRange = formatPageRangeLabel(pageNumbers);
+    const st = this.stages.get('GEMINI_VISION_READING');
+    if (st) {
+      st.status = 'RUNNING';
+      st.detail = `Retrying/bisecting batch ${batchIndex + 1} (${this.currentPageRange || 'pages'}): ${reason}`;
+    }
+    this.statusMessage = st?.detail || reason;
+    return this.emit();
+  }
+
+  /**
+   * Records completed pages for a finished batch using Set deduplication.
+   */
+  public recordBatchComplete(
+    batchIndex: number,
+    pageNumbers: number[],
+    detail?: string
+  ): TenderProcessingProgressSnapshot {
+    this.completedBatchIndices.add(batchIndex);
+    this.failedBatchIndices.delete(batchIndex);
+    for (const p of pageNumbers) {
+      if (Number.isInteger(p) && p >= 1 && (this.totalPages === 0 || p <= this.totalPages)) {
+        this.completedPages.add(p);
+      }
+    }
+    this.currentBatchIndex = batchIndex;
+    this.currentPageRange = formatPageRangeLabel(pageNumbers);
+    const st = this.stages.get('GEMINI_VISION_READING');
+    if (st) {
+      st.detail =
+        detail ||
+        `Completed ${this.completedPages.size} of ${this.totalPages} pages (${this.currentPageRange || `batch ${batchIndex + 1}`})`;
+    }
+    this.statusMessage = st?.detail || this.statusMessage;
+    return this.emit();
+  }
+
+  public recordBatchFailure(
+    batchIndex: number,
+    pageNumbers: number[],
+    reason: string,
+    mode: 'FAILED' | 'PAUSED' = 'FAILED'
+  ): TenderProcessingProgressSnapshot {
+    this.failedBatchIndices.add(batchIndex);
+    this.currentBatchIndex = batchIndex;
+    this.currentPageRange = formatPageRangeLabel(pageNumbers);
+    this.overallStatus = mode;
+    this.errorMessage = reason;
+    const st = this.stages.get('GEMINI_VISION_READING');
+    if (st) {
+      st.status = mode;
+      st.detail = reason;
+    }
+    this.statusMessage = reason;
+    return this.emit();
+  }
+
+  public failStage(
+    stage: ProcessingStageKey,
+    reason: string,
+    mode: 'FAILED' | 'PAUSED' = 'FAILED'
+  ): TenderProcessingProgressSnapshot {
+    const st = this.stages.get(stage);
+    if (st) {
+      st.status = mode;
+      st.detail = reason;
+    }
+    this.currentStage = stage;
+    this.overallStatus = mode;
+    this.errorMessage = reason;
+    this.statusMessage = reason;
+    return this.emit();
+  }
+
+  /**
+   * Finalizes processing state. Strictly forbids reporting 100% overall completion if
+   * extraction or verification is incomplete, any page remains pending, or any batch failed.
+   */
+  public finalize(options: {
+    extractionComplete: boolean;
+    verificationComplete: boolean;
+    reason?: string;
+  }): TenderProcessingProgressSnapshot {
+    const pagesPending = Math.max(0, this.totalPages - this.completedPages.size);
+    const hasIncompleteWork =
+      this.totalPages <= 0 ||
+      !options.extractionComplete ||
+      !options.verificationComplete ||
+      pagesPending > 0 ||
+      this.failedBatchIndices.size > 0;
+
+    if (this.overallStatus === 'FAILED' || this.overallStatus === 'PAUSED') {
+      return this.emit();
+    }
+
+    if (hasIncompleteWork) {
+      this.overallStatus = 'INCOMPLETE';
+      const st = this.stages.get('FINAL_REPORT_GENERATION');
+      if (st) {
+        st.status = 'COMPLETED';
+        st.completedAt = new Date().toISOString();
+        st.detail =
+          options.reason ||
+          `Report generated with incomplete extraction (${this.completedPages.size}/${this.totalPages} pages processed, ${pagesPending} pending).`;
+      }
+      this.currentStage = 'FINAL_REPORT_GENERATION';
+      this.statusMessage =
+        options.reason ||
+        `Processing finished with incomplete coverage (${this.completedPages.size}/${this.totalPages} pages processed).`;
+      return this.emit();
+    }
+
+    const st = this.stages.get('FINAL_REPORT_GENERATION');
+    if (st) {
+      const now = new Date().toISOString();
+      if (!st.startedAt) st.startedAt = now;
+      st.status = 'COMPLETED';
+      st.completedAt = now;
+      st.detail =
+        options.reason ||
+        `All ${this.totalPages}/${this.totalPages} pages processed and eligibility verification completed.`;
+    }
+    this.currentStage = 'FINAL_REPORT_GENERATION';
+    this.overallStatus = 'COMPLETED';
+    this.statusMessage =
+      options.reason ||
+      `Completed full tender reading (${this.totalPages}/${this.totalPages} pages) and autonomous eligibility verification.`;
+    return this.emit();
+  }
+
+  public getSnapshot(): TenderProcessingProgressSnapshot {
+    const pagesProcessed = this.completedPages.size;
+    const pagesPending = Math.max(0, this.totalPages - pagesProcessed);
+    const documentReadingPercent =
+      this.totalPages > 0 ? Math.min(100, Math.round((pagesProcessed / this.totalPages) * 100)) : 0;
+
+    let weightedScore = 0;
+    for (const def of PROCESSING_STAGE_DEFINITIONS) {
+      const st = this.stages.get(def.key);
+      if (!st) continue;
+      if (def.key === 'GEMINI_VISION_READING') {
+        const pageFraction =
+          this.totalPages > 0 ? Math.min(1, pagesProcessed / this.totalPages) : st.status === 'COMPLETED' ? 1 : 0;
+        weightedScore += def.weight * pageFraction;
+      } else if (st.status === 'COMPLETED') {
+        weightedScore += def.weight;
+      } else if (st.status === 'RUNNING') {
+        weightedScore += def.weight * 0.4;
+      }
+    }
+
+    let overallAssessmentPercent = Math.round(weightedScore);
+    if (
+      this.totalPages <= 0 ||
+      this.overallStatus !== 'COMPLETED' ||
+      pagesPending > 0 ||
+      this.failedBatchIndices.size > 0
+    ) {
+      // Strictly never report 100% unless totalPages > 0 AND full extraction + verification completed cleanly
+      overallAssessmentPercent = Math.min(99, overallAssessmentPercent);
+    } else {
+      overallAssessmentPercent = 100;
+    }
+
+    const stageObj = this.stages.get(this.currentStage);
+    return {
+      filename: this.filename,
+      overallStatus: this.overallStatus,
+      currentStage: this.currentStage,
+      currentStageLabel: stageObj?.label || this.currentStage,
+      totalPages: this.totalPages,
+      pagesProcessed,
+      pagesPending,
+      documentReadingPercent,
+      overallAssessmentPercent,
+      processingPercent:
+        this.currentStage === 'GEMINI_VISION_READING' && this.totalPages > 0
+          ? documentReadingPercent
+          : overallAssessmentPercent,
+      totalBatches: this.totalBatches,
+      completedBatches: this.completedBatchIndices.size,
+      failedBatches: this.failedBatchIndices.size,
+      retryCount: this.retryCount,
+      resumedFromCheckpoint: this.resumedFromCheckpoint,
+      currentBatchIndex: this.currentBatchIndex,
+      currentPageRange: this.currentPageRange,
+      statusMessage: this.statusMessage,
+      errorMessage: this.errorMessage,
+      stages: PROCESSING_STAGE_DEFINITIONS.map((def) => ({ ...this.stages.get(def.key)! })),
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  private emit(): TenderProcessingProgressSnapshot {
+    const snap = this.getSnapshot();
+    for (const listener of this.listeners) {
+      try {
+        listener(snap);
+      } catch {
+        // Never allow a progress observer error to abort pipeline execution
+      }
+    }
+    return snap;
+  }
+}
+

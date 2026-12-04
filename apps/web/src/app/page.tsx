@@ -5,7 +5,6 @@ import { Header } from '@/components/Header';
 import { Sidebar, NavTab } from '@/components/Sidebar';
 import { DashboardView } from '@/components/DashboardView';
 import { IndiaTendersSectorView, IndiaTenderItem } from '@/components/IndiaTendersSectorView';
-import { TenderEligibilityDashboard } from '@/components/eligibility/TenderEligibilityDashboard';
 import { EligibilityChecker } from '@/components/EligibilityChecker';
 import { AdminKnowledgeBase } from '@/components/AdminKnowledgeBase';
 import { AdminBackendConfig } from '@/components/AdminBackendConfig';
@@ -118,9 +117,9 @@ export default function Home() {
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
-      const tabParam = params.get('tab') as NavTab;
-      if (tabParam) {
-        setActiveTab(tabParam);
+      const rawTab = params.get('tab');
+      if (rawTab) {
+        setActiveTab((rawTab === 'tender_eligibility' ? 'eligibility' : rawTab) as NavTab);
       }
     }
   }, []);
@@ -526,12 +525,6 @@ export default function Home() {
 
           {activeTab === 'bid_flow' && (
             <BidFlowBoard currentUser={currentUser} />
-          )}
-
-          {activeTab === 'tender_eligibility' && (
-            <div className="py-2">
-              <TenderEligibilityDashboard />
-            </div>
           )}
 
           {activeTab === 'eligibility' && (

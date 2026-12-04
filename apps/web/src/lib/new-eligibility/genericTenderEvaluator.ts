@@ -93,6 +93,7 @@ export interface GenericTechnicalRule {
   title: string;
   ruleKind:
     | 'SIMILAR_WORK'
+    | 'WORK_COMPLETION_CERT_AUTHORITY'
     | 'REGISTRATION'
     | 'ISO_OR_LICENCE'
     | 'EQUIPMENT'
@@ -672,6 +673,85 @@ function evaluateTechnicalRule(
     };
   }
 
+  if (rule.ruleKind === 'WORK_COMPLETION_CERT_AUTHORITY') {
+    const allCerts = lead.workOrdersAndCertificates || [];
+    const verifiedCerts = allCerts.filter((c) => c.isVerified && !c.isScannedUnverified);
+    const certRefs: GenericCompanyEvidenceRef[] = verifiedCerts.map((c) => ({
+      recordId: c.recordId,
+      label: `${c.projectId}: ${c.projectName} (${c.certificateRef})`,
+      sourceDocument: c.sourceDocument,
+      sourcePageOrRef: c.sourcePageOrRef,
+      verificationStatus: c.verificationStatus,
+      valueUsed: c.certifiedValueCr,
+    }));
+
+    if (verifiedCerts.length === 0) {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: rule.title,
+        companyEvidenceSummary: 'No verified work completion certificates found in company register.',
+        reasoning: 'Cannot confirm certificate signatory authority without verified work completion certificates.',
+        companyEvidenceRefs: [],
+      };
+    }
+
+    if (rule.requiredIssuingAuthorityRank === 'EXECUTIVE_ENGINEER_OR_ABOVE') {
+      const rankProven = lead.similarWorks.filter(
+        (w) =>
+          w.isVerified &&
+          Boolean(w.issuingAuthorityRank) &&
+          /executive\s*engineer|superintending\s*engineer|chief\s*engineer|\bee\b|\bse\b|\bce\b/i.test(
+            w.issuingAuthorityRank || ''
+          )
+      );
+      const explicitlyBelowRank = lead.similarWorks.filter(
+        (w) =>
+          w.isVerified &&
+          Boolean(w.issuingAuthorityRank) &&
+          /private|junior|sub-?engineer|below/i.test(w.issuingAuthorityRank || '')
+      );
+      if (rankProven.length > 0) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: rule.title,
+          companyEvidenceSummary: `${rankProven.length} verified certificate(s) explicitly issued by Executive Engineer or above.`,
+          reasoning: 'Verified work completion certificate(s) confirm Executive Engineer or higher signatory rank.',
+          companyEvidenceRefs: certRefs,
+        };
+      }
+      if (explicitlyBelowRank.length > 0 && explicitlyBelowRank.length === verifiedCerts.length) {
+        return {
+          ...baseItem,
+          status: 'FAIL',
+          requirementSummary: rule.title,
+          companyEvidenceSummary: 'All available certificates are from below Executive Engineer / private entities.',
+          reasoning: 'No verified certificate meets the Executive Engineer or above signatory authority requirement.',
+          companyEvidenceRefs: certRefs,
+        };
+      }
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: rule.title,
+        companyEvidenceSummary: `${verifiedCerts.length} verified govt/municipal work certificate(s) on file; signatory officer rank not recorded in structured metadata.`,
+        reasoning:
+          'Verified work completion certificates exist in Company Master, but signatory officer rank (Executive Engineer or above) is not recorded in structured metadata — manual signatory verification required.',
+        companyEvidenceRefs: certRefs,
+      };
+    }
+
+    return {
+      ...baseItem,
+      status: 'PASS',
+      requirementSummary: rule.title,
+      companyEvidenceSummary: `${verifiedCerts.length} verified govt/municipal work completion certificate(s) available.`,
+      reasoning: 'Verified work completion certificates from government/municipal authorities available on file.',
+      companyEvidenceRefs: certRefs,
+    };
+  }
+
   if (rule.ruleKind === 'SIMILAR_WORK') {
     const canPoolPartner =
       partner !== null &&
@@ -721,7 +801,13 @@ function evaluateTechnicalRule(
       const valueOk = minVal <= 0 || w.entityShareValueCr >= minVal;
       let durationOk = true;
       if (rule.minDurationYears && rule.minDurationYears > 0) {
-        const durYears = Number(w.quantities?.om_period_years ?? w.quantities?.duration_years ?? 1);
+        let durYears = Number(w.quantities?.om_period_years ?? w.quantities?.duration_years ?? NaN);
+        if (!Number.isFinite(durYears)) {
+          const durMatch = `${w.projectName} ${w.scopeSummary}`.match(
+            /(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\s*(?:of\s*)?(?:o\s*&\s*m|operation|maintenance|contract|duration)/i
+          );
+          durYears = durMatch ? Number(durMatch[1]) : 1;
+        }
         durationOk = durYears >= rule.minDurationYears;
       }
       return valueOk && durationOk;
@@ -1213,7 +1299,14 @@ export function evaluateGenericTender(
       rule.tenderVerificationStatus ?? (rule.evidenceVerified ? 'VERIFIED' : 'NEEDS_REVIEW'),
     extractedValue:
       rule.extractedValue ?? rule.requiredAmountCr ?? rule.minWorkValueCr ?? null,
-    extractedUnit: rule.extractedUnit ?? (rule.requiredAmountCr !== undefined || rule.minWorkValueCr !== undefined ? 'Cr' : null),
+    extractedUnit:
+      rule.extractedUnit !== undefined
+        ? rule.extractedUnit
+        : typeof rule.extractedValue === 'string'
+          ? null
+          : rule.requiredAmountCr != null || rule.minWorkValueCr != null
+            ? 'Cr'
+            : null,
   });
 
   // Evaluate each section strictly in order: Financial -> Technical -> Others
@@ -1509,9 +1602,21 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
   for (const crit of params.verifiedCriteria) {
     const keyLower = (crit.parameterKey || '').toLowerCase();
     const textLower = `${crit.summary} ${crit.verbatimQuote}`.toLowerCase();
-    const valCr = crit.normalizedUnit === 'Cr' && typeof crit.normalizedNumericValue === 'number'
-      ? crit.normalizedNumericValue
-      : null;
+    const rawUnitStr = String(crit.normalizedUnit || crit.extractedUnit || '').trim();
+    const rawNum =
+      typeof crit.normalizedNumericValue === 'number'
+        ? crit.normalizedNumericValue
+        : typeof crit.extractedNumericValue === 'number'
+          ? crit.extractedNumericValue
+          : null;
+    let valCr: number | null = null;
+    if (rawNum !== null && /^cr(?:ore)?s?\.?$/i.test(rawUnitStr)) {
+      valCr = rawNum;
+    } else if (rawNum !== null && /^(?:lakh|lac)s?\.?$/i.test(rawUnitStr)) {
+      valCr = Number((rawNum / 100).toFixed(4));
+    } else if (rawNum !== null && /^inr$/i.test(rawUnitStr)) {
+      valCr = Number((rawNum / 1e7).toFixed(4));
+    }
 
     if (crit.alternativeGroupId) {
       const cat =
@@ -1558,8 +1663,15 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
       });
     } else if (crit.criterionType === 'TECHNICAL') {
       const combinedTechText = `${keyLower} ${textLower}`;
+      const isCertAuthorityOnly =
+        valCr === null &&
+        /(?:experience|completion|work\s+completion|performance)\s*cert/i.test(combinedTechText) &&
+        /(?:executive\s*engineer|not\s*below\s*(?:the\s*)?rank\s*of|issuing\s*authority|signatory)/i.test(combinedTechText);
+
       let ruleKind: GenericTechnicalRule['ruleKind'] = 'SIMILAR_WORK';
-      if (/similar[_\s]|similar\s+work|executed.*project|work\s*order|completion\s*cert/i.test(combinedTechText)) {
+      if (isCertAuthorityOnly) {
+        ruleKind = 'WORK_COMPLETION_CERT_AUTHORITY';
+      } else if (/similar[_\s]|similar\s+work|executed.*project|work\s*order|completion\s*cert/i.test(combinedTechText)) {
         ruleKind = 'SIMILAR_WORK';
       } else if (/registration|class[- ]*['"]?a|wrd|r&b|phed|pwd/i.test(combinedTechText)) {
         ruleKind = 'REGISTRATION';
@@ -1630,10 +1742,44 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
       });
     } else {
+      const combinedOtherText = `${keyLower} ${textLower}`;
+      const isOtherEquipment =
+        /\b(?:equipment|machinery|excavator|crane|utility\s+vehicle|pickup\s+(?:truck|vehicle)|field\s+vehicle)\b/i.test(
+          combinedOtherText
+        );
+      const isOtherPersonnel =
+        !isOtherEquipment &&
+        (/\b(?:o&m|site|project|maintenance)\s+(?:manager|engineer)\b|\b(?:key\s+personnel|manpower|cv\s+required|deploy(?:ment)?\s+of\s+(?:staff|personnel))\b/i.test(
+          combinedOtherText
+        ) &&
+          !/not\s*below\s*(?:the\s*)?rank\s*of/i.test(combinedOtherText));
+
+      if (isOtherEquipment || isOtherPersonnel) {
+        const expYearsMatch = textLower.match(/(\d+)\s*years?\s*(?:of\s*)?(?:relevant\s*)?experience/);
+        const qtyMatch = textLower.match(/(?:min(?:imum)?|at\s*least)?\s*(\d+)\s*(?:nos\.?|units?|numbers?|excavators?|trucks?|vehicles?)/i);
+        technicalRules.push({
+          ruleId: crit.criterionId,
+          title: crit.summary,
+          ruleKind: isOtherEquipment ? 'EQUIPMENT' : 'PERSONNEL',
+          readinessDomain: 'PROPOSAL_READINESS',
+          requiredQuantity: isOtherEquipment && qtyMatch ? Number(qtyMatch[1]) : isOtherEquipment ? 1 : undefined,
+          minExperienceYears: isOtherPersonnel && expYearsMatch ? Number(expYearsMatch[1]) : undefined,
+          alternativeGroupId: crit.alternativeGroupId ?? null,
+          sourcePage: crit.sourcePage,
+          clauseNumber: crit.clauseNumber,
+          verbatimQuote: crit.verbatimQuote,
+          evidenceVerified: crit.isVerified,
+          tenderVerificationStatus: crit.verificationStatus,
+          extractedValue: crit.extractedNumericValue ?? crit.normalizedNumericValue ?? null,
+          extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
+        });
+        continue;
+      }
+
       let ruleKind: GenericOtherRule['ruleKind'] = 'INFORMATIONAL';
-      if (/blacklist|debar/i.test(`${keyLower} ${textLower}`)) ruleKind = 'BLACKLISTING';
-      else if (/jv|joint\s*venture|consortium/i.test(`${keyLower} ${textLower}`)) ruleKind = 'JV_POLICY';
-      else if (/\b(?:stamp|affidavit|form|emd|checklist)\b|bid\s*validity/i.test(`${keyLower} ${textLower}`)) {
+      if (/blacklist|debar/i.test(combinedOtherText)) ruleKind = 'BLACKLISTING';
+      else if (/jv|joint\s*venture|consortium/i.test(combinedOtherText)) ruleKind = 'JV_POLICY';
+      else if (/\b(?:stamp|affidavit|form|emd|checklist)\b|bid\s*validity/i.test(combinedOtherText)) {
         ruleKind = 'CHECKLIST_DOCUMENT';
       }
 

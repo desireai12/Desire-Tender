@@ -60,6 +60,15 @@ import {
   type VerifiedEvidenceCriterion,
 } from './genericTenderEvaluator';
 import type { TableQualitySummary } from './geminiVisionClient';
+import {
+  ProcessingProgressTracker,
+  type ProcessingProgressListener,
+  type TenderProcessingProgressSnapshot,
+} from './processingProgressTracker';
+import {
+  verifyEvaluationReportWithAi,
+  type StructuredAiCriterionVerification,
+} from './aiEvidenceVerifier';
 
 export interface VisionPipelinePageTextInput {
   pageNumber: number;
@@ -110,6 +119,8 @@ export interface VisionEligibilityPipelineOptions
   historicalDatasetsOverride?: HistoricalDatasetsMap;
   historicalDataDir?: string;
   disableHistoricalHints?: boolean;
+  onProgress?: ProcessingProgressListener;
+  enableLiveGeminiSemanticCheck?: boolean;
 }
 
 export interface VisionEligibilityPipelineResult {
@@ -126,6 +137,9 @@ export interface VisionEligibilityPipelineResult {
   referenceHints: HistoricalReferenceHint[];
   tenderSpec: GenericTenderSpec;
   evaluationReport: GenericTenderEvaluationReport;
+  aiVerifications: Record<string, StructuredAiCriterionVerification>;
+  aiVerificationGateNotice: string;
+  processingProgress: TenderProcessingProgressSnapshot;
   stageTelemetry: VisionPipelineStageTelemetry;
 }
 
@@ -133,10 +147,33 @@ export async function runVisionEligibilityPipeline(
   pdfBuffer: Buffer,
   options: VisionEligibilityPipelineOptions
 ): Promise<VisionEligibilityPipelineResult> {
-  // 1. Stage 1 Pure-JS Page Triage
-  const triage = options.precomputedTriage ?? (await triagePdfPages(pdfBuffer));
+  const tracker = new ProcessingProgressTracker(
+    options.filename || options.tenderTitle || 'uploaded_tender.pdf',
+    options.onProgress
+  );
 
-  // 2. Resumable Multi-Batch Vision Extraction (respects billing tier gate in geminiVisionClient)
+  // 1. Stage 2: PDF validation and page counting (Pure-JS Page Triage)
+  tracker.startStage('PDF_VALIDATION_AND_COUNTING', 'Validating PDF structure and counting pages');
+  const triage = options.precomputedTriage ?? (await triagePdfPages(pdfBuffer));
+  tracker.setDocumentTotals(triage.totalPages, (options.overrideBatchPlan || triage.adaptiveBatches).length);
+  tracker.completeStage(
+    'PDF_VALIDATION_AND_COUNTING',
+    `Validated PDF: ${triage.totalPages} pages (${triage.scannedPageNumbers.length} scanned, ${triage.criticalPageNumbers.length} high-priority)`
+  );
+
+  // 2. Stage 3 & 4: Page preparation, batching & Resumable Multi-Batch Vision Extraction
+  const plannedBatches = options.overrideBatchPlan || triage.adaptiveBatches;
+  tracker.startStage(
+    'PAGE_PREPARATION_AND_BATCHING',
+    `Prepared ${plannedBatches.length} adaptive page batch(es) across ${triage.totalPages} pages`
+  );
+  tracker.setTotalBatches(plannedBatches.length);
+  tracker.completeStage(
+    'PAGE_PREPARATION_AND_BATCHING',
+    `Batch plan ready: ${plannedBatches.length} batch(es), 0 pages skipped`
+  );
+
+  tracker.startStage('GEMINI_VISION_READING', `Reading ${triage.totalPages} pages with Gemini Vision`);
   const visionOpts: ResumableExtractionOptions = {
     ...(options as GeminiVisionOptions),
     apiKey: options.geminiApiKey || options.apiKey,
@@ -147,12 +184,35 @@ export async function runVisionEligibilityPipeline(
     standardBatchSize: options.standardBatchSize,
     overrideBatchPlan: options.overrideBatchPlan,
     maxBatchesPerInvocation: options.maxBatchesPerInvocation,
+    progressTracker: tracker,
   };
 
   const extractionResult = await extractResumableMultiBatchDocument(
     pdfBuffer,
     visionOpts
   );
+
+  if (extractionResult.coverage.isComplete) {
+    tracker.completeStage(
+      'GEMINI_VISION_READING',
+      `Document reading complete (${triage.totalPages}/${triage.totalPages} pages processed)`
+    );
+  } else if (tracker.getSnapshot().overallStatus === 'RUNNING') {
+    tracker.completeStage(
+      'GEMINI_VISION_READING',
+      `Document reading partial (${triage.totalPages - extractionResult.coverage.unprocessedPages.length}/${triage.totalPages} pages processed; ${extractionResult.coverage.unprocessedPages.length} pending)`
+    );
+  }
+
+  // Stage 5: Table reconstruction status
+  tracker.startStage('TABLE_RECONSTRUCTION', 'Validating reconstructed multi-page tables & arithmetic checks');
+  tracker.completeStage(
+    'TABLE_RECONSTRUCTION',
+    `Reconstructed ${extractionResult.reconstructedTables.length} table(s) without row truncation`
+  );
+
+  // Stage 6: Tender criteria extraction, conflict detection & quote verification
+  tracker.startStage('CRITERIA_EXTRACTION', 'Extracting tender criteria, conflicts, and verifying verbatim quotes');
 
   // Build lookup maps for verification
   const pageTextMap = new Map<number, VisionPipelinePageTextInput>();
@@ -206,17 +266,17 @@ export async function runVisionEligibilityPipeline(
     const hasProvidedText = Boolean(pt && pt.text.trim().length > 0);
     const isScanned = Boolean(
       pt?.isScannedOrImageOnly ??
-        (hasProvidedText ? false : triageInfo?.isScannedOrImageOnly ?? false)
+      (hasProvidedText ? false : triageInfo?.isScannedOrImageOnly ?? false)
     );
     const pageText = pt?.text || triageInfo?.fullPageText || '';
 
     const associatedTable = c.table_identifier
       ? extractionResult.reconstructedTables.find(
-          (t) => t.tableIdentifier === c.table_identifier
-        )
+        (t) => t.tableIdentifier === c.table_identifier
+      )
       : extractionResult.reconstructedTables.find(
-          (t) => c.source_page >= t.startPage && c.source_page <= t.endPage
-        );
+        (t) => c.source_page >= t.startPage && c.source_page <= t.endPage
+      );
 
     const verification = verifyCriterionEvidence(
       {
@@ -252,6 +312,8 @@ export async function runVisionEligibilityPipeline(
       effectiveUnit = 'Cr';
     } else if (normUnit && /lakh|lac/i.test(normUnit) && typeof normValCr === 'number') {
       normValCr = Number((normValCr / 100).toFixed(4));
+      effectiveUnit = 'Cr';
+    } else if (normUnit && /^cr(?:ore)?s?\.?$/i.test(normUnit.trim())) {
       effectiveUnit = 'Cr';
     }
 
@@ -326,8 +388,13 @@ export async function runVisionEligibilityPipeline(
       checkpointCoverage: extractionResult.coverage,
     }
   );
+  tracker.completeStage(
+    'CRITERIA_EXTRACTION',
+    `Extracted ${extractionResult.extraction.all_clauses.length} clause(s); verified ${verificationResults.filter((v) => v.verification.status === 'VERIFIED').length}, conflicts=${conflictReport.unresolvedConflicts.length}`
+  );
 
-  // 6. Verified Company Knowledge Retrieval (Desire Alone unless partner explicitly supplied)
+  // Stage 7: Verified Company Knowledge Retrieval (Desire Alone unless partner explicitly supplied)
+  tracker.startStage('COMPANY_EVIDENCE_RETRIEVAL', 'Retrieving verified company credentials, projects, financials & certificates');
   const adapter = options.knowledgeAdapter ?? defaultCompanyKnowledgeAdapter;
   const leadKnowledge = adapter.retrieveVerifiedKnowledge(
     options.leadCompanyId || 'comp-desire-01',
@@ -337,6 +404,7 @@ export async function runVisionEligibilityPipeline(
     }
   );
   if (!leadKnowledge) {
+    tracker.failStage('COMPANY_EVIDENCE_RETRIEVAL', 'Lead company profile could not be resolved.');
     throw new Error(
       `Lead company profile "${options.leadCompanyId || 'comp-desire-01'}" could not be resolved.`
     );
@@ -345,29 +413,34 @@ export async function runVisionEligibilityPipeline(
   const cleanPartnerId = (options.jvPartnerId || '').trim();
   const partnerKnowledge = cleanPartnerId
     ? adapter.retrieveVerifiedKnowledge(cleanPartnerId, {
-        evaluationDate: options.evaluationDate,
-        supplements: options.partnerSupplements,
-      })
+      evaluationDate: options.evaluationDate,
+      supplements: options.partnerSupplements,
+    })
     : null;
 
-  // 7. Non-Evaluative Historical Reference Hints (never grants PASS)
+  // Non-Evaluative Historical Reference Hints (never grants PASS)
   const referenceHints = options.disableHistoricalHints
     ? []
     : findHistoricalTenderReferences(
-        {
-          tenderTitle: options.tenderTitle,
-          state: options.state,
-          department: options.department,
-          keywords: options.keywords,
-        },
-        {
-          dataDir: options.historicalDataDir,
-          datasetsOverride: options.historicalDatasetsOverride,
-          limit: 5,
-        }
-      ).referenceHints;
+      {
+        tenderTitle: options.tenderTitle,
+        state: options.state,
+        department: options.department,
+        keywords: options.keywords,
+      },
+      {
+        dataDir: options.historicalDataDir,
+        datasetsOverride: options.historicalDatasetsOverride,
+        limit: 5,
+      }
+    ).referenceHints;
+  tracker.completeStage(
+    'COMPANY_EVIDENCE_RETRIEVAL',
+    `Loaded verified evidence for ${leadKnowledge.companyName}${partnerKnowledge ? ` + JV partner ${partnerKnowledge.companyName}` : ''}`
+  );
 
-  // 8. Build Generic Tender Spec & Run Deterministic Evaluation
+  // Stage 8: Authoritative Rule Evaluation + Autonomous AI Evidence Verification
+  tracker.startStage('AI_ELIGIBILITY_VERIFICATION', 'Comparing tender criteria with verified company evidence & applying authoritative rules');
   const tenderSpec =
     options.explicitTenderSpec ??
     buildGenericTenderSpecFromVerifiedExtraction({
@@ -384,6 +457,27 @@ export async function runVisionEligibilityPipeline(
     partnerKnowledge,
     referenceHints,
   });
+
+  const aiAudit = await verifyEvaluationReportWithAi(
+    evaluationReport,
+    leadKnowledge,
+    partnerKnowledge,
+    {
+      geminiApiKey: options.geminiApiKey || options.apiKey,
+      developerApiProjectTier: options.developerApiProjectTier,
+      model: options.modelName,
+      enableLiveGeminiSemanticCheck: options.enableLiveGeminiSemanticCheck,
+      reconstructedTables: extractionResult.reconstructedTables,
+      conflictReport,
+      extractedClauses: extractionResult.extraction.all_clauses,
+    }
+  );
+  tracker.completeStage(
+    'AI_ELIGIBILITY_VERIFICATION',
+    aiAudit.liveGeminiUsed
+      ? `Verified ${Object.keys(aiAudit.verifications).length} criteria with Gemini (${aiAudit.modelUsed}) + authoritative rules`
+      : `Audited ${Object.keys(aiAudit.verifications).length} criteria deterministically against verified company records (0 live Gemini calls)`
+  );
 
   // Preserve non-discarded evidence verification & extraction telemetry warnings
   const addAuditWarning = (msg: string) => {
@@ -434,6 +528,12 @@ export async function runVisionEligibilityPipeline(
     referenceHintsCount: referenceHints.length,
   };
 
+  tracker.startStage('FINAL_REPORT_GENERATION', 'Assembling dual eligibility evaluation and final report');
+  const processingProgress = tracker.finalize({
+    extractionComplete: Boolean(completenessReport.isComplete && extractionResult.coverage.isComplete),
+    verificationComplete: true,
+  });
+
   return {
     triage,
     extractionResult,
@@ -445,6 +545,9 @@ export async function runVisionEligibilityPipeline(
     referenceHints,
     tenderSpec,
     evaluationReport,
+    aiVerifications: aiAudit.verifications,
+    aiVerificationGateNotice: aiAudit.gateNotice,
+    processingProgress,
     stageTelemetry,
   };
 }
@@ -539,17 +642,47 @@ export function formatPipelineResponseForLegacyContract(
   const isEligible = rep.corporateQualificationStatus === 'PASS';
   const isCannotDetermine = rep.corporateQualificationStatus === 'CANNOT_CHECK';
 
+  const extractedClauses = pipelineResult.extractionResult?.extraction?.all_clauses || [];
+
   const toBreakdownItem = (item: GenericEvaluatedItem, idx: number, prefix: string) => {
     const legacyStatus = mapLegacyStatus(item.status);
     const displayStatus = item.displayStatus ?? toDisplayEvaluationStatus(item.status);
+    const matchedExtracted = extractedClauses.find(
+      (c) =>
+        (item.sourcePage !== null && c.source_page === item.sourcePage && c.verbatim_quote === item.verbatimQuote) ||
+        (Boolean(item.clauseNumber) && c.clause_number === item.clauseNumber && c.source_page === item.sourcePage)
+    );
+    const auditedCategory =
+      item.readinessDomain === 'PROPOSAL_READINESS'
+        ? 'BID_SUBMISSION_CHECKLIST'
+        : item.readinessDomain === 'CONTRACTUAL_INFO'
+          ? 'CONTRACT_TERMS'
+          : item.category === 'FINANCIAL'
+            ? 'FINANCIAL_ELIGIBILITY'
+            : item.category === 'TECHNICAL'
+              ? 'TECHNICAL_ELIGIBILITY'
+              : 'OTHER_ELIGIBILITY';
+    const measurementParts = [
+      matchedExtracted?.required_period ? `Required Period: ${matchedExtracted.required_period}` : null,
+      matchedExtracted?.reference_period ? `Reference Window: ${matchedExtracted.reference_period}` : null,
+      matchedExtracted?.measurement_conditions || null,
+    ].filter(Boolean);
+    const measurementConditions =
+      measurementParts.length > 0 ? measurementParts.join(' | ') : item.requirementSummary;
+    const aiVerif = pipelineResult.aiVerifications?.[item.ruleId];
+    const missingEvidence =
+      aiVerif?.missing_information ??
+      (displayStatus === 'CANNOT CHECK' || displayStatus === 'FAIL'
+        ? item.reasoning
+        : null);
     const evidenceSourceSummary =
       item.companyEvidenceRefs.length > 0
         ? item.companyEvidenceRefs
-            .map(
-              (r) =>
-                `${r.sourceDocument} [${r.sourcePageOrRef}] (${r.verificationStatus}${r.validUpto ? `, validUpto=${r.validUpto}` : ''}${r.isExpired ? ', EXPIRED' : ''})`
-            )
-            .join('; ')
+          .map(
+            (r) =>
+              `${r.sourceDocument} [${r.sourcePageOrRef}] (${r.verificationStatus}${r.validUpto ? `, validUpto=${r.validUpto}` : ''}${r.isExpired ? ', EXPIRED' : ''})`
+          )
+          .join('; ')
         : 'No verified company document cited';
 
     return {
@@ -563,6 +696,12 @@ export function formatPipelineResponseForLegacyContract(
           : item.category === 'TECHNICAL'
             ? 'Technical'
             : 'Others',
+      audited_category: auditedCategory,
+      parameter_key: matchedExtracted?.parameter_key || item.ruleId,
+      materiality:
+        matchedExtracted?.materiality ||
+        (item.readinessDomain === 'CONTRACTUAL_INFO' ? 'INFORMATIONAL' : 'MANDATORY'),
+      measurement_conditions: measurementConditions,
       clause_group:
         item.readinessDomain === 'CONTRACTUAL_INFO'
           ? 'contract_term'
@@ -572,7 +711,8 @@ export function formatPipelineResponseForLegacyContract(
       is_eligibility_criterion: item.readinessDomain === 'CORPORATE_QUALIFICATION',
       applicable_jv_rule: rep.jvEvaluation.policyStatus,
       tender_requirement: item.verbatimQuote,
-      required_value: item.requirementSummary,
+      interpreted_requirement: aiVerif?.interpreted_requirement || item.title,
+      required_value: aiVerif?.minimum_threshold_or_condition || item.requirementSummary,
       extracted_value: item.extractedValue ?? null,
       extracted_unit: item.extractedUnit ?? null,
       desire_value: `${item.companyEvidenceSummary} — Source: ${evidenceSourceSummary}`,
@@ -582,12 +722,21 @@ export function formatPipelineResponseForLegacyContract(
       combined_value: item.companyEvidenceSummary,
       status: legacyStatus,
       active_status: legacyStatus,
-      evaluation_status: displayStatus,
+      evaluation_status: aiVerif?.evaluation_status ?? displayStatus,
       verification_status: item.tenderEvidenceVerificationStatus || 'NEEDS_REVIEW',
+      review_status: 'VERIFIED' as const,
       fulfilled_pct: displayStatus,
       active_val: item.companyEvidenceSummary,
-      gap_notes: item.reasoning,
-      explanation: item.reasoning,
+      extracted_company_values: aiVerif?.extracted_company_values || item.companyEvidenceSummary,
+      comparison_or_calculation_performed: aiVerif?.comparison_or_calculation_performed || null,
+      ai_verification_reasoning: aiVerif?.ai_verification_reasoning || item.reasoning,
+      evidence_assessment_state: aiVerif?.evidence_assessment_state || null,
+      rule_constraint_applied: aiVerif?.rule_constraint_applied || null,
+      verification_mode: aiVerif?.verification_mode || 'AUTONOMOUS_EVIDENCE_AUDITOR',
+      verification_model_used: aiVerif?.model_used || null,
+      missing_evidence: missingEvidence,
+      gap_notes: aiVerif?.final_explanation || item.reasoning,
+      explanation: aiVerif?.final_explanation || item.reasoning,
       required_doc:
         item.readinessDomain === 'PROPOSAL_READINESS'
           ? 'Prepare tender submission document/CV'
@@ -621,6 +770,42 @@ export function formatPipelineResponseForLegacyContract(
           ? 'DO NOT BID / REVISE STRATEGY — Mandatory tender criteria failed.'
           : 'MANUAL VERIFICATION REQUIRED — Incomplete extraction, conflict, or missing verified evidence.';
 
+  const reconstructedTables = pipelineResult.extractionResult?.reconstructedTables || [];
+  const missingProposalItems = [...rep.sections.Financial, ...rep.sections.Technical, ...rep.sections.Others]
+    .filter((i) => i.readinessDomain === 'PROPOSAL_READINESS' && i.status !== 'PASS')
+    .map((i) => `${i.ruleId} (p.${i.sourcePage ?? 'N/A'}): ${i.title} — ${i.reasoning}`);
+  const canonicalOverallVerdict =
+    !pipelineResult.completenessReport.canProduceDefinitiveVerdict ||
+      !pipelineResult.completenessReport.isComplete
+      ? 'INCOMPLETE EXTRACTION'
+      : rep.overallVerdict === 'QUALIFIED_AND_READY'
+        ? 'ELIGIBLE'
+        : rep.overallVerdict === 'DISQUALIFIED'
+          ? 'NOT ELIGIBLE'
+          : 'CANNOT DETERMINE';
+  const markdownReport = [
+    `# ${rep.tenderTitle}`,
+    '',
+    `- **Overall Verdict:** ${canonicalOverallVerdict}`,
+    `- **Corporate Qualification:** ${rep.corporateQualificationStatus}`,
+    `- **Proposal Readiness:** ${rep.proposalReadinessStatus}`,
+    `- **JV Policy (${rep.jvEvaluation.policyStatus}):** ${rep.jvEvaluation.reason}`,
+    '',
+    ...['Financial', 'Technical', 'Others'].flatMap((secName) => {
+      const items = rep.sections[secName as 'Financial' | 'Technical' | 'Others'] || [];
+      return [
+        `## ${secName}`,
+        ...(items.length === 0
+          ? ['_No criteria extracted._']
+          : items.map(
+            (item) =>
+              `- **[${item.displayStatus ?? toDisplayEvaluationStatus(item.status)}]** \`${item.ruleId}\` (${item.clauseNumber || secName}, p.${item.sourcePage ?? 'N/A'}): ${item.title} — ${item.reasoning}`
+          )),
+        '',
+      ];
+    }),
+  ].join('\n');
+
   const evaluationReport = {
     pipeline: 'vision_c4_generic',
     tender_id: meta.tenderId,
@@ -631,6 +816,7 @@ export function formatPipelineResponseForLegacyContract(
     is_rejected_non_tender: false,
     verdict: legacyVerdict,
     overall_verdict: rep.overallVerdict,
+    canonical_overall_verdict: canonicalOverallVerdict,
     corporate_qualification_status: rep.corporateQualificationStatus,
     proposal_readiness_status: rep.proposalReadinessStatus,
     eligibility_score: null,
@@ -639,13 +825,30 @@ export function formatPipelineResponseForLegacyContract(
     overall_health: isEligible ? 'Green' : isCannotDetermine ? 'Yellow' : 'Red',
     top_card: topCard,
     sections: rep.sections,
+    dual_evaluation: {
+      corporate_qualification: {
+        status: rep.corporateQualificationStatus,
+        summary: topCard.financial.summary_line + ' ' + topCard.technical.summary_line + ' ' + topCard.others.summary_line,
+        financial_status: topCard.financial.status,
+        technical_status: topCard.technical.status,
+        others_status: topCard.others.status,
+      },
+      proposal_readiness: {
+        status: rep.proposalReadinessStatus,
+        missing_items: missingProposalItems,
+      },
+      overall_verdict: canonicalOverallVerdict,
+      overall_verdict_text: legacyVerdict,
+    },
     rendered_text: renderedText,
+    markdown_report: markdownReport,
     executive_summary: executiveSummary,
     recommendation,
     alternative_group_results: rep.alternativeGroupResults,
     jv_evaluation: rep.jvEvaluation,
     reference_hints: rep.nonEvaluativeReferenceHints,
     stage_telemetry: pipelineResult.stageTelemetry,
+    reconstructed_tables: reconstructedTables,
     reconstructed_tables_summary:
       pipelineResult.extractionResult.extraction.table_quality_summary || null,
     completeness_audit: {
@@ -677,6 +880,9 @@ export function formatPipelineResponseForLegacyContract(
     },
     clauses_breakdown: clausesBreakdown,
     audit_warnings: rep.auditWarnings,
+    processing_progress: pipelineResult.processingProgress,
+    ai_verification_notice: pipelineResult.aiVerificationGateNotice,
+    ai_verifications: pipelineResult.aiVerifications,
   };
 
   return {

@@ -43,35 +43,21 @@ export const ELIGIBILITY_CONFIG: EligibilityConfig = {
     requiredSectionTypes: ['Financial', 'Technical']
   },
   models: {
-    primary: 'gemini-3.6-flash',
+    primary: 'gemini-3.8-flash',
     fallback: 'gemini-3.5-flash-lite',
-    allowed: ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-3.6-flash'],
+    allowed: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
     developerApiProjectTierDefault: 'UNKNOWN',
     requireExplicitFreeTierVerification: true,
     verifiedModelsEndpointCatalog: [
       {
+        id: 'gemini-3.8-flash',
+        inputTokenLimit: 1048576,
+        outputTokenLimit: 65536,
+        supportsMultimodalPdf: true,
+        requiresVerifiedFreeTierQuota: true
+      },
+      {
         id: 'gemini-3.5-flash-lite',
-        inputTokenLimit: 1048576,
-        outputTokenLimit: 65536,
-        supportsMultimodalPdf: true,
-        requiresVerifiedFreeTierQuota: true
-      },
-      {
-        id: 'gemini-2.5-flash-lite',
-        inputTokenLimit: 1048576,
-        outputTokenLimit: 65536,
-        supportsMultimodalPdf: true,
-        requiresVerifiedFreeTierQuota: true
-      },
-      {
-        id: 'gemini-2.5-flash',
-        inputTokenLimit: 1048576,
-        outputTokenLimit: 65536,
-        supportsMultimodalPdf: true,
-        requiresVerifiedFreeTierQuota: true
-      },
-      {
-        id: 'gemini-3.6-flash',
         inputTokenLimit: 1048576,
         outputTokenLimit: 65536,
         supportsMultimodalPdf: true,
@@ -79,6 +65,9 @@ export const ELIGIBILITY_CONFIG: EligibilityConfig = {
       }
     ],
     deprecatedOrUnavailableModels: [
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-pro',
       'gemini-2.0-flash',
       'gemini-2.0-flash-lite',
       'gemini-1.5-flash',
