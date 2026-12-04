@@ -27,10 +27,16 @@ import type {
 } from '@/lib/boq-sor-comparison/types';
 
 interface ItemMatchingReviewProps {
+  comparisonId: string;
+  isReadOnly?: boolean;
   onRefreshSummary?: () => void;
 }
 
-export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefreshSummary }) => {
+export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({
+  comparisonId,
+  isReadOnly = false,
+  onRefreshSummary,
+}) => {
   const [groups, setGroups] = useState<SorItemGroupRecord[]>([]);
   const [totalCount, setTotalCount] = useState<number>(0);
   const [totalPages, setTotalPages] = useState<number>(1);
@@ -79,10 +85,17 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
 
   // Fetch paginated groups from server with optional abort signal
   const fetchGroups = async (targetPage = currentPage, signal?: AbortSignal) => {
+    if (!comparisonId) {
+      setGroups([]);
+      setTotalCount(0);
+      setTotalPages(1);
+      return;
+    }
     setIsLoading(true);
     setError(null);
     try {
       const params = new URLSearchParams();
+      params.set('comparison_id', comparisonId);
       params.set('page', String(targetPage));
       params.set('pageSize', String(pageSize));
       if (selectedCategory !== 'all') params.set('category', selectedCategory);
@@ -139,8 +152,12 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
   };
 
   const fetchCategories = async () => {
+    if (!comparisonId) {
+      setAvailableCategories([]);
+      return;
+    }
     try {
-      const res = await fetch('/api/v1/sor-comparison/dashboard-metrics');
+      const res = await fetch(`/api/v1/sor-comparison/dashboard-metrics?comparison_id=${encodeURIComponent(comparisonId)}`);
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.categoryDistribution)) {
@@ -153,8 +170,12 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
   };
 
   const fetchAuditLogs = async () => {
+    if (!comparisonId) {
+      setAuditLogs([]);
+      return;
+    }
     try {
-      const res = await fetch('/api/v1/sor-comparison/audit-logs');
+      const res = await fetch(`/api/v1/sor-comparison/audit-logs?comparison_id=${encodeURIComponent(comparisonId)}`);
       if (res.ok) {
         const data = await res.json();
         setAuditLogs(data.logs || []);
@@ -167,7 +188,7 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
   // Reset pagination to page 1 on filter changes
   useEffect(() => {
     setCurrentPage(1);
-  }, [selectedCategory, selectedClass, searchQuery, showConflictsOnly, pageSize]);
+  }, [comparisonId, selectedCategory, selectedClass, searchQuery, showConflictsOnly, pageSize]);
 
   // Fetch on page or filter changes with AbortController deduplication
   useEffect(() => {
@@ -176,12 +197,12 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
     return () => {
       controller.abort();
     };
-  }, [currentPage, pageSize, selectedCategory, selectedClass, searchQuery, showConflictsOnly]);
+  }, [comparisonId, currentPage, pageSize, selectedCategory, selectedClass, searchQuery, showConflictsOnly]);
 
   useEffect(() => {
     fetchCategories();
     fetchAuditLogs();
-  }, []);
+  }, [comparisonId]);
 
   // Action: Approve / Reject
   const handleDecision = async (
@@ -190,16 +211,17 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
     action: 'approved' | 'rejected' | 'promoted_strong' | 'marked_conditional',
     notes?: string,
   ) => {
+    if (!comparisonId || isReadOnly) return;
     try {
       const res = await fetch('/api/v1/sor-comparison/groups/decision', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          comparison_id: comparisonId,
           group_id: groupId,
           member_id: memberId,
           action,
           notes,
-          actor: 'reviewer',
         }),
       });
 
@@ -218,16 +240,16 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
 
   // Action: Resolve State Rate Conflict
   const handleResolveConflict = async () => {
-    if (!conflictModal || selectedConflictRate == null) return;
+    if (!conflictModal || selectedConflictRate == null || !comparisonId || isReadOnly) return;
     try {
       const res = await fetch('/api/v1/sor-comparison/groups/resolve-conflict', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          comparison_id: comparisonId,
           group_id: conflictModal.group.id,
           member_id: conflictModal.member.id,
           selected_rate_ex_gst: selectedConflictRate,
-          actor: 'reviewer',
           notes: `Selected ₹${selectedConflictRate} as the governing state rate`,
         }),
       });
@@ -240,6 +262,7 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
       setConflictModal(null);
       await fetchGroups();
       await fetchAuditLogs();
+      if (onRefreshSummary) onRefreshSummary();
     } catch (err: any) {
       alert(err.message || 'Error resolving conflict');
     }
@@ -247,15 +270,16 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
 
   // Action: Split Member to its own canonical group
   const handleSplitMember = async (groupId: string, memberId: string) => {
+    if (!comparisonId || isReadOnly) return;
     if (!confirm('Split this item from the group into its own canonical item group?')) return;
     try {
       const res = await fetch('/api/v1/sor-comparison/groups/split', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          comparison_id: comparisonId,
           group_id: groupId,
           member_id: memberId,
-          actor: 'reviewer',
           notes: 'Split by reviewer into independent benchmark group',
         }),
       });
@@ -263,6 +287,7 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
       if (!res.ok) throw new Error('Failed to split member');
       await fetchGroups();
       await fetchAuditLogs();
+      if (onRefreshSummary) onRefreshSummary();
     } catch (err: any) {
       alert(err.message || 'Error splitting member');
     }
@@ -270,15 +295,15 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
 
   // Action: Merge Groups
   const handleMergeGroups = async () => {
-    if (!mergeModal || !mergeModal.targetGroupId) return;
+    if (!mergeModal || !mergeModal.targetGroupId || !comparisonId || isReadOnly) return;
     try {
       const res = await fetch('/api/v1/sor-comparison/groups/merge', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          comparison_id: comparisonId,
           source_group_id: mergeModal.sourceGroup.id,
           target_group_id: mergeModal.targetGroupId,
-          actor: 'reviewer',
           notes: mergeModal.notes || 'Merged groups by reviewer',
         }),
       });
@@ -287,6 +312,7 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
       setMergeModal(null);
       await fetchGroups();
       await fetchAuditLogs();
+      if (onRefreshSummary) onRefreshSummary();
     } catch (err: any) {
       alert(err.message || 'Error merging groups');
     }
@@ -294,15 +320,15 @@ export const ItemMatchingReview: React.FC<ItemMatchingReviewProps> = ({ onRefres
 
   // Action: Save Attribute Override
   const handleSaveAttributes = async () => {
-    if (!editAttrsModal) return;
+    if (!editAttrsModal || !comparisonId || isReadOnly) return;
     try {
       const res = await fetch('/api/v1/sor-comparison/groups/override-attributes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          comparison_id: comparisonId,
           group_id: editAttrsModal.group.id,
           attributes: editAttrsModal.attributes,
-          actor: 'reviewer',
           notes: editAttrsModal.notes || 'Reviewer updated civil specifications and attributes',
         }),
       });

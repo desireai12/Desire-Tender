@@ -4,20 +4,27 @@ import { Pool } from 'pg';
 import crypto from 'crypto';
 import type {
   AuthorityMapping,
+  ComparisonFileAssociationType,
+  ComparisonStatus,
   DashboardMetricSummary,
   GstBasis,
+  HistoricalFileReuseCandidate,
   MatchClass,
   PaginatedResult,
   PaginationParams,
   ParsedItemAttributes,
   ReviewStatus,
   SkippedRowRecord,
+  SorComparisonFileRecord,
+  SorComparisonRecord,
   SorFileRecord,
   SorItemGroupMemberRecord,
   SorItemGroupRecord,
   SorItemRecord,
   SorMatchAuditRecord,
 } from './types';
+
+export const LEGACY_BASELINE_COMPARISON_ID = '00000000-0000-4000-8000-000000000001';
 
 let pool: Pool | null = null;
 
@@ -78,6 +85,72 @@ export interface SaveFileAtomicOptions {
   targetRevisionDocKey?: string;
   confirmIndependent?: boolean;
   siblingVersionsToDeactivate?: string[];
+  comparisonId?: string;
+  addedBy?: string;
+  addedByEmployeeId?: string | null;
+}
+
+export interface ComparisonPersistenceAdapter {
+  isPersistentRequired?: boolean;
+  createComparison(input: {
+    name: string;
+    reference_code?: string | null;
+    status?: ComparisonStatus;
+    created_by: string;
+    created_by_employee_id?: string | null;
+    is_test?: boolean;
+  }): Promise<SorComparisonRecord>;
+  listComparisons(includeArchived?: boolean): Promise<SorComparisonRecord[]>;
+  getComparisonById(comparisonId: string): Promise<SorComparisonRecord | null>;
+  updateComparison(
+    comparisonId: string,
+    patch: { name?: string; reference_code?: string | null; status?: ComparisonStatus },
+  ): Promise<SorComparisonRecord | null>;
+  attachFileToComparison(input: {
+    comparison_id: string;
+    file_id: string;
+    association_type: ComparisonFileAssociationType;
+    source_comparison_id?: string | null;
+    added_by: string;
+    added_by_employee_id?: string | null;
+  }): Promise<SorComparisonFileRecord>;
+  detachFileFromComparison(input: {
+    comparison_id: string;
+    file_id: string;
+    removed_by: string;
+  }): Promise<boolean>;
+  getComparisonFiles(comparisonId: string): Promise<SorFileRecord[]>;
+  listHistoricalFilesForReuse(excludeComparisonId: string): Promise<HistoricalFileReuseCandidate[]>;
+  loadComparisonGroups(comparisonId: string): Promise<SorItemGroupRecord[]>;
+  saveCanonicalGroup(group: SorItemGroupRecord): Promise<void>;
+  saveFileAndItemsAtomic(
+    file: SorFileRecord,
+    items: SorItemRecord[],
+    optionsOrSiblings?: string[] | SaveFileAtomicOptions,
+  ): Promise<SorFileRecord>;
+  loadExtractedItemsFromDb(): Promise<SorItemRecord[]>;
+  loadExtractedItemsForFileFromDb(fileId: string): Promise<SorItemRecord[]>;
+  findFileById(fileId: string): Promise<SorFileRecord | null>;
+  findFileByFingerprint(fingerprint: string): Promise<SorFileRecord | null>;
+  logAuditAction(entry: SorMatchAuditRecord): Promise<void>;
+  getAuditLogsForComparison(comparisonId: string): Promise<SorMatchAuditRecord[]>;
+  getPaginatedFiles(params: PaginationParams): Promise<PaginatedResult<SorFileRecord>>;
+  getPaginatedItems(params: PaginationParams): Promise<PaginatedResult<SorItemRecord>>;
+  getPaginatedGroups(params: PaginationParams): Promise<PaginatedResult<SorItemGroupRecord>>;
+  getDashboardMetrics(comparisonId?: string): Promise<DashboardMetricSummary>;
+  loadSkippedRowsForFile(fileId: string): Promise<(SkippedRowRecord & { filename?: string })[]>;
+}
+
+let comparisonPersistenceAdapter: ComparisonPersistenceAdapter | null = null;
+
+export function setComparisonPersistenceAdapterForTest(
+  adapter: ComparisonPersistenceAdapter | null,
+): void {
+  comparisonPersistenceAdapter = adapter;
+}
+
+export function getComparisonPersistenceAdapter(): ComparisonPersistenceAdapter | null {
+  return comparisonPersistenceAdapter;
 }
 
 function assertValidUuid(val: unknown, label: string): string {
@@ -205,6 +278,9 @@ function sanitizeDbError(err: any): { code: string; message: string } {
 }
 
 export function isPersistentDbRequired(): boolean {
+  if (comparisonPersistenceAdapter && typeof comparisonPersistenceAdapter.isPersistentRequired === 'boolean') {
+    return comparisonPersistenceAdapter.isPersistentRequired;
+  }
   if (process.env.SOR_PERSISTENCE_MODE === 'strict' || process.env.SOR_PERSISTENCE_MODE === 'db') {
     return true;
   }
@@ -359,6 +435,9 @@ export async function saveFileAndItemsAtomic(
   items: SorItemRecord[],
   optionsOrSiblings?: string[] | SaveFileAtomicOptions,
 ): Promise<SorFileRecord> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.saveFileAndItemsAtomic(file, items, optionsOrSiblings);
+  }
   // Validate identifiers, explicit siblings, and every item's provenance BEFORE touching the database
   assertValidUuid(file.id, 'sor_files.id');
   const opts: SaveFileAtomicOptions = Array.isArray(optionsOrSiblings)
@@ -368,6 +447,7 @@ export async function saveFileAndItemsAtomic(
   const validatedSiblings = (opts.siblingVersionsToDeactivate || []).map((sid) =>
     assertValidUuid(sid, 'siblingVersionsToDeactivate'),
   );
+  const comparisonId = opts.comparisonId ? assertValidUuid(opts.comparisonId, 'sor_comparisons.id') : null;
   const preparedItemRows = items.map((item) => prepareSorItemValues(item, file));
 
   const willBeActive = file.is_active !== undefined ? Boolean(file.is_active) : true;
@@ -414,31 +494,51 @@ export async function saveFileAndItemsAtomic(
       file.version_number = Math.max(file.version_number || 1, maxVer + 1);
       file.parent_file_id = existingVersions.rows[0].parent_file_id || existingVersions.rows[0].id;
     } else if (willBeActive && file.document_key) {
-      // Independent new_document uploads MUST NOT silently deactivate an existing active document
-      const conflictRes = await client.query(
-        `SELECT id, filename, document_title, tender_reference, version_number
-         FROM public.sor_files
-         WHERE document_key = $1 AND is_active = true AND is_test = $2 AND id != $3
-         LIMIT 1`,
-        [file.document_key, isTest, file.id],
-      );
-
-      if (conflictRes.rows.length > 0) {
-        const cRow = conflictRes.rows[0];
-        if (!opts.confirmIndependent) {
-          throw new DocumentIdentityConflictError(
-            {
-              id: cRow.id,
-              filename: cRow.filename,
-              document_title: cRow.document_title || null,
-              tender_reference: cRow.tender_reference || null,
-              version_number: Number(cRow.version_number) || 1,
-            },
-            file.document_key,
+      // Independent new_document uploads MUST NOT conflict across separate comparisons
+      const conflictRes = comparisonId
+        ? await client.query(
+            `SELECT f.id, f.filename, f.document_title, f.tender_reference, f.version_number
+             FROM public.sor_files f
+             JOIN public.sor_comparison_files cf ON cf.file_id = f.id
+             WHERE cf.comparison_id = $4 AND cf.is_active = true
+               AND f.document_key = $1 AND f.is_active = true AND f.is_test = $2 AND f.id != $3
+             LIMIT 1`,
+            [file.document_key, isTest, file.id, comparisonId],
+          )
+        : await client.query(
+            `SELECT id, filename, document_title, tender_reference, version_number
+             FROM public.sor_files
+             WHERE document_key = $1 AND is_active = true AND is_test = $2 AND id != $3
+             LIMIT 1`,
+            [file.document_key, isTest, file.id],
           );
-        }
 
-        // Deterministic ordinal series assignment only on explicit confirmIndependent confirmation
+      const globalConflictRes =
+        comparisonId && conflictRes.rows.length === 0
+          ? await client.query(
+              `SELECT id FROM public.sor_files
+               WHERE document_key = $1 AND is_active = true AND is_test = $2 AND id != $3
+               LIMIT 1`,
+              [file.document_key, isTest, file.id],
+            )
+          : { rows: [] as any[] };
+
+      if (conflictRes.rows.length > 0 && !opts.confirmIndependent) {
+        const cRow = conflictRes.rows[0];
+        throw new DocumentIdentityConflictError(
+          {
+            id: cRow.id,
+            filename: cRow.filename,
+            document_title: cRow.document_title || null,
+            tender_reference: cRow.tender_reference || null,
+            version_number: Number(cRow.version_number) || 1,
+          },
+          file.document_key,
+        );
+      }
+
+      if (conflictRes.rows.length > 0 || globalConflictRes.rows.length > 0) {
+        // Deterministic ordinal series assignment keeps physical files independent across comparisons
         const baseKey = file.document_key;
         const seriesRes = await client.query(
           `SELECT document_key FROM public.sor_files
@@ -460,8 +560,21 @@ export async function saveFileAndItemsAtomic(
       }
     }
 
-    // 3. Deactivate previous active version (single canonical UPDATE, ONLY for explicit active revisions)
+    // 3. Deactivate previous active version (for revisions: comparison-scoped + active index guard)
     if (isRevision && willBeActive && file.document_key) {
+      if (comparisonId) {
+        await client.query(
+          `UPDATE public.sor_comparison_files cf
+           SET is_active = false, removed_at = NOW(), removed_by = $4
+           FROM public.sor_files f
+           WHERE cf.file_id = f.id
+             AND cf.comparison_id = $1
+             AND cf.is_active = true
+             AND f.document_key = $2
+             AND f.id != $3`,
+          [comparisonId, file.document_key, file.id, opts.addedBy || 'user'],
+        );
+      }
       if (validatedSiblings.length > 0) {
         await client.query(
           `UPDATE public.sor_files
@@ -606,6 +719,31 @@ export async function saveFileAndItemsAtomic(
       }
     }
 
+    // 6B. Associate file strictly to active comparison in sor_comparison_files inside the same transaction
+    if (comparisonId) {
+      await client.query(
+        `INSERT INTO public.sor_comparison_files (
+           comparison_id, file_id, association_type, source_comparison_id,
+           is_active, added_by, added_by_employee_id, added_at
+         ) VALUES ($1, $2, 'uploaded', NULL, true, $3, $4, NOW())
+         ON CONFLICT (comparison_id, file_id) DO UPDATE SET
+           is_active = true,
+           removed_at = NULL,
+           removed_by = NULL,
+           added_by = EXCLUDED.added_by,
+           added_by_employee_id = EXCLUDED.added_by_employee_id,
+           added_at = NOW()`,
+        [comparisonId, file.id, opts.addedBy || 'user', opts.addedByEmployeeId || null],
+      );
+      await client.query(
+        `UPDATE public.sor_comparisons
+         SET status = CASE WHEN status = 'draft' THEN 'active' ELSE status END,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [comparisonId],
+      );
+    }
+
     // 7. Commit atomic transaction
     await client.query('COMMIT');
     return file;
@@ -623,13 +761,17 @@ export async function saveFileAndItemsAtomic(
 
 // 2. Canonical Item Groups & Members Persistence
 export async function saveCanonicalGroup(group: SorItemGroupRecord): Promise<void> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.saveCanonicalGroup(group);
+  }
   const pool = getDbPool();
   const client = await pool.connect();
+  const comparisonId = group.comparison_id || LEGACY_BASELINE_COMPARISON_ID;
   try {
     await client.query('BEGIN');
     await client.query(
-      `INSERT INTO public.sor_item_groups (id, canonical_name, category, canonical_unit, attributes, status, group_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `INSERT INTO public.sor_item_groups (id, comparison_id, canonical_name, category, canonical_unit, attributes, status, group_key)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (id) DO UPDATE SET
          canonical_name = EXCLUDED.canonical_name,
          category = EXCLUDED.category,
@@ -640,6 +782,7 @@ export async function saveCanonicalGroup(group: SorItemGroupRecord): Promise<voi
          updated_at = NOW();`,
       [
         group.id,
+        comparisonId,
         group.canonical_name,
         group.category,
         group.canonical_unit,
@@ -653,9 +796,10 @@ export async function saveCanonicalGroup(group: SorItemGroupRecord): Promise<voi
       for (const member of group.members) {
         await client.query(
           `INSERT INTO public.sor_item_group_members (
-            id, group_id, item_id, file_id, state_name, match_class, confidence,
-            reasoning, warnings, review_status, reviewer_notes, reviewed_by, reviewed_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            id, comparison_id, group_id, item_id, file_id, state_name, match_class, confidence,
+            reasoning, warnings, review_status, reviewer_notes, reviewed_by, reviewed_at,
+            selected_rate_ex_gst, state_rate_status
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
           ON CONFLICT (group_id, item_id) DO UPDATE SET
             match_class = EXCLUDED.match_class,
             confidence = EXCLUDED.confidence,
@@ -664,9 +808,12 @@ export async function saveCanonicalGroup(group: SorItemGroupRecord): Promise<voi
             review_status = EXCLUDED.review_status,
             reviewer_notes = EXCLUDED.reviewer_notes,
             reviewed_by = EXCLUDED.reviewed_by,
-            reviewed_at = EXCLUDED.reviewed_at;`,
+            reviewed_at = EXCLUDED.reviewed_at,
+            selected_rate_ex_gst = EXCLUDED.selected_rate_ex_gst,
+            state_rate_status = EXCLUDED.state_rate_status;`,
           [
             member.id,
+            member.comparison_id || comparisonId,
             group.id,
             member.item_id,
             member.file_id,
@@ -679,6 +826,8 @@ export async function saveCanonicalGroup(group: SorItemGroupRecord): Promise<voi
             member.reviewer_notes || null,
             member.reviewed_by || null,
             member.reviewed_at || null,
+            member.selected_rate_ex_gst ?? null,
+            member.state_rate_status || null,
           ],
         );
       }
@@ -776,16 +925,20 @@ export async function purgeProjectData(options: { testOnly?: boolean; includeApp
 
 // 4. Audit Log Persistence
 export async function logAuditAction(entry: SorMatchAuditRecord): Promise<void> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.logAuditAction(entry);
+  }
   const db = getDbPool();
   const auditId = (entry.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(entry.id))
     ? entry.id
     : generateUUID();
   await db.query(
     `INSERT INTO public.sor_match_audit (
-      id, group_id, member_id, action, actor, old_value, new_value, notes, created_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW());`,
+      id, comparison_id, group_id, member_id, action, actor, old_value, new_value, notes, created_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW());`,
     [
       auditId,
+      entry.comparison_id || LEGACY_BASELINE_COMPARISON_ID,
       entry.group_id || null,
       entry.member_id || null,
       entry.action,
@@ -882,15 +1035,342 @@ function mapRowToSorFileRecord(r: any): SorFileRecord {
   };
 }
 
+/**
+ * Classifies a SOR file's provenance ('sample' vs 'uploaded') and lifecycle
+ * ('active' | 'superseded_version' | 'archived') using existing DB columns only.
+ */
+export function classifySorFile(
+  file: SorFileRecord,
+  allFiles: SorFileRecord[] = [],
+): SorFileRecord {
+  const isSample =
+    !file.storage_path &&
+    ((file.document_key || '').includes('::historical::legacy_') || /^sample_/i.test(file.filename || ''));
+
+  const file_origin: 'sample' | 'uploaded' = isSample ? 'sample' : 'uploaded';
+
+  let archive_state: 'active' | 'superseded_version' | 'archived' = 'active';
+  if (file.is_active === false) {
+    const hasActiveSibling =
+      Boolean(file.document_key) &&
+      allFiles.some(
+        (other) =>
+          other.id !== file.id &&
+          other.is_test !== true &&
+          other.is_active !== false &&
+          other.document_key === file.document_key,
+      );
+    archive_state = hasActiveSibling ? 'superseded_version' : 'archived';
+  }
+
+  return {
+    ...file,
+    file_origin,
+    archive_state,
+  };
+}
+
+export function annotateSorFiles(files: SorFileRecord[]): SorFileRecord[] {
+  return files.map((f) => classifySorFile(f, files));
+}
+
 export async function loadFilesFromDb(): Promise<SorFileRecord[]> {
   const db = getDbPool();
   const res = await db.query(
     `SELECT * FROM public.sor_files WHERE is_test = false ORDER BY created_at ASC`
   );
-  return res.rows.map(mapRowToSorFileRecord);
+  return annotateSorFiles(res.rows.map(mapRowToSorFileRecord));
+}
+
+export async function archiveFileInDb(
+  fileId: string,
+  actor: string,
+  reason?: string,
+): Promise<{
+  archived_file: SorFileRecord;
+  already_archived: boolean;
+  affected_items_count: number;
+}> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fileId)) {
+    const err: any = new Error(`File "${fileId}" not found.`);
+    err.statusCode = 404;
+    throw err;
+  }
+  const pool = getDbPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const lockRes = await client.query(
+      `SELECT * FROM public.sor_files WHERE id = $1 AND is_test = false FOR UPDATE`,
+      [fileId],
+    );
+
+    if (lockRes.rows.length === 0) {
+      const err: any = new Error(`File "${fileId}" not found.`);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const current = mapRowToSorFileRecord(lockRes.rows[0]);
+    if (current.status === 'pending_confirmation') {
+      const err: any = new Error(`File "${fileId}" not found or not yet extracted.`);
+      err.statusCode = 404;
+      throw err;
+    }
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [current.document_key || current.id]);
+    const itemCountRes = await client.query(
+      `SELECT count(*)::int AS cnt FROM public.sor_items WHERE file_id = $1 AND is_test = false`,
+      [fileId],
+    );
+    const affectedItemsCount = itemCountRes.rows[0]?.cnt || 0;
+
+    if (current.is_active === false) {
+      await client.query('COMMIT');
+      return {
+        archived_file: classifySorFile(current),
+        already_archived: true,
+        affected_items_count: affectedItemsCount,
+      };
+    }
+
+    const updateRes = await client.query(
+      `UPDATE public.sor_files
+       SET is_active = false
+       WHERE id = $1 AND is_test = false
+       RETURNING *`,
+      [fileId],
+    );
+
+    const updated = classifySorFile(mapRowToSorFileRecord(updateRes.rows[0]));
+    const auditId = generateUUID();
+    const hasCompColRes = await client.query(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'sor_match_audit' AND column_name = 'comparison_id'
+       LIMIT 1`,
+    );
+    if (hasCompColRes.rows.length > 0) {
+      await client.query(
+        `INSERT INTO public.sor_match_audit (
+           id, comparison_id, group_id, member_id, action, actor, old_value, new_value, notes, created_at
+         ) VALUES (
+           $1,
+           COALESCE(
+             (SELECT comparison_id FROM public.sor_comparison_files WHERE file_id = $6 ORDER BY added_at ASC LIMIT 1),
+             $7::uuid
+           ),
+           NULL, NULL, 'modified', $2, $3, $4, $5, NOW()
+         )`,
+        [
+          auditId,
+          actor || 'user',
+          JSON.stringify({ file_id: current.id, filename: current.filename, is_active: true }),
+          JSON.stringify({ file_id: updated.id, filename: updated.filename, is_active: false, archived: true }),
+          `[FILE_ARCHIVED] ${reason ? reason.trim() : 'Archived by user (reversible)'}`,
+          fileId,
+          LEGACY_BASELINE_COMPARISON_ID,
+        ],
+      );
+    } else {
+      await client.query(
+        `INSERT INTO public.sor_match_audit (
+           id, group_id, member_id, action, actor, old_value, new_value, notes, created_at
+         ) VALUES ($1, NULL, NULL, 'modified', $2, $3, $4, $5, NOW())`,
+        [
+          auditId,
+          actor || 'user',
+          JSON.stringify({ file_id: current.id, filename: current.filename, is_active: true }),
+          JSON.stringify({ file_id: updated.id, filename: updated.filename, is_active: false, archived: true }),
+          `[FILE_ARCHIVED] ${reason ? reason.trim() : 'Archived by user (reversible)'}`,
+        ],
+      );
+    }
+
+    await client.query('COMMIT');
+    return {
+      archived_file: updated,
+      already_archived: false,
+      affected_items_count: affectedItemsCount,
+    };
+  } catch (err: any) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbErr) {
+      console.warn('[DB_WARN] ROLLBACK failed:', sanitizeDbError(rbErr));
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function restoreFileInDb(
+  fileId: string,
+  actor: string,
+  replaceActive = false,
+): Promise<{
+  restored_file: SorFileRecord;
+  replaced_file_id: string | null;
+}> {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fileId)) {
+    const err: any = new Error(`File "${fileId}" not found.`);
+    err.statusCode = 404;
+    throw err;
+  }
+  const pool = getDbPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const lockRes = await client.query(
+      `SELECT * FROM public.sor_files WHERE id = $1 AND is_test = false FOR UPDATE`,
+      [fileId],
+    );
+
+    if (lockRes.rows.length === 0) {
+      const err: any = new Error(`File "${fileId}" not found.`);
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const target = mapRowToSorFileRecord(lockRes.rows[0]);
+    if (target.status === 'pending_confirmation') {
+      const err: any = new Error(`File "${fileId}" not found or not yet extracted.`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const lockKey = target.document_key || target.id;
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [lockKey]);
+
+    let replacedFileId: string | null = null;
+    if (target.document_key) {
+      const siblingRes = await client.query(
+        `SELECT id, filename, version_number
+         FROM public.sor_files
+         WHERE document_key = $1 AND is_active = true AND is_test = false AND id <> $2
+         LIMIT 1`,
+        [target.document_key, fileId],
+      );
+      if (siblingRes.rows.length > 0) {
+        const activeSibling = siblingRes.rows[0];
+        if (!replaceActive) {
+          const err: any = new Error(
+            `Another active version ("${activeSibling.filename}", v${activeSibling.version_number}) already exists for this document. Use Activate Version or pass replace_active=true.`,
+          );
+          err.statusCode = 409;
+          err.code = 'ACTIVE_VERSION_EXISTS';
+          err.conflictingFile = activeSibling;
+          throw err;
+        }
+        await client.query(
+          `UPDATE public.sor_files SET is_active = false WHERE id = $1 AND is_test = false`,
+          [activeSibling.id],
+        );
+        replacedFileId = activeSibling.id;
+      }
+    }
+
+    const updateRes = await client.query(
+      `UPDATE public.sor_files
+       SET is_active = true
+       WHERE id = $1 AND is_test = false
+       RETURNING *`,
+      [fileId],
+    );
+
+    const restored = classifySorFile(mapRowToSorFileRecord(updateRes.rows[0]));
+    const auditId = generateUUID();
+    const hasCompColRes = await client.query(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = 'sor_match_audit' AND column_name = 'comparison_id'
+       LIMIT 1`,
+    );
+    if (hasCompColRes.rows.length > 0) {
+      await client.query(
+        `INSERT INTO public.sor_match_audit (
+           id, comparison_id, group_id, member_id, action, actor, old_value, new_value, notes, created_at
+         ) VALUES (
+           $1,
+           COALESCE(
+             (SELECT comparison_id FROM public.sor_comparison_files WHERE file_id = $6 ORDER BY added_at ASC LIMIT 1),
+             $7::uuid
+           ),
+           NULL, NULL, 'modified', $2, $3, $4, $5, NOW()
+         )`,
+        [
+          auditId,
+          actor || 'user',
+          JSON.stringify({ file_id: target.id, filename: target.filename, is_active: target.is_active }),
+          JSON.stringify({
+            file_id: restored.id,
+            filename: restored.filename,
+            is_active: true,
+            restored: true,
+            replaced_file_id: replacedFileId,
+          }),
+          `[FILE_RESTORED] Restored by user`,
+          fileId,
+          LEGACY_BASELINE_COMPARISON_ID,
+        ],
+      );
+    } else {
+      await client.query(
+        `INSERT INTO public.sor_match_audit (
+           id, group_id, member_id, action, actor, old_value, new_value, notes, created_at
+         ) VALUES ($1, NULL, NULL, 'modified', $2, $3, $4, $5, NOW())`,
+        [
+          auditId,
+          actor || 'user',
+          JSON.stringify({ file_id: target.id, filename: target.filename, is_active: target.is_active }),
+          JSON.stringify({
+            file_id: restored.id,
+            filename: restored.filename,
+            is_active: true,
+            restored: true,
+            replaced_file_id: replacedFileId,
+          }),
+          `[FILE_RESTORED] Restored by user`,
+        ],
+      );
+    }
+
+    await client.query('COMMIT');
+    return {
+      restored_file: restored,
+      replaced_file_id: replacedFileId,
+    };
+  } catch (err: any) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rbErr) {
+      console.warn('[DB_WARN] ROLLBACK failed:', sanitizeDbError(rbErr));
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function findFileById(fileId: string): Promise<SorFileRecord | null> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.findFileById(fileId);
+  }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fileId)) {
+    return null;
+  }
+  const db = getDbPool();
+  const res = await db.query(
+    `SELECT * FROM public.sor_files WHERE id = $1 AND is_test = false LIMIT 1`,
+    [fileId],
+  );
+  if (res.rows.length === 0) return null;
+  return mapRowToSorFileRecord(res.rows[0]);
 }
 
 export async function findFileByFingerprint(fingerprint: string): Promise<SorFileRecord | null> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.findFileByFingerprint(fingerprint);
+  }
   const db = getDbPool();
   const res = await db.query(
     `SELECT * FROM public.sor_files WHERE content_fingerprint = $1 AND is_test = false LIMIT 1`,
@@ -913,9 +1393,7 @@ export async function setActiveVersionInDb(fileId: string, documentKey: string):
     // 2. Target File Validation:
     // Verify target file exists, belongs to the requested document_key, and is not a test record
     const targetCheck = await client.query(
-      `SELECT id, document_key, is_test 
-       FROM public.sor_files 
-       WHERE id = $1 AND document_key = $2 AND is_test = false`,
+      `SELECT id, document_key, is_test       FROM public.sor_files       WHERE id = $1 AND document_key = $2 AND is_test = false`,
       [fileId, documentKey],
     );
 
@@ -927,17 +1405,13 @@ export async function setActiveVersionInDb(fileId: string, documentKey: string):
 
     // 3. Deactivate all existing active versions within this confirmed document key only
     await client.query(
-      `UPDATE public.sor_files 
-       SET is_active = false 
-       WHERE document_key = $1 AND is_test = false`,
+      `UPDATE public.sor_files       SET is_active = false       WHERE document_key = $1 AND is_test = false`,
       [documentKey],
     );
 
     // 4. Activate target file asserting id and document_key together
     const updateRes = await client.query(
-      `UPDATE public.sor_files 
-       SET is_active = true 
-       WHERE id = $1 AND document_key = $2 AND is_test = false`,
+      `UPDATE public.sor_files       SET is_active = true       WHERE id = $1 AND document_key = $2 AND is_test = false`,
       [fileId, documentKey],
     );
 
@@ -997,6 +1471,7 @@ export async function saveAuthorityMappingToDb(mapping: AuthorityMapping): Promi
 }
 
 export async function loadAuthorityMappingsFromDb(): Promise<AuthorityMapping[]> {
+  if (comparisonPersistenceAdapter) return [];
   const db = getDbPool();
   try {
     const res = await db.query(
@@ -1020,12 +1495,8 @@ export async function loadAuthorityMappingsFromDb(): Promise<AuthorityMapping[]>
   }
 }
 
-export async function loadExtractedItemsFromDb(): Promise<SorItemRecord[]> {
-  const db = getDbPool();
-  const res = await db.query(
-    `SELECT * FROM public.sor_items WHERE is_test = false ORDER BY source_row ASC`
-  );
-  return res.rows.map((r: any) => ({
+function mapRowToSorItemRecord(r: any): SorItemRecord {
+  return {
     id: r.id,
     file_id: r.file_id,
     state_name: r.state_name,
@@ -1050,18 +1521,56 @@ export async function loadExtractedItemsFromDb(): Promise<SorItemRecord[]> {
     flag_notes: r.flag_notes,
     sheet_name: r.sheet_name,
     source_row: r.source_row,
-  }));
+  };
 }
 
-export async function loadSkippedRowsFromDb(): Promise<(SkippedRowRecord & { filename?: string })[]> {
+export async function loadExtractedItemsFromDb(): Promise<SorItemRecord[]> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.loadExtractedItemsFromDb();
+  }
+  const db = getDbPool();
+  const res = await db.query(
+    `SELECT * FROM public.sor_items WHERE is_test = false ORDER BY source_row ASC`
+  );
+  return res.rows.map(mapRowToSorItemRecord);
+}
+
+export async function loadExtractedItemsForFileFromDb(fileId: string): Promise<SorItemRecord[]> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.loadExtractedItemsForFileFromDb(fileId);
+  }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(fileId)) {
+    return [];
+  }
+  const db = getDbPool();
+  const res = await db.query(
+    `SELECT * FROM public.sor_items WHERE file_id = $1 AND is_test = false ORDER BY source_row ASC`,
+    [fileId],
+  );
+  return res.rows.map(mapRowToSorItemRecord);
+}
+
+export async function loadSkippedRowsFromDb(fileId?: string): Promise<(SkippedRowRecord & { filename?: string })[]> {
+  if (comparisonPersistenceAdapter && fileId) {
+    return comparisonPersistenceAdapter.loadSkippedRowsForFile(fileId);
+  }
   const db = getDbPool();
   try {
-    const res = await db.query(
-      `SELECT s.id, s.file_id, s.sheet_name, s.source_row, s.raw_data, s.skip_reason, f.filename
-       FROM public.sor_skipped_rows s
-       LEFT JOIN public.sor_files f ON s.file_id = f.id
-       ORDER BY s.file_id, s.source_row ASC`
-    );
+    const res = fileId
+      ? await db.query(
+          `SELECT s.id, s.file_id, s.sheet_name, s.source_row, s.raw_data, s.skip_reason, f.filename
+           FROM public.sor_skipped_rows s
+           LEFT JOIN public.sor_files f ON s.file_id = f.id
+           WHERE s.file_id = $1
+           ORDER BY s.file_id, s.source_row ASC`,
+          [fileId],
+        )
+      : await db.query(
+          `SELECT s.id, s.file_id, s.sheet_name, s.source_row, s.raw_data, s.skip_reason, f.filename
+           FROM public.sor_skipped_rows s
+           LEFT JOIN public.sor_files f ON s.file_id = f.id
+           ORDER BY s.file_id, s.source_row ASC`
+        );
     return res.rows.map((r: any) => ({
       id: r.id,
       file_id: r.file_id,
@@ -1083,14 +1592,24 @@ export async function loadSkippedRowsFromDb(): Promise<(SkippedRowRecord & { fil
  * Server-side paginated retrieval of uploaded SOR files with filtering and sorting.
  */
 export async function getPaginatedFilesFromDb(params: PaginationParams): Promise<PaginatedResult<SorFileRecord>> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.getPaginatedFiles(params);
+  }
   const db = getDbPool();
   const page = Math.max(1, Number(params.page) || 1);
   const pageSize = Math.min(100, Math.max(10, Number(params.pageSize) || 25));
   const offset = (page - 1) * pageSize;
+  const comparisonId = params.comparisonId;
 
   const conditions: string[] = ['f.is_test = false'];
   const values: any[] = [];
   let paramIdx = 1;
+
+  if (comparisonId) {
+    assertValidUuid(comparisonId, 'comparisonId');
+    conditions.push(`cf.comparison_id = $${paramIdx++}`);
+    values.push(comparisonId);
+  }
 
   if (params.stateFilter && params.stateFilter !== 'all') {
     conditions.push(`LOWER(f.state_name) = LOWER($${paramIdx++})`);
@@ -1102,24 +1621,71 @@ export async function getPaginatedFilesFromDb(params: PaginationParams): Promise
     values.push(`%${params.search.trim()}%`);
   }
 
+  const activeExpr = comparisonId ? 'cf.is_active' : 'f.is_active';
+  if (params.originFilter === 'sample') {
+    conditions.push(`${activeExpr} = true AND (f.storage_path IS NULL AND (f.document_key LIKE '%::historical::legacy_%' OR f.filename ILIKE 'sample_%'))`);
+  } else if (params.originFilter === 'uploaded') {
+    conditions.push(`${activeExpr} = true AND (f.storage_path IS NOT NULL OR (COALESCE(f.document_key, '') NOT LIKE '%::historical::legacy_%' AND f.filename NOT ILIKE 'sample_%'))`);
+  } else if (params.originFilter === 'archived') {
+    conditions.push(`${activeExpr} = false`);
+  }
+
   const whereClause = `WHERE ${conditions.join(' AND ')}`;
+  const joinClause = comparisonId
+    ? `JOIN public.sor_comparison_files cf ON cf.file_id = f.id LEFT JOIN public.sor_comparisons sc ON sc.id = cf.source_comparison_id`
+    : '';
+  const selectFields = comparisonId
+    ? `f.*, cf.comparison_id, cf.association_type, cf.source_comparison_id, sc.name AS source_comparison_name, cf.added_by, cf.added_at, cf.is_active AS comparison_is_active`
+    : `f.*`;
+
+  const allFilesRes = comparisonId
+    ? await db.query(
+        `SELECT f.*, cf.is_active AS comparison_is_active
+         FROM public.sor_files f
+         JOIN public.sor_comparison_files cf ON cf.file_id = f.id
+         WHERE cf.comparison_id = $1 AND f.is_test = false`,
+        [comparisonId],
+      )
+    : await db.query(`SELECT * FROM public.sor_files WHERE is_test = false`);
+  const annotatedAll = annotateSorFiles(
+    allFilesRes.rows.map((r: any) => {
+      const rec = mapRowToSorFileRecord(r);
+      return comparisonId ? { ...rec, is_active: Boolean(r.comparison_is_active) } : rec;
+    }),
+  );
+  const annotatedById = new Map(annotatedAll.map((f) => [f.id, f]));
 
   const countRes = await db.query(
-    `SELECT count(*)::int as total FROM public.sor_files f ${whereClause}`,
+    `SELECT count(*)::int as total FROM public.sor_files f ${joinClause} ${whereClause}`,
     values,
   );
   const total = countRes.rows[0]?.total || 0;
 
   const filesQuery = `
-    SELECT f.*
+    SELECT ${selectFields}
     FROM public.sor_files f
+    ${joinClause}
     ${whereClause}
-    ORDER BY f.created_at DESC, f.id ASC
+    ORDER BY ${comparisonId ? 'cf.added_at DESC' : 'f.created_at DESC'}, f.id ASC
     LIMIT $${paramIdx++} OFFSET $${paramIdx++}
   `;
   const filesRes = await db.query(filesQuery, [...values, pageSize, offset]);
 
-  const files: SorFileRecord[] = filesRes.rows.map(mapRowToSorFileRecord);
+  const files: SorFileRecord[] = filesRes.rows.map((r: any) => {
+    const base = annotatedById.get(r.id) || classifySorFile(mapRowToSorFileRecord(r));
+    if (!comparisonId) return base;
+    return {
+      ...base,
+      is_active: Boolean(r.comparison_is_active),
+      comparison_id: r.comparison_id,
+      comparison_is_active: Boolean(r.comparison_is_active),
+      association_type: r.association_type,
+      source_comparison_id: r.source_comparison_id || null,
+      source_comparison_name: r.source_comparison_name || null,
+      added_by: r.added_by || null,
+      added_at: r.added_at ? new Date(r.added_at).toISOString() : null,
+    };
+  });
 
   const totalPages = Math.ceil(total / pageSize);
   return {
@@ -1140,14 +1706,29 @@ export async function getPaginatedFilesFromDb(params: PaginationParams): Promise
  * Consistently filters for active non-test document versions.
  */
 export async function getPaginatedItemsFromDb(params: PaginationParams): Promise<PaginatedResult<SorItemRecord>> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.getPaginatedItems(params);
+  }
   const db = getDbPool();
   const page = Math.max(1, Number(params.page) || 1);
   const pageSize = Math.min(100, Math.max(10, Number(params.pageSize) || 25));
   const offset = (page - 1) * pageSize;
+  const comparisonId = params.comparisonId;
 
-  const conditions: string[] = ['i.is_test = false', 'f.is_active = true', 'f.is_test = false'];
+  const conditions: string[] = ['i.is_test = false', 'f.is_test = false'];
+  if (comparisonId) {
+    assertValidUuid(comparisonId, 'comparisonId');
+    conditions.push('cf.is_active = true');
+  } else {
+    conditions.push('f.is_active = true');
+  }
   const values: any[] = [];
   let paramIdx = 1;
+
+  if (comparisonId) {
+    conditions.push(`cf.comparison_id = $${paramIdx++}`);
+    values.push(comparisonId);
+  }
 
   if (params.stateFilter && params.stateFilter !== 'all') {
     conditions.push(`LOWER(i.state_name) = LOWER($${paramIdx++})`);
@@ -1177,10 +1758,11 @@ export async function getPaginatedItemsFromDb(params: PaginationParams): Promise
   const sortDir = params.sortOrder === 'desc' ? 'DESC' : 'ASC';
 
   // Count total matching
+  const itemJoinClause = comparisonId
+    ? `JOIN public.sor_files f ON i.file_id = f.id JOIN public.sor_comparison_files cf ON cf.file_id = f.id`
+    : `JOIN public.sor_files f ON i.file_id = f.id`;
   const countRes = await db.query(
-    `SELECT count(*)::int as total 
-     FROM public.sor_items i 
-     JOIN public.sor_files f ON i.file_id = f.id 
+    `SELECT count(*)::int as total     FROM public.sor_items i     ${itemJoinClause}
      ${whereClause}`,
     values,
   );
@@ -1194,7 +1776,7 @@ export async function getPaginatedItemsFromDb(params: PaginationParams): Promise
            i.category, i.is_addon, i.is_percentage_based, i.is_lump_sum, i.rate_derived,
            i.flag_notes, i.sheet_name, i.source_row
     FROM public.sor_items i
-    JOIN public.sor_files f ON i.file_id = f.id
+    ${itemJoinClause}
     ${whereClause}
     ORDER BY ${sortCol} ${sortDir}, i.id ASC
     LIMIT $${paramIdx++} OFFSET $${paramIdx++}
@@ -1248,24 +1830,43 @@ export async function getPaginatedItemsFromDb(params: PaginationParams): Promise
  * Supports categoryFilter, classFilter, conflictsOnly, and active file version isolation.
  */
 export async function getPaginatedGroupsFromDb(params: PaginationParams): Promise<PaginatedResult<SorItemGroupRecord>> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.getPaginatedGroups(params);
+  }
   const db = getDbPool();
   const page = Math.max(1, Number(params.page) || 1);
   const pageSize = Math.min(100, Math.max(10, Number(params.pageSize) || 25));
   const offset = (page - 1) * pageSize;
+  const comparisonId = params.comparisonId;
+  if (comparisonId) assertValidUuid(comparisonId, 'comparisonId');
+
+  const values: any[] = [];
+  let paramIdx = 1;
+  let compParam = '';
+  if (comparisonId) {
+    compParam = `$${paramIdx++}`;
+    values.push(comparisonId);
+  }
 
   const conditions: string[] = [
     "g.status = 'active'",
     'g.is_test = false',
-    `EXISTS (
-      SELECT 1 FROM public.sor_item_group_members m 
-      JOIN public.sor_files f ON m.file_id = f.id 
-      WHERE m.group_id = g.id 
-        AND f.is_active = true 
-        AND f.is_test = false
-    )`,
+    comparisonId
+      ? `g.comparison_id = ${compParam}`
+      : '1=1',
+    comparisonId
+      ? `EXISTS (
+          SELECT 1 FROM public.sor_item_group_members m
+          JOIN public.sor_comparison_files cf ON cf.file_id = m.file_id AND cf.comparison_id = ${compParam}
+          JOIN public.sor_files f ON m.file_id = f.id
+          WHERE m.group_id = g.id
+            AND cf.is_active = true
+            AND f.is_test = false
+        )`
+      : `EXISTS (
+          SELECT 1 FROM public.sor_item_group_members m          JOIN public.sor_files f ON m.file_id = f.id          WHERE m.group_id = g.id            AND f.is_active = true            AND f.is_test = false
+        )`,
   ];
-  const values: any[] = [];
-  let paramIdx = 1;
 
   if (params.categoryFilter && params.categoryFilter !== 'all') {
     conditions.push(`LOWER(g.category) = LOWER($${paramIdx++})`);
@@ -1278,27 +1879,44 @@ export async function getPaginatedGroupsFromDb(params: PaginationParams): Promis
   }
   if (params.classFilter && params.classFilter !== 'all') {
     conditions.push(
-      `EXISTS (
-        SELECT 1 FROM public.sor_item_group_members m 
-        JOIN public.sor_files f ON m.file_id = f.id 
-        WHERE m.group_id = g.id 
-          AND LOWER(m.match_class) = LOWER($${paramIdx++}) 
-          AND f.is_active = true 
-          AND f.is_test = false
-      )`
+      comparisonId
+        ? `EXISTS (
+            SELECT 1 FROM public.sor_item_group_members m
+            JOIN public.sor_comparison_files cf ON cf.file_id = m.file_id AND cf.comparison_id = ${compParam}
+            JOIN public.sor_files f ON m.file_id = f.id
+            WHERE m.group_id = g.id
+              AND LOWER(m.match_class) = LOWER($${paramIdx++})
+              AND cf.is_active = true
+              AND f.is_test = false
+          )`
+        : `EXISTS (
+            SELECT 1 FROM public.sor_item_group_members m            JOIN public.sor_files f ON m.file_id = f.id            WHERE m.group_id = g.id              AND LOWER(m.match_class) = LOWER($${paramIdx++})              AND f.is_active = true              AND f.is_test = false
+          )`
     );
     values.push(params.classFilter.trim());
   }
   if (params.conflictsOnly) {
     conditions.push(
-      `EXISTS (
-        SELECT 1 FROM public.sor_item_group_members m 
-        JOIN public.sor_files f ON m.file_id = f.id 
-        WHERE m.group_id = g.id 
-          AND m.state_rate_status = 'state_rate_conflict' 
-          AND f.is_active = true 
-          AND f.is_test = false
-      )`
+      comparisonId
+        ? `EXISTS (
+            SELECT 1 FROM public.sor_item_group_members m
+            JOIN public.sor_comparison_files cf ON cf.file_id = m.file_id AND cf.comparison_id = ${compParam}
+            JOIN public.sor_files f ON m.file_id = f.id
+            WHERE m.group_id = g.id
+              AND (m.state_rate_status = 'state_rate_conflict' OR EXISTS (
+                SELECT 1 FROM unnest(COALESCE(m.warnings, ARRAY[]::text[])) w
+                WHERE w ILIKE '%state_rate_conflict%' OR w ILIKE '%multiple distinct%'
+              ))
+              AND cf.is_active = true
+              AND f.is_test = false
+          )`
+        : `EXISTS (
+            SELECT 1 FROM public.sor_item_group_members m            JOIN public.sor_files f ON m.file_id = f.id            WHERE m.group_id = g.id              AND EXISTS (
+                SELECT 1 FROM unnest(COALESCE(m.warnings, ARRAY[]::text[])) w
+                WHERE w ILIKE '%state_rate_conflict%' OR w ILIKE '%multiple distinct%'
+              )
+              AND f.is_active = true              AND f.is_test = false
+          )`
     );
   }
 
@@ -1312,7 +1930,7 @@ export async function getPaginatedGroupsFromDb(params: PaginationParams): Promis
 
   // Retrieve groups
   const groupsQuery = `
-    SELECT g.id, g.canonical_name, g.category, g.canonical_unit, g.attributes, g.status, g.group_key, g.created_at
+    SELECT g.id, g.comparison_id, g.canonical_name, g.category, g.canonical_unit, g.attributes, g.status, g.group_key, g.created_at
     FROM public.sor_item_groups g
     ${whereClause}
     ORDER BY g.canonical_name ASC, g.id ASC
@@ -1325,20 +1943,38 @@ export async function getPaginatedGroupsFromDb(params: PaginationParams): Promis
   const membersByGroup = new Map<string, SorItemGroupMemberRecord[]>();
 
   if (groupIds.length > 0) {
-    const memRes = await db.query(
-      `SELECT m.*, i.raw_description, i.full_description, i.unit_norm, i.unit, i.rate_ex_gst, i.rate_as_stated, i.source_row
-       FROM public.sor_item_group_members m
-       JOIN public.sor_files f ON m.file_id = f.id
-       LEFT JOIN public.sor_items i ON m.item_id = i.id
-       WHERE m.group_id = ANY($1) AND f.is_active = true AND f.is_test = false
-       ORDER BY m.state_name ASC, m.id ASC`,
-      [groupIds],
-    );
+    const memRes = comparisonId
+      ? await db.query(
+          `SELECT m.*, i.raw_description, i.full_description, i.unit_norm, i.unit, i.rate_ex_gst, i.rate_as_stated, i.source_row
+           FROM public.sor_item_group_members m
+           JOIN public.sor_comparison_files cf ON cf.file_id = m.file_id AND cf.comparison_id = $2
+           JOIN public.sor_files f ON m.file_id = f.id
+           LEFT JOIN public.sor_items i ON m.item_id = i.id
+           WHERE m.group_id = ANY($1) AND cf.is_active = true AND f.is_test = false
+           ORDER BY m.state_name ASC, m.id ASC`,
+          [groupIds, comparisonId],
+        )
+      : await db.query(
+          `SELECT m.*, i.raw_description, i.full_description, i.unit_norm, i.unit, i.rate_ex_gst, i.rate_as_stated, i.source_row
+           FROM public.sor_item_group_members m
+           JOIN public.sor_files f ON m.file_id = f.id
+           LEFT JOIN public.sor_items i ON m.item_id = i.id
+           WHERE m.group_id = ANY($1) AND f.is_active = true AND f.is_test = false
+           ORDER BY m.state_name ASC, m.id ASC`,
+          [groupIds],
+        );
 
     for (const row of memRes.rows) {
       const list = membersByGroup.get(row.group_id) || [];
+      const rowWarnings: string[] = Array.isArray(row.warnings) ? row.warnings : [];
+      const isResolved = row.state_rate_status === 'consolidated';
+      const hasConflictWarning = !isResolved && (
+        row.state_rate_status === 'state_rate_conflict' ||
+        rowWarnings.some((w) => /state_rate_conflict|multiple distinct/i.test(w))
+      );
       list.push({
         id: row.id,
+        comparison_id: row.comparison_id || undefined,
         group_id: row.group_id,
         item_id: row.item_id,
         file_id: row.file_id,
@@ -1346,13 +1982,20 @@ export async function getPaginatedGroupsFromDb(params: PaginationParams): Promis
         match_class: row.match_class,
         confidence: Number(row.confidence) || 0,
         reasoning: row.reasoning,
-        warnings: row.warnings || [],
+        warnings: rowWarnings,
         review_status: row.review_status,
         reviewer_notes: row.reviewer_notes,
         reviewed_by: row.reviewed_by,
         reviewed_at: row.reviewed_at,
-        state_rate_status: row.state_rate_status,
-        selected_rate_ex_gst: row.selected_rate_ex_gst !== null ? Number(row.selected_rate_ex_gst) : null,
+        state_rate_status: hasConflictWarning ? 'state_rate_conflict' : 'consolidated',
+        selected_rate_ex_gst:
+          row.selected_rate_ex_gst !== undefined && row.selected_rate_ex_gst !== null
+            ? Number(row.selected_rate_ex_gst)
+            : hasConflictWarning
+              ? null
+              : row.rate_ex_gst !== null
+                ? Number(row.rate_ex_gst)
+                : null,
         item: {
           id: row.item_id,
           file_id: row.file_id,
@@ -1385,6 +2028,7 @@ export async function getPaginatedGroupsFromDb(params: PaginationParams): Promis
 
   const groups: SorItemGroupRecord[] = groupsRes.rows.map((r: any) => ({
     id: r.id,
+    comparison_id: r.comparison_id || undefined,
     canonical_name: r.canonical_name,
     category: r.category,
     canonical_unit: r.canonical_unit,
@@ -1409,23 +2053,33 @@ export async function getPaginatedGroupsFromDb(params: PaginationParams): Promis
   };
 }
 
-/**
- * Server-side high performance aggregation for Dashboard metrics (avoids downloading all rows).
- * Accurately calculates Tier 1 vs Tier 2 according to comparisonEngine cross-state business rules
- * and excludes inactive document versions and test records.
- */
-export async function getDashboardMetricsFromDb(): Promise<DashboardMetricSummary> {
+export async function getDashboardMetricsFromDb(comparisonId?: string): Promise<DashboardMetricSummary> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.getDashboardMetrics(comparisonId);
+  }
   const db = getDbPool();
+  if (comparisonId) assertValidUuid(comparisonId, 'comparisonId');
   try {
-    // 1. Total items, files, and state counts (joining active non-test files)
-    const stateCountsRes = await db.query(
-      `SELECT i.state_name, count(*)::int as count
-       FROM public.sor_items i
-       JOIN public.sor_files f ON i.file_id = f.id
-       WHERE i.is_test = false AND f.is_test = false AND f.is_active = true AND i.state_name IS NOT NULL
-       GROUP BY i.state_name
-       ORDER BY count DESC`
-    );
+    // 1. Total items, files, and state counts
+    const stateCountsRes = comparisonId
+      ? await db.query(
+          `SELECT i.state_name, count(*)::int as count
+           FROM public.sor_items i
+           JOIN public.sor_files f ON i.file_id = f.id
+           JOIN public.sor_comparison_files cf ON cf.file_id = f.id
+           WHERE cf.comparison_id = $1 AND cf.is_active = true AND i.is_test = false AND f.is_test = false AND i.state_name IS NOT NULL
+           GROUP BY i.state_name
+           ORDER BY count DESC`,
+          [comparisonId],
+        )
+      : await db.query(
+          `SELECT i.state_name, count(*)::int as count
+           FROM public.sor_items i
+           JOIN public.sor_files f ON i.file_id = f.id
+           WHERE i.is_test = false AND f.is_test = false AND f.is_active = true AND i.state_name IS NOT NULL
+           GROUP BY i.state_name
+           ORDER BY count DESC`,
+        );
 
     const stateCounts: Record<string, number> = {};
     let totalItems = 0;
@@ -1438,20 +2092,39 @@ export async function getDashboardMetricsFromDb(): Promise<DashboardMetricSummar
     }
 
     // 2. Active files count
-    const filesCountRes = await db.query(
-      `SELECT count(*)::int as total FROM public.sor_files WHERE is_test = false AND is_active = true`
-    );
+    const filesCountRes = comparisonId
+      ? await db.query(
+          `SELECT count(*)::int as total
+           FROM public.sor_comparison_files cf
+           JOIN public.sor_files f ON f.id = cf.file_id
+           WHERE cf.comparison_id = $1 AND cf.is_active = true AND f.is_test = false`,
+          [comparisonId],
+        )
+      : await db.query(
+          `SELECT count(*)::int as total FROM public.sor_files WHERE is_test = false AND is_active = true`,
+        );
     const totalFiles = filesCountRes.rows[0]?.total || 0;
 
-    // 3. Category distribution (joining active non-test files)
-    const catRes = await db.query(
-      `SELECT i.category, count(*)::int as count
-       FROM public.sor_items i
-       JOIN public.sor_files f ON i.file_id = f.id
-       WHERE i.is_test = false AND f.is_test = false AND f.is_active = true AND i.category IS NOT NULL
-       GROUP BY i.category
-       ORDER BY count DESC`
-    );
+    // 3. Category distribution
+    const catRes = comparisonId
+      ? await db.query(
+          `SELECT i.category, count(*)::int as count
+           FROM public.sor_items i
+           JOIN public.sor_files f ON i.file_id = f.id
+           JOIN public.sor_comparison_files cf ON cf.file_id = f.id
+           WHERE cf.comparison_id = $1 AND cf.is_active = true AND i.is_test = false AND f.is_test = false AND i.category IS NOT NULL
+           GROUP BY i.category
+           ORDER BY count DESC`,
+          [comparisonId],
+        )
+      : await db.query(
+          `SELECT i.category, count(*)::int as count
+           FROM public.sor_items i
+           JOIN public.sor_files f ON i.file_id = f.id
+           WHERE i.is_test = false AND f.is_test = false AND f.is_active = true AND i.category IS NOT NULL
+           GROUP BY i.category
+           ORDER BY count DESC`,
+        );
 
     const categoryDistribution = catRes.rows.map((r: any) => ({
       category: r.category,
@@ -1459,52 +2132,97 @@ export async function getDashboardMetricsFromDb(): Promise<DashboardMetricSummar
       percentage: totalItems > 0 ? Number(((r.count / totalItems) * 100).toFixed(1)) : 0,
     }));
 
-    // 4. Active Groups count (excludes orphaned groups with only inactive or test file members)
-    const groupCountRes = await db.query(
-      `SELECT count(*)::int as total 
-       FROM public.sor_item_groups g 
-       WHERE g.status = 'active' 
-         AND g.is_test = false
-         AND EXISTS (
-           SELECT 1 FROM public.sor_item_group_members m 
-           JOIN public.sor_files f ON m.file_id = f.id 
-           WHERE m.group_id = g.id 
-             AND f.is_active = true 
-             AND f.is_test = false
-         )`
-    );
+    // 4. Active Groups count
+    const groupCountRes = comparisonId
+      ? await db.query(
+          `SELECT count(*)::int as total
+           FROM public.sor_item_groups g
+           WHERE g.comparison_id = $1
+             AND g.status = 'active'
+             AND g.is_test = false
+             AND EXISTS (
+               SELECT 1 FROM public.sor_item_group_members m
+               JOIN public.sor_comparison_files cf ON cf.file_id = m.file_id AND cf.comparison_id = $1
+               JOIN public.sor_files f ON m.file_id = f.id
+               WHERE m.group_id = g.id AND cf.is_active = true AND f.is_test = false
+             )`,
+          [comparisonId],
+        )
+      : await db.query(
+          `SELECT count(*)::int as total           FROM public.sor_item_groups g           WHERE g.status = 'active'             AND g.is_test = false
+             AND EXISTS (
+               SELECT 1 FROM public.sor_item_group_members m               JOIN public.sor_files f ON m.file_id = f.id               WHERE m.group_id = g.id                 AND f.is_active = true                 AND f.is_test = false
+             )`,
+        );
     const totalGroups = groupCountRes.rows[0]?.total || 0;
 
-    // 5. Tier counts & review states: strictly following comparisonEngine.ts rules
-    // Cross-state (>= 2 states) required; Tier 1 requires all approved qualifying states to be Strong;
-    // Tier 2 if any approved qualifying state is Conditional.
-    const reviewRes = await db.query(
-      `WITH active_members AS (
-         SELECT m.group_id, m.state_name, m.match_class, m.review_status, m.state_rate_status,
-                COALESCE(m.selected_rate_ex_gst, i.rate_ex_gst) as eff_rate
-         FROM public.sor_item_group_members m
-         JOIN public.sor_files f ON m.file_id = f.id
-         LEFT JOIN public.sor_items i ON m.item_id = i.id
-         JOIN public.sor_item_groups g ON m.group_id = g.id
-         WHERE f.is_active = true AND f.is_test = false AND g.status = 'active' AND g.is_test = false
-       ),
-       group_eval AS (
-         SELECT group_id,
-                count(DISTINCT state_name) as proposal_states,
-                bool_or(review_status = 'pending') as is_pending,
-                bool_or(state_rate_status = 'state_rate_conflict') as is_conflict,
-                count(DISTINCT CASE WHEN review_status = 'approved' AND state_rate_status != 'state_rate_conflict' AND eff_rate > 0 AND match_class IN ('Strong', 'Conditional') THEN state_name END) as qualifying_states,
-                bool_or(review_status = 'approved' AND state_rate_status != 'state_rate_conflict' AND eff_rate > 0 AND match_class = 'Conditional') as has_conditional
-         FROM active_members
-         GROUP BY group_id
-       )
-       SELECT 
-         count(CASE WHEN qualifying_states >= 2 AND NOT has_conditional THEN 1 END)::int as tier1,
-         count(CASE WHEN qualifying_states >= 2 AND has_conditional THEN 1 END)::int as tier2,
-         count(CASE WHEN proposal_states >= 2 AND is_pending THEN 1 END)::int as pending_reviews,
-         count(CASE WHEN proposal_states >= 2 AND is_conflict THEN 1 END)::int as conflicts
-       FROM group_eval`
-    );
+    // 5. Tier counts & review states
+    const reviewRes = comparisonId
+      ? await db.query(
+          `WITH active_members AS (
+             SELECT m.group_id, m.state_name, m.match_class, m.review_status,
+                    (m.state_rate_status IS DISTINCT FROM 'consolidated' AND (
+                      m.state_rate_status = 'state_rate_conflict' OR EXISTS (
+                        SELECT 1 FROM unnest(COALESCE(m.warnings, ARRAY[]::text[])) w
+                        WHERE w ILIKE '%state_rate_conflict%' OR w ILIKE '%multiple distinct%'
+                      )
+                    )) as is_conflict_member,
+                    COALESCE(m.selected_rate_ex_gst, i.rate_ex_gst) as eff_rate
+             FROM public.sor_item_group_members m
+             JOIN public.sor_comparison_files cf ON cf.file_id = m.file_id AND cf.comparison_id = $1
+             JOIN public.sor_files f ON m.file_id = f.id
+             LEFT JOIN public.sor_items i ON m.item_id = i.id
+             JOIN public.sor_item_groups g ON m.group_id = g.id
+             WHERE g.comparison_id = $1 AND cf.is_active = true AND f.is_test = false AND g.status = 'active' AND g.is_test = false
+           ),
+           group_eval AS (
+             SELECT group_id,
+                    count(DISTINCT state_name) as proposal_states,
+                    bool_or(review_status = 'pending') as is_pending,
+                    bool_or(is_conflict_member) as is_conflict,
+                    count(DISTINCT CASE WHEN review_status IN ('approved', 'promoted_strong') AND NOT is_conflict_member AND eff_rate > 0 AND match_class IN ('Strong', 'Conditional') THEN state_name END) as qualifying_states,
+                    bool_or(review_status IN ('approved', 'promoted_strong') AND NOT is_conflict_member AND eff_rate > 0 AND match_class = 'Conditional') as has_conditional
+             FROM active_members
+             GROUP BY group_id
+           )
+           SELECT
+             count(CASE WHEN qualifying_states >= 2 AND NOT has_conditional THEN 1 END)::int as tier1,
+             count(CASE WHEN qualifying_states >= 2 AND has_conditional THEN 1 END)::int as tier2,
+             count(CASE WHEN proposal_states >= 2 AND is_pending THEN 1 END)::int as pending_reviews,
+             count(CASE WHEN is_conflict THEN 1 END)::int as conflicts
+           FROM group_eval`,
+          [comparisonId],
+        )
+      : await db.query(
+          `WITH active_members AS (
+             SELECT m.group_id, m.state_name, m.match_class, m.review_status,
+                    EXISTS (
+                      SELECT 1 FROM unnest(COALESCE(m.warnings, ARRAY[]::text[])) w
+                      WHERE w ILIKE '%state_rate_conflict%' OR w ILIKE '%multiple distinct%'
+                    ) as is_conflict_member,
+                    i.rate_ex_gst as eff_rate
+             FROM public.sor_item_group_members m
+             JOIN public.sor_files f ON m.file_id = f.id
+             LEFT JOIN public.sor_items i ON m.item_id = i.id
+             JOIN public.sor_item_groups g ON m.group_id = g.id
+             WHERE f.is_active = true AND f.is_test = false AND g.status = 'active' AND g.is_test = false
+           ),
+           group_eval AS (
+             SELECT group_id,
+                    count(DISTINCT state_name) as proposal_states,
+                    bool_or(review_status = 'pending') as is_pending,
+                    bool_or(is_conflict_member) as is_conflict,
+                    count(DISTINCT CASE WHEN review_status IN ('approved', 'promoted_strong') AND NOT is_conflict_member AND eff_rate > 0 AND match_class IN ('Strong', 'Conditional') THEN state_name END) as qualifying_states,
+                    bool_or(review_status IN ('approved', 'promoted_strong') AND NOT is_conflict_member AND eff_rate > 0 AND match_class = 'Conditional') as has_conditional
+             FROM active_members
+             GROUP BY group_id
+           )
+           SELECT             count(CASE WHEN qualifying_states >= 2 AND NOT has_conditional THEN 1 END)::int as tier1,
+             count(CASE WHEN qualifying_states >= 2 AND has_conditional THEN 1 END)::int as tier2,
+             count(CASE WHEN proposal_states >= 2 AND is_pending THEN 1 END)::int as pending_reviews,
+             count(CASE WHEN is_conflict THEN 1 END)::int as conflicts
+           FROM group_eval`,
+        );
 
     const tier1Count = reviewRes.rows[0]?.tier1 || 0;
     const tier2Count = reviewRes.rows[0]?.tier2 || 0;
@@ -1512,6 +2230,7 @@ export async function getDashboardMetricsFromDb(): Promise<DashboardMetricSummar
     const conflictCount = reviewRes.rows[0]?.conflicts || 0;
 
     return {
+      ...(comparisonId ? { comparison_id: comparisonId } : {}),
       totalItems,
       totalGroups,
       totalStates: statesList.length,
@@ -1527,6 +2246,7 @@ export async function getDashboardMetricsFromDb(): Promise<DashboardMetricSummar
   } catch (err) {
     console.warn('[DB_METRICS_WARN] Falling back to default empty metrics:', sanitizeDbError(err));
     return {
+      ...(comparisonId ? { comparison_id: comparisonId } : {}),
       totalItems: 0,
       totalGroups: 0,
       totalStates: 0,
@@ -1540,4 +2260,420 @@ export async function getDashboardMetricsFromDb(): Promise<DashboardMetricSummar
       categoryDistribution: [],
     };
   }
+}
+
+// ============================================================================
+// 10. Comparison / Workspace Identity Persistence (Phase 4.3.9.39.1)
+// ============================================================================
+
+function mapRowToComparisonRecord(r: any): SorComparisonRecord {
+  const statesRaw = Array.isArray(r.states_list) ? r.states_list.filter(Boolean) : [];
+  return {
+    id: r.id,
+    name: r.name,
+    reference_code: r.reference_code || null,
+    status: r.status as ComparisonStatus,
+    is_legacy_baseline: Boolean(r.is_legacy_baseline),
+    is_test: Boolean(r.is_test),
+    created_by: r.created_by || 'user',
+    created_by_employee_id: r.created_by_employee_id || null,
+    created_at: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    updated_at: r.updated_at ? new Date(r.updated_at).toISOString() : undefined,
+    completed_at: r.completed_at ? new Date(r.completed_at).toISOString() : null,
+    archived_at: r.archived_at ? new Date(r.archived_at).toISOString() : null,
+    file_count: r.file_count !== undefined ? Number(r.file_count) : undefined,
+    active_file_count: r.active_file_count !== undefined ? Number(r.active_file_count) : undefined,
+    states_list: statesRaw,
+  };
+}
+
+export async function isComparisonSchemaAvailableInDb(): Promise<boolean> {
+  if (comparisonPersistenceAdapter) return true;
+  try {
+    const db = getDbPool();
+    const res = await db.query(
+      `SELECT count(*)::int AS cnt
+       FROM information_schema.tables
+       WHERE table_schema = 'public'
+         AND table_name IN ('sor_comparisons', 'sor_comparison_files')`,
+    );
+    return Number(res.rows[0]?.cnt || 0) === 2;
+  } catch {
+    return false;
+  }
+}
+
+export async function createComparisonInDb(input: {
+  name: string;
+  reference_code?: string | null;
+  status?: ComparisonStatus;
+  created_by: string;
+  created_by_employee_id?: string | null;
+  is_test?: boolean;
+}): Promise<SorComparisonRecord> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.createComparison(input);
+  }
+  const db = getDbPool();
+  const id = generateUUID();
+  const res = await db.query(
+    `INSERT INTO public.sor_comparisons (
+       id, name, reference_code, status, is_legacy_baseline, is_test,
+       created_by, created_by_employee_id, created_at, updated_at
+     ) VALUES ($1, $2, $3, $4, false, $5, $6, $7, NOW(), NOW())
+     RETURNING *`,
+    [
+      id,
+      input.name.trim(),
+      input.reference_code ? input.reference_code.trim() : null,
+      input.status || 'draft',
+      Boolean(input.is_test),
+      input.created_by,
+      input.created_by_employee_id || null,
+    ],
+  );
+  return {
+    ...mapRowToComparisonRecord(res.rows[0]),
+    file_count: 0,
+    active_file_count: 0,
+    states_list: [],
+  };
+}
+
+export async function listComparisonsFromDb(includeArchived = true): Promise<SorComparisonRecord[]> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.listComparisons(includeArchived);
+  }
+  const db = getDbPool();
+  const statusFilter = includeArchived ? '' : `AND c.status != 'archived'`;
+  const res = await db.query(
+    `SELECT c.*,
+            count(DISTINCT cf.file_id)::int AS file_count,
+            count(DISTINCT CASE WHEN cf.is_active = true THEN cf.file_id END)::int AS active_file_count,
+            COALESCE(
+              array_agg(DISTINCT f.state_name) FILTER (WHERE cf.is_active = true AND f.state_name IS NOT NULL),
+              ARRAY[]::text[]
+            ) AS states_list
+     FROM public.sor_comparisons c
+     LEFT JOIN public.sor_comparison_files cf ON cf.comparison_id = c.id
+     LEFT JOIN public.sor_files f ON f.id = cf.file_id AND f.is_test = false
+     WHERE c.is_test = false ${statusFilter}
+     GROUP BY c.id
+     ORDER BY c.is_legacy_baseline ASC, c.created_at DESC`,
+  );
+  return res.rows.map(mapRowToComparisonRecord);
+}
+
+export async function getComparisonByIdFromDb(comparisonId: string): Promise<SorComparisonRecord | null> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.getComparisonById(comparisonId);
+  }
+  if (!UUID_REGEX.test(comparisonId)) return null;
+  const db = getDbPool();
+  const res = await db.query(
+    `SELECT c.*,
+            count(DISTINCT cf.file_id)::int AS file_count,
+            count(DISTINCT CASE WHEN cf.is_active = true THEN cf.file_id END)::int AS active_file_count,
+            COALESCE(
+              array_agg(DISTINCT f.state_name) FILTER (WHERE cf.is_active = true AND f.state_name IS NOT NULL),
+              ARRAY[]::text[]
+            ) AS states_list
+     FROM public.sor_comparisons c
+     LEFT JOIN public.sor_comparison_files cf ON cf.comparison_id = c.id
+     LEFT JOIN public.sor_files f ON f.id = cf.file_id AND f.is_test = false
+     WHERE c.id = $1 AND c.is_test = false
+     GROUP BY c.id
+     LIMIT 1`,
+    [comparisonId],
+  );
+  if (res.rows.length === 0) return null;
+  return mapRowToComparisonRecord(res.rows[0]);
+}
+
+export async function updateComparisonInDb(
+  comparisonId: string,
+  patch: { name?: string; reference_code?: string | null; status?: ComparisonStatus },
+): Promise<SorComparisonRecord | null> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.updateComparison(comparisonId, patch);
+  }
+  assertValidUuid(comparisonId, 'sor_comparisons.id');
+  const db = getDbPool();
+  const sets: string[] = ['updated_at = NOW()'];
+  const vals: any[] = [comparisonId];
+  let idx = 2;
+  if (patch.name !== undefined) {
+    sets.push(`name = $${idx++}`);
+    vals.push(patch.name.trim());
+  }
+  if (patch.reference_code !== undefined) {
+    sets.push(`reference_code = $${idx++}`);
+    vals.push(patch.reference_code ? patch.reference_code.trim() : null);
+  }
+  if (patch.status !== undefined) {
+    sets.push(`status = $${idx++}`);
+    vals.push(patch.status);
+    if (patch.status === 'completed') {
+      sets.push(`completed_at = NOW()`);
+    } else if (patch.status === 'archived') {
+      sets.push(`archived_at = NOW()`);
+    }
+  }
+  const res = await db.query(
+    `UPDATE public.sor_comparisons
+     SET ${sets.join(', ')}
+     WHERE id = $1 AND is_test = false AND is_legacy_baseline = false
+     RETURNING *`,
+    vals,
+  );
+  if (res.rows.length === 0) return null;
+  return getComparisonByIdFromDb(comparisonId);
+}
+
+export async function attachFileToComparisonInDb(input: {
+  comparison_id: string;
+  file_id: string;
+  association_type: ComparisonFileAssociationType;
+  source_comparison_id?: string | null;
+  added_by: string;
+  added_by_employee_id?: string | null;
+}): Promise<SorComparisonFileRecord> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.attachFileToComparison(input);
+  }
+  assertValidUuid(input.comparison_id, 'sor_comparison_files.comparison_id');
+  assertValidUuid(input.file_id, 'sor_comparison_files.file_id');
+  if (input.source_comparison_id) {
+    assertValidUuid(input.source_comparison_id, 'sor_comparison_files.source_comparison_id');
+  }
+  const pool = getDbPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const id = generateUUID();
+    const res = await client.query(
+      `INSERT INTO public.sor_comparison_files (
+         id, comparison_id, file_id, association_type, source_comparison_id,
+         is_active, added_by, added_by_employee_id, added_at
+       ) VALUES ($1, $2, $3, $4, $5, true, $6, $7, NOW())
+       ON CONFLICT (comparison_id, file_id) DO UPDATE SET
+         is_active = true,
+         association_type = EXCLUDED.association_type,
+         source_comparison_id = COALESCE(EXCLUDED.source_comparison_id, sor_comparison_files.source_comparison_id),
+         removed_at = NULL,
+         removed_by = NULL,
+         added_by = EXCLUDED.added_by,
+         added_by_employee_id = EXCLUDED.added_by_employee_id,
+         added_at = NOW()
+       RETURNING *`,
+      [
+        id,
+        input.comparison_id,
+        input.file_id,
+        input.association_type,
+        input.source_comparison_id || null,
+        input.added_by,
+        input.added_by_employee_id || null,
+      ],
+    );
+    await client.query(
+      `UPDATE public.sor_comparisons
+       SET status = CASE WHEN status = 'draft' THEN 'active' ELSE status END,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [input.comparison_id],
+    );
+    await client.query('COMMIT');
+    const r = res.rows[0];
+    return {
+      id: r.id,
+      comparison_id: r.comparison_id,
+      file_id: r.file_id,
+      association_type: r.association_type,
+      source_comparison_id: r.source_comparison_id || null,
+      is_active: Boolean(r.is_active),
+      added_by: r.added_by,
+      added_by_employee_id: r.added_by_employee_id || null,
+      added_at: new Date(r.added_at).toISOString(),
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function detachFileFromComparisonInDb(input: {
+  comparison_id: string;
+  file_id: string;
+  removed_by: string;
+}): Promise<boolean> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.detachFileFromComparison(input);
+  }
+  assertValidUuid(input.comparison_id, 'sor_comparison_files.comparison_id');
+  assertValidUuid(input.file_id, 'sor_comparison_files.file_id');
+  const db = getDbPool();
+  const res = await db.query(
+    `UPDATE public.sor_comparison_files
+     SET is_active = false, removed_at = NOW(), removed_by = $3
+     WHERE comparison_id = $1 AND file_id = $2`,
+    [input.comparison_id, input.file_id, input.removed_by],
+  );
+  return (res.rowCount || 0) > 0;
+}
+
+export async function getComparisonFilesFromDb(comparisonId: string): Promise<SorFileRecord[]> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.getComparisonFiles(comparisonId);
+  }
+  if (!UUID_REGEX.test(comparisonId)) return [];
+  const db = getDbPool();
+  const res = await db.query(
+    `SELECT f.*,
+            cf.comparison_id,
+            cf.association_type,
+            cf.source_comparison_id,
+            sc.name AS source_comparison_name,
+            cf.added_by,
+            cf.added_at,
+            cf.is_active AS comparison_is_active
+     FROM public.sor_comparison_files cf
+     JOIN public.sor_files f ON f.id = cf.file_id
+     LEFT JOIN public.sor_comparisons sc ON sc.id = cf.source_comparison_id
+     WHERE cf.comparison_id = $1 AND f.is_test = false
+     ORDER BY cf.added_at ASC, f.id ASC`,
+    [comparisonId],
+  );
+  const mapped = res.rows.map((r: any) => ({
+    ...mapRowToSorFileRecord(r),
+    is_active: Boolean(r.comparison_is_active),
+    comparison_id: r.comparison_id,
+    comparison_is_active: Boolean(r.comparison_is_active),
+    association_type: r.association_type,
+    source_comparison_id: r.source_comparison_id || null,
+    source_comparison_name: r.source_comparison_name || null,
+    added_by: r.added_by || null,
+    added_at: r.added_at ? new Date(r.added_at).toISOString() : null,
+  }));
+  return annotateSorFiles(mapped);
+}
+
+export async function listHistoricalFilesForReuseFromDb(
+  excludeComparisonId: string,
+): Promise<HistoricalFileReuseCandidate[]> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.listHistoricalFilesForReuse(excludeComparisonId);
+  }
+  assertValidUuid(excludeComparisonId, 'excludeComparisonId');
+  const db = getDbPool();
+  const res = await db.query(
+    `SELECT DISTINCT ON (f.id)
+            f.*,
+            cf_origin.comparison_id AS source_comparison_id,
+            c_origin.name AS source_comparison_name,
+            c_origin.status AS source_comparison_status,
+            cf_origin.association_type,
+            cf_origin.added_at
+     FROM public.sor_files f
+     LEFT JOIN public.sor_comparison_files cf_origin ON cf_origin.file_id = f.id
+     LEFT JOIN public.sor_comparisons c_origin ON c_origin.id = cf_origin.comparison_id
+     WHERE f.is_test = false
+       AND f.status = 'extracted'
+       AND NOT EXISTS (
+         SELECT 1 FROM public.sor_comparison_files cf_curr
+         WHERE cf_curr.comparison_id = $1
+           AND cf_curr.file_id = f.id
+           AND cf_curr.is_active = true
+       )
+     ORDER BY f.id, cf_origin.added_at ASC NULLS LAST, f.created_at DESC`,
+    [excludeComparisonId],
+  );
+  return res.rows.map((r: any) => ({
+    file: classifySorFile(mapRowToSorFileRecord(r)),
+    source_comparison_id: r.source_comparison_id || null,
+    source_comparison_name: r.source_comparison_name || null,
+    source_comparison_status: r.source_comparison_status || null,
+    association_type: r.association_type || undefined,
+    added_at: r.added_at ? new Date(r.added_at).toISOString() : undefined,
+  }));
+}
+
+export async function loadComparisonGroupsFromDb(comparisonId: string): Promise<SorItemGroupRecord[]> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.loadComparisonGroups(comparisonId);
+  }
+  if (!UUID_REGEX.test(comparisonId)) return [];
+  const db = getDbPool();
+  const groupsRes = await db.query(
+    `SELECT * FROM public.sor_item_groups
+     WHERE comparison_id = $1 AND status = 'active' AND is_test = false
+     ORDER BY canonical_name ASC, id ASC`,
+    [comparisonId],
+  );
+  if (groupsRes.rows.length === 0) return [];
+  const groupIds = groupsRes.rows.map((g: any) => g.id);
+  const memRes = await db.query(
+    `SELECT m.*
+     FROM public.sor_item_group_members m
+     WHERE m.comparison_id = $1 AND m.group_id = ANY($2)
+     ORDER BY m.state_name ASC, m.id ASC`,
+    [comparisonId, groupIds],
+  );
+  const byGroup = new Map<string, SorItemGroupMemberRecord[]>();
+  for (const row of memRes.rows) {
+    const list = byGroup.get(row.group_id) || [];
+    list.push({
+      id: row.id,
+      comparison_id: row.comparison_id,
+      group_id: row.group_id,
+      item_id: row.item_id,
+      file_id: row.file_id,
+      state_name: row.state_name,
+      match_class: row.match_class,
+      confidence: Number(row.confidence) || 0,
+      reasoning: row.reasoning,
+      warnings: Array.isArray(row.warnings) ? row.warnings : [],
+      review_status: row.review_status,
+      reviewer_notes: row.reviewer_notes,
+      reviewed_by: row.reviewed_by,
+      reviewed_at: row.reviewed_at ? new Date(row.reviewed_at).toISOString() : null,
+      selected_rate_ex_gst:
+        row.selected_rate_ex_gst !== undefined && row.selected_rate_ex_gst !== null
+          ? Number(row.selected_rate_ex_gst)
+          : undefined,
+      state_rate_status: row.state_rate_status || undefined,
+    });
+    byGroup.set(row.group_id, list);
+  }
+  return groupsRes.rows.map((r: any) => ({
+    id: r.id,
+    comparison_id: r.comparison_id,
+    canonical_name: r.canonical_name,
+    category: r.category,
+    canonical_unit: r.canonical_unit,
+    attributes: r.attributes || {},
+    status: r.status,
+    group_key: r.group_key,
+    created_at: r.created_at ? new Date(r.created_at).toISOString() : undefined,
+    members: byGroup.get(r.id) || [],
+  }));
+}
+
+export async function getAuditLogsForComparisonFromDb(comparisonId: string): Promise<SorMatchAuditRecord[]> {
+  if (comparisonPersistenceAdapter) {
+    return comparisonPersistenceAdapter.getAuditLogsForComparison(comparisonId);
+  }
+  if (!UUID_REGEX.test(comparisonId)) return [];
+  const db = getDbPool();
+  const res = await db.query(
+    `SELECT id, comparison_id, group_id, member_id, action, actor, old_value, new_value, notes, created_at
+     FROM public.sor_match_audit
+     WHERE comparison_id = $1
+     ORDER BY created_at DESC
+     LIMIT 100`,
+    [comparisonId],
+  );
+  return res.rows;
 }

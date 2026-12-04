@@ -25,6 +25,7 @@ import { buildComparisonDataset } from '../comparisonEngine';
 import { generateVerifiedInsights } from '../insightsEngine';
 import { generateComparisonWorkbookBuffer } from '../excelExporter';
 import {
+  LEGACY_BASELINE_COMPARISON_ID,
   saveFileAndItemsAtomic,
   isPersistentDbRequired,
   saveCanonicalGroup,
@@ -34,28 +35,47 @@ import {
   computeMappingHash,
   logAuditAction,
   getAuditLogs,
+  getAuditLogsForComparisonFromDb,
   addUnitConversion,
   getUnitConversion,
   purgeProjectData,
   loadFilesFromDb,
   loadExtractedItemsFromDb,
+  loadExtractedItemsForFileFromDb,
   loadSkippedRowsFromDb,
+  findFileById,
   findFileByFingerprint,
   setActiveVersionInDb,
+  archiveFileInDb,
+  restoreFileInDb,
+  classifySorFile,
+  annotateSorFiles,
   saveAuthorityMappingToDb,
   loadAuthorityMappingsFromDb,
   getPaginatedItemsFromDb,
   getPaginatedGroupsFromDb,
   getPaginatedFilesFromDb,
   getDashboardMetricsFromDb,
+  createComparisonInDb,
+  listComparisonsFromDb,
+  getComparisonByIdFromDb,
+  updateComparisonInDb,
+  attachFileToComparisonInDb,
+  detachFileFromComparisonInDb,
+  getComparisonFilesFromDb,
+  listHistoricalFilesForReuseFromDb,
+  loadComparisonGroupsFromDb,
 } from '../db';
 import type {
+  ComparisonStatus,
   DashboardMetricSummary,
   GstBasis,
+  HistoricalFileReuseCandidate,
   MatchClass,
   PaginatedResult,
   PaginationParams,
   ReviewStatus,
+  SorComparisonRecord,
   SorFileRecord,
   SorItemRecord,
   SkippedRowRecord,
@@ -64,13 +84,30 @@ import type {
   SorMatchAuditRecord,
 } from '../types';
 
-// In-memory fallback stores when Supabase DB is offline/staging
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// Scoped runtime caches (re-hydrated cleanly from PostgreSQL on cold start; never authoritative)
 const memoryFiles = new Map<string, SorFileRecord>();
 const memoryItems = new Map<string, SorItemRecord[]>();
 const memorySkipped = new Map<string, SkippedRowRecord[]>();
 const memoryFileBuffers = new Map<string, Buffer>();
-const memoryGroups = new Map<string, SorItemGroupRecord>();
-const memoryAuditLogs: SorMatchAuditRecord[] = [];
+const memoryComparisons = new Map<string, SorComparisonRecord>();
+const memoryComparisonFiles = new Map<string, SorFileRecord[]>();
+const memoryGroupsByComparison = new Map<string, Map<string, SorItemGroupRecord>>();
+const memoryAuditLogsByComparison = new Map<string, SorMatchAuditRecord[]>();
+let authoritiesHydrated = false;
+
+export function clearRuntimeCachesForTest(): void {
+  memoryFiles.clear();
+  memoryItems.clear();
+  memorySkipped.clear();
+  memoryFileBuffers.clear();
+  memoryComparisons.clear();
+  memoryComparisonFiles.clear();
+  memoryGroupsByComparison.clear();
+  memoryAuditLogsByComparison.clear();
+  authoritiesHydrated = false;
+}
 
 function paginateArray<T>(items: T[], page: number, pageSize: number): PaginatedResult<T> {
   const safePage = Math.max(1, page);
@@ -92,68 +129,261 @@ function paginateArray<T>(items: T[], page: number, pageSize: number): Paginated
   };
 }
 
-async function ensureHydrated(): Promise<void> {
-  if (memoryFiles.size === 0) {
-    try {
-      const dbFiles = await loadFilesFromDb();
-      for (const f of dbFiles) {
-        memoryFiles.set(f.id, f);
-      }
-      const dbItems = await loadExtractedItemsFromDb();
-      for (const it of dbItems) {
-        const list = memoryItems.get(it.file_id) || [];
-        list.push(it);
-        memoryItems.set(it.file_id, list);
-      }
-      // Load persisted authority mappings from DB
-      const dbAuthorities = await loadAuthorityMappingsFromDb();
-      if (dbAuthorities.length > 0) {
-        loadPersistedAuthorityMappings(dbAuthorities);
-      }
-      await ensureGroupsHydrated();
-    } catch (e) {
-      console.error('Failed to hydrate sor_files and sor_items from DB:', e);
+async function ensureAuthoritiesHydrated(): Promise<void> {
+  if (authoritiesHydrated) return;
+  authoritiesHydrated = true;
+  try {
+    const dbAuthorities = await loadAuthorityMappingsFromDb();
+    if (dbAuthorities.length > 0) {
+      loadPersistedAuthorityMappings(dbAuthorities);
     }
+  } catch (e) {
+    console.warn('Failed to hydrate authority mappings from DB:', e);
   }
 }
 
-async function ensureGroupsHydrated(forceRefresh = false): Promise<void> {
-  if (memoryGroups.size === 0 || forceRefresh) {
-    const allExtractedItems: (SorItemRecord & { filename?: string })[] = [];
-    for (const [fileId, items] of Array.from(memoryItems.entries())) {
-      const file = memoryFiles.get(fileId);
-      if (!file?.state_confirmed || file?.gst_basis === 'unknown' || file?.is_active === false) continue;
-      for (const it of items) {
-        allExtractedItems.push({ ...it, filename: file?.filename });
+async function resolveAndHydrateComparison(comparisonId: string): Promise<SorComparisonRecord | null> {
+  if (!UUID_PATTERN.test(comparisonId)) return null;
+  let comp = memoryComparisons.get(comparisonId) || null;
+  if (!comp) {
+    try {
+      comp = await getComparisonByIdFromDb(comparisonId);
+      if (comp) memoryComparisons.set(comparisonId, comp);
+    } catch {
+      comp = null;
+    }
+  }
+  if (!comp) return null;
+
+  if (!memoryComparisonFiles.has(comparisonId)) {
+    try {
+      const dbCompFiles = await getComparisonFilesFromDb(comparisonId);
+      memoryComparisonFiles.set(comparisonId, dbCompFiles);
+      for (const f of dbCompFiles) {
+        memoryFiles.set(f.id, f);
+      }
+    } catch {
+      memoryComparisonFiles.set(comparisonId, []);
+    }
+  }
+
+  const attachedFiles = memoryComparisonFiles.get(comparisonId) || [];
+  for (const f of attachedFiles) {
+    if (f.is_active !== false && f.status === 'extracted' && !memoryItems.has(f.id)) {
+      try {
+        const items = await loadExtractedItemsForFileFromDb(f.id);
+        memoryItems.set(f.id, items);
+      } catch {
+        // Keep empty on DB failure
       }
     }
-    const { eligible } = filterEligibleItems(allExtractedItems);
-    const { groups: freshGroups } = buildCanonicalGroups(eligible);
-    const approvedMap = await getAllApprovedMappings();
-    const restoredHashes = new Set<string>();
+  }
 
-    memoryGroups.clear();
+  return comp;
+}
 
-    for (const fg of freshGroups) {
-      if (fg.members) {
-        for (const mem of fg.members) {
-          const hash = computeMappingHash(
-            mem.item?.full_description || '',
-            mem.item?.unit_norm || mem.item?.unit || '',
-            mem.state_name,
-          );
-          const approvedMapping = approvedMap.get(hash);
-          if (approvedMapping && !restoredHashes.has(hash)) {
-            restoredHashes.add(hash);
-            mem.review_status = (approvedMapping.approval_status as ReviewStatus) || 'approved';
-            mem.match_class = approvedMapping.match_class as MatchClass;
-            mem.reviewer_notes = `Restored from persistent approved memory (${approvedMapping.canonical_name})`;
+async function ensureComparisonGroupsHydrated(comparisonId: string, forceRefresh = false): Promise<Map<string, SorItemGroupRecord>> {
+  const existingMap = memoryGroupsByComparison.get(comparisonId);
+  if (existingMap && !forceRefresh) {
+    return existingMap;
+  }
+
+  const groupMap = new Map<string, SorItemGroupRecord>();
+  const compFiles = memoryComparisonFiles.get(comparisonId) || [];
+  const extractedItems: (SorItemRecord & { filename?: string })[] = [];
+
+  for (const file of compFiles) {
+    if (
+      file.is_test === true ||
+      file.status !== 'extracted' ||
+      !file.state_confirmed ||
+      file.gst_basis === 'unknown' ||
+      file.is_active === false ||
+      file.comparison_is_active === false
+    ) {
+      continue;
+    }
+    const items = memoryItems.get(file.id) || [];
+    for (const it of items) {
+      extractedItems.push({ ...it, filename: file.filename });
+    }
+  }
+
+  if (extractedItems.length === 0) {
+    memoryGroupsByComparison.set(comparisonId, groupMap);
+    return groupMap;
+  }
+
+  const { eligible } = filterEligibleItems(extractedItems);
+  const { groups: freshGroups } = buildCanonicalGroups(eligible, { comparisonId });
+
+  // Restore decisions/conflict resolutions strictly from this comparison's own persisted groups
+  // NEVER reuse global sor_approved_mappings across separate comparisons
+  let persistedGroups: SorItemGroupRecord[] = [];
+  try {
+    persistedGroups = await loadComparisonGroupsFromDb(comparisonId);
+  } catch {
+    persistedGroups = [];
+  }
+
+  const persistedMemberByItem = new Map<string, SorItemGroupMemberRecord>();
+  const persistedByGroupId = new Map<string, SorItemGroupRecord>();
+  for (const pg of persistedGroups) {
+    persistedByGroupId.set(pg.id, pg);
+    for (const pm of pg.members || []) {
+      if (pm.item_id) persistedMemberByItem.set(pm.item_id, pm);
+    }
+  }
+
+  for (const fg of freshGroups) {
+    const pg = persistedByGroupId.get(fg.id);
+    if (pg?.attributes && Object.keys(pg.attributes).length > 0) {
+      fg.attributes = { ...fg.attributes, ...pg.attributes };
+    }
+    if (fg.members) {
+      for (const mem of fg.members) {
+        const persistedMem =
+          (pg?.members || []).find((pm) => pm.id === mem.id || pm.item_id === mem.item_id) ||
+          (mem.item_id ? persistedMemberByItem.get(mem.item_id) : undefined);
+        if (persistedMem) {
+          mem.review_status = persistedMem.review_status;
+          mem.match_class = persistedMem.match_class;
+          mem.reviewer_notes = persistedMem.reviewer_notes ?? null;
+          mem.reviewed_by = persistedMem.reviewed_by ?? null;
+          mem.reviewed_at = persistedMem.reviewed_at ?? null;
+          if (persistedMem.state_rate_status === 'consolidated' && persistedMem.selected_rate_ex_gst != null) {
+            mem.state_rate_status = 'consolidated';
+            mem.selected_rate_ex_gst = persistedMem.selected_rate_ex_gst;
           }
         }
       }
-      memoryGroups.set(fg.id, fg);
+    }
+    groupMap.set(fg.id, fg);
+  }
+
+  memoryGroupsByComparison.set(comparisonId, groupMap);
+  return groupMap;
+}
+
+function computeGroupMembershipCounts(comparisonId: string, compFiles: SorFileRecord[]): Map<string, number> {
+  const activeByFilename = new Map<string, string[]>();
+  const activeIds = new Set<string>();
+  for (const f of compFiles) {
+    if (f.is_active !== false && f.comparison_is_active !== false && f.is_test !== true && f.status === 'extracted') {
+      activeIds.add(f.id);
+      const arr = activeByFilename.get(f.filename) || [];
+      arr.push(f.id);
+      activeByFilename.set(f.filename, arr);
     }
   }
+
+  const groupMap = memoryGroupsByComparison.get(comparisonId);
+  const membershipCounts = new Map<string, number>();
+  if (!groupMap) return membershipCounts;
+
+  for (const g of Array.from(groupMap.values())) {
+    if (g.status !== 'active') continue;
+    const seenFiles = new Set<string>();
+    for (const m of g.members || []) {
+      const candidateIds = new Set<string>();
+      if (Array.isArray(m.source_file_ids)) {
+        for (const fid of m.source_file_ids) {
+          if (fid) candidateIds.add(fid);
+        }
+      }
+      if (m.file_id) candidateIds.add(m.file_id);
+      if (Array.isArray(m.source_files)) {
+        for (const fn of m.source_files) {
+          for (const matchedId of activeByFilename.get(fn) || []) {
+            candidateIds.add(matchedId);
+          }
+        }
+      }
+      for (const fid of Array.from(candidateIds)) {
+        if (activeIds.has(fid)) {
+          seenFiles.add(fid);
+        }
+      }
+    }
+    for (const fid of Array.from(seenFiles)) {
+      membershipCounts.set(fid, (membershipCounts.get(fid) || 0) + 1);
+    }
+  }
+  return membershipCounts;
+}
+
+function getAnnotatedComparisonFiles(comparisonId: string): SorFileRecord[] {
+  const rawList = (memoryComparisonFiles.get(comparisonId) || []).filter(
+    (f) => f.is_test !== true && f.status !== 'pending_confirmation',
+  );
+  const annotated = annotateSorFiles(rawList);
+  const membershipCounts = computeGroupMembershipCounts(comparisonId, annotated);
+  return annotated.map((f) => {
+    const isActiveInComparison = f.is_active !== false && f.comparison_is_active !== false;
+    return {
+      ...f,
+      comparison_id: comparisonId,
+      is_active: isActiveInComparison,
+      active_items_count: isActiveInComparison ? (memoryItems.get(f.id)?.length ?? f.extracted_items_count ?? 0) : 0,
+      group_membership_count: isActiveInComparison ? (membershipCounts.get(f.id) || 0) : 0,
+    };
+  });
+}
+
+function getAuthenticatedActor(session: any): { name: string; employeeId: string } {
+  const employeeId = String(session?.employee_id || '').trim();
+  const fullName = String(session?.full_name || '').trim();
+  return {
+    name: fullName || employeeId,
+    employeeId,
+  };
+}
+
+function isComparisonReadOnly(comparison: SorComparisonRecord): boolean {
+  return (
+    comparison.is_legacy_baseline ||
+    comparison.status === 'completed' ||
+    comparison.status === 'archived' ||
+    comparison.status === 'historical'
+  );
+}
+
+function extractComparisonIdParam(url: URL, body?: any): { comparisonId?: string; errorResponse?: Response } {
+  const raw = (body?.comparison_id ?? url.searchParams.get('comparison_id') ?? '').toString().trim();
+  if (!raw) {
+    return {
+      errorResponse: NextResponse.json(
+        { error: 'comparison_id is required to access or modify a comparison workspace.', code: 'COMPARISON_ID_REQUIRED' },
+        { status: 400 },
+      ),
+    };
+  }
+  if (!UUID_PATTERN.test(raw)) {
+    return {
+      errorResponse: NextResponse.json(
+        { error: `Invalid comparison_id UUID "${raw}".`, code: 'INVALID_COMPARISON_ID' },
+        { status: 400 },
+      ),
+    };
+  }
+  return { comparisonId: raw };
+}
+
+function hasFileMutationPermission(session: any): boolean {
+  const role = String(session?.role || '').toLowerCase();
+  if (!role) return false;
+  return !['viewer', 'readonly', 'read_only', 'guest'].includes(role);
+}
+
+function isAdminUser(session: any): boolean {
+  const role = String(session?.role || '').toLowerCase();
+  return role === 'administrator' || role === 'admin';
+}
+
+function pushComparisonAuditLog(comparisonId: string, entry: SorMatchAuditRecord): void {
+  const list = memoryAuditLogsByComparison.get(comparisonId) || [];
+  list.unshift({ ...entry, comparison_id: comparisonId });
+  memoryAuditLogsByComparison.set(comparisonId, list);
 }
 
 export async function handleSorComparisonRoute(
@@ -167,13 +397,478 @@ export async function handleSorComparisonRoute(
   // Enforce session authentication identical to rest of the API
   const { session, errorResponse } = await enforceApiAuth(req);
   if (errorResponse) return errorResponse;
+  const actor = getAuthenticatedActor(session);
+  if (!actor.name || !actor.employeeId) {
+    return NextResponse.json(
+      { error: 'Authenticated user identity is required.', code: 'INVALID_USER_IDENTITY' },
+      { status: 401 },
+    );
+  }
 
-  await ensureHydrated();
+  await ensureAuthoritiesHydrated();
 
   try {
-    // 1. Upload & Analyze Workbook
+    // 0. Comparison Workspace Lifecycle & Historical File Reuse (Phase 4.3.9.39.1)
+    if (method === 'GET' && subPath === 'comparisons') {
+      const includeArchived = url.searchParams.get('include_archived') !== 'false';
+      let comparisons: SorComparisonRecord[] = [];
+      try {
+        comparisons = await listComparisonsFromDb(includeArchived);
+      } catch (dbErr) {
+        if (isPersistentDbRequired()) {
+          return NextResponse.json(
+            { error: 'Failed to list comparisons from database.', code: 'DB_LIST_COMPARISONS_FAILED' },
+            { status: 503 },
+          );
+        }
+      }
+      if (!isPersistentDbRequired() && comparisons.length === 0 && memoryComparisons.size > 0) {
+        comparisons = Array.from(memoryComparisons.values()).filter((c) =>
+          includeArchived ? true : c.status !== 'archived',
+        );
+      }
+      for (const c of comparisons) {
+        memoryComparisons.set(c.id, c);
+      }
+      return NextResponse.json({ comparisons });
+    }
+
+    if (method === 'POST' && subPath === 'comparisons') {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can create comparison workspaces.' },
+          { status: 403 },
+        );
+      }
+      const body = await req.json().catch(() => ({}));
+      const rawName = typeof body.name === 'string' ? body.name.trim() : '';
+      const name = rawName || `BOQ/SOR Comparison ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
+      const referenceCode = typeof body.reference_code === 'string' && body.reference_code.trim()
+        ? body.reference_code.trim()
+        : null;
+
+      let created: SorComparisonRecord;
+      try {
+        created = await createComparisonInDb({
+          name,
+          reference_code: referenceCode,
+          status: 'draft',
+          created_by: actor.name,
+          created_by_employee_id: actor.employeeId,
+        });
+      } catch (dbErr: any) {
+        if (isPersistentDbRequired()) {
+          return NextResponse.json(
+            { error: 'Failed to create comparison workspace in database.', code: dbErr?.code || 'DB_CREATE_COMPARISON_FAILED' },
+            { status: 503 },
+          );
+        }
+        created = {
+          id: crypto.randomUUID(),
+          name,
+          reference_code: referenceCode,
+          status: 'draft',
+          is_legacy_baseline: false,
+          is_test: false,
+          created_by: actor.name,
+          created_by_employee_id: actor.employeeId,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          file_count: 0,
+          active_file_count: 0,
+          states_list: [],
+        };
+      }
+
+      memoryComparisons.set(created.id, created);
+      memoryComparisonFiles.set(created.id, []);
+      memoryGroupsByComparison.set(created.id, new Map());
+
+      const auditEntry: SorMatchAuditRecord = {
+        id: crypto.randomUUID(),
+        comparison_id: created.id,
+        action: 'created',
+        actor: actor.name,
+        new_value: { name: created.name, reference_code: created.reference_code, status: created.status },
+        notes: `Created empty comparison workspace "${created.name}"`,
+        created_at: new Date().toISOString(),
+      };
+      pushComparisonAuditLog(created.id, auditEntry);
+      await logAuditAction(auditEntry).catch(() => {});
+
+      return NextResponse.json(
+        {
+          comparison: created,
+          files: [],
+          metrics: {
+            comparison_id: created.id,
+            totalItems: 0,
+            totalGroups: 0,
+            totalStates: 0,
+            statesList: [],
+            totalFiles: 0,
+            activeFilesCount: 0,
+            sampleFilesCount: 0,
+            archivedFilesCount: 0,
+            tier1Count: 0,
+            tier2Count: 0,
+            conflictCount: 0,
+            pendingReviewCount: 0,
+            approvedReviewCount: 0,
+            rejectedReviewCount: 0,
+            stateCounts: {},
+            categoryDistribution: [],
+          },
+        },
+        { status: 201 },
+      );
+    }
+
+    if (method === 'GET' && subPath === 'comparisons/historical-files') {
+      const excludeCompId = (url.searchParams.get('exclude_comparison_id') || url.searchParams.get('comparison_id') || '').trim();
+      if (!excludeCompId || !UUID_PATTERN.test(excludeCompId)) {
+        return NextResponse.json(
+          { error: 'Valid exclude_comparison_id UUID is required.', code: 'COMPARISON_ID_REQUIRED' },
+          { status: 400 },
+        );
+      }
+
+      let candidates: HistoricalFileReuseCandidate[] = [];
+      try {
+        candidates = await listHistoricalFilesForReuseFromDb(excludeCompId);
+      } catch (dbErr: any) {
+        if (isPersistentDbRequired()) {
+          return NextResponse.json(
+            { error: 'Failed to load historical workbooks.', code: dbErr?.code || 'DB_HISTORICAL_FILES_FAILED' },
+            { status: 503 },
+          );
+        }
+      }
+
+      if (!isPersistentDbRequired() && candidates.length === 0) {
+        const currentIds = new Set(
+          (memoryComparisonFiles.get(excludeCompId) || [])
+            .filter((f) => f.is_active !== false && f.comparison_is_active !== false)
+            .map((f) => f.id),
+        );
+        const seenFileIds = new Set<string>();
+        for (const [compId, cFiles] of Array.from(memoryComparisonFiles.entries())) {
+          if (compId === excludeCompId) continue;
+          const comp = memoryComparisons.get(compId);
+          for (const f of cFiles) {
+            if (currentIds.has(f.id) || seenFileIds.has(f.id) || f.status !== 'extracted' || f.is_test === true) continue;
+            seenFileIds.add(f.id);
+            candidates.push({
+              file: classifySorFile(f),
+              source_comparison_id: compId,
+              source_comparison_name: comp?.name || null,
+              source_comparison_status: comp?.status || null,
+              association_type: f.association_type,
+              added_at: f.added_at || f.created_at,
+            });
+          }
+        }
+      }
+
+      return NextResponse.json({ candidates });
+    }
+
+    const compAttachMatch = subPath.match(/^comparisons\/([^/]+)\/attach-file$/);
+    if (method === 'POST' && compAttachMatch) {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can attach workbooks to a comparison.' },
+          { status: 403 },
+        );
+      }
+      const comparisonId = compAttachMatch[1];
+      if (!UUID_PATTERN.test(comparisonId)) {
+        return NextResponse.json({ error: 'Invalid comparison ID', code: 'INVALID_COMPARISON_ID' }, { status: 400 });
+      }
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+      if (isComparisonReadOnly(comparison)) {
+        return NextResponse.json(
+          { error: `Cannot attach files to a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
+
+      const body = await req.json().catch(() => ({}));
+      const fileId = typeof body?.file_id === 'string' ? body.file_id.trim() : '';
+      if (!fileId || !UUID_PATTERN.test(fileId)) {
+        return NextResponse.json({ error: 'Valid file_id UUID is required.' }, { status: 400 });
+      }
+
+      let targetFile = memoryFiles.get(fileId) || null;
+      if (!targetFile) {
+        targetFile = await findFileById(fileId).catch(() => null);
+      }
+      if (!targetFile || targetFile.is_test === true || targetFile.status !== 'extracted') {
+        return NextResponse.json({ error: 'Historical workbook not found or not extracted.' }, { status: 404 });
+      }
+
+      const sourceComparisonId =
+        typeof body?.source_comparison_id === 'string' && UUID_PATTERN.test(body.source_comparison_id)
+          ? body.source_comparison_id
+          : null;
+
+      try {
+        await attachFileToComparisonInDb({
+          comparison_id: comparisonId,
+          file_id: fileId,
+          association_type: 'reused_historical',
+          source_comparison_id: sourceComparisonId,
+          added_by: actor.name,
+          added_by_employee_id: actor.employeeId,
+        });
+      } catch (dbErr: any) {
+        if (isPersistentDbRequired()) {
+          return NextResponse.json(
+            { error: 'Failed to attach historical file to comparison.', code: dbErr?.code || 'DB_ATTACH_FILE_FAILED' },
+            { status: 503 },
+          );
+        }
+      }
+
+      // Hydrate items for attached file (never duplicating sor_files / sor_items rows)
+      memoryFiles.set(fileId, targetFile);
+      if (!memoryItems.has(fileId)) {
+        const items = await loadExtractedItemsForFileFromDb(fileId).catch(() => []);
+        memoryItems.set(fileId, items);
+      }
+
+      const srcComp = sourceComparisonId ? await getComparisonByIdFromDb(sourceComparisonId).catch(() => memoryComparisons.get(sourceComparisonId) || null) : null;
+      const attachedRecord: SorFileRecord = classifySorFile({
+        ...targetFile,
+        is_active: true,
+        comparison_id: comparisonId,
+        comparison_is_active: true,
+        association_type: 'reused_historical',
+        source_comparison_id: sourceComparisonId,
+        source_comparison_name: srcComp?.name || null,
+        added_by: actor.name,
+        added_at: new Date().toISOString(),
+      });
+
+      const currentList = (memoryComparisonFiles.get(comparisonId) || []).filter((f) => f.id !== fileId);
+      currentList.push(attachedRecord);
+      memoryComparisonFiles.set(comparisonId, currentList);
+
+      if (comparison.status === 'draft') {
+        comparison.status = 'active';
+        memoryComparisons.set(comparisonId, comparison);
+      }
+
+      await ensureComparisonGroupsHydrated(comparisonId, true);
+
+      const auditEntry: SorMatchAuditRecord = {
+        id: crypto.randomUUID(),
+        comparison_id: comparisonId,
+        action: 'modified',
+        actor: actor.name,
+        new_value: { attached_file_id: fileId, filename: targetFile.filename, association_type: 'reused_historical', source_comparison_id: sourceComparisonId },
+        notes: `Explicitly reused historical workbook "${targetFile.filename}" without duplicating extraction records`,
+        created_at: new Date().toISOString(),
+      };
+      pushComparisonAuditLog(comparisonId, auditEntry);
+      await logAuditAction(auditEntry).catch(() => {});
+
+      const filesList = getAnnotatedComparisonFiles(comparisonId);
+      return NextResponse.json({
+        success: true,
+        attached_file: filesList.find((f) => f.id === fileId) || attachedRecord,
+        files: filesList,
+      });
+    }
+
+    const compDetachMatch = subPath.match(/^comparisons\/([^/]+)\/detach-file$/);
+    if (method === 'POST' && compDetachMatch) {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can remove workbooks from a comparison.' },
+          { status: 403 },
+        );
+      }
+      const comparisonId = compDetachMatch[1];
+      if (!UUID_PATTERN.test(comparisonId)) {
+        return NextResponse.json({ error: 'Invalid comparison ID', code: 'INVALID_COMPARISON_ID' }, { status: 400 });
+      }
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+      if (isComparisonReadOnly(comparison)) {
+        return NextResponse.json(
+          { error: `Cannot modify files in a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
+
+      const body = await req.json().catch(() => ({}));
+      const fileId = typeof body?.file_id === 'string' ? body.file_id.trim() : '';
+      if (!fileId || !UUID_PATTERN.test(fileId)) {
+        return NextResponse.json({ error: 'Valid file_id UUID is required.' }, { status: 400 });
+      }
+
+      try {
+        await detachFileFromComparisonInDb({
+          comparison_id: comparisonId,
+          file_id: fileId,
+          removed_by: actor.name,
+        });
+      } catch (dbErr: any) {
+        if (isPersistentDbRequired()) {
+          return NextResponse.json(
+            { error: 'Failed to detach file from comparison.', code: dbErr?.code || 'DB_DETACH_FILE_FAILED' },
+            { status: 503 },
+          );
+        }
+      }
+
+      const updated = (memoryComparisonFiles.get(comparisonId) || []).map((f) =>
+        f.id === fileId ? { ...f, is_active: false, comparison_is_active: false } : f,
+      );
+      memoryComparisonFiles.set(comparisonId, updated);
+      await ensureComparisonGroupsHydrated(comparisonId, true);
+
+      const auditEntry: SorMatchAuditRecord = {
+        id: crypto.randomUUID(),
+        comparison_id: comparisonId,
+        action: 'modified',
+        actor: actor.name,
+        old_value: { file_id: fileId, is_active: true },
+        new_value: { file_id: fileId, is_active: false },
+        notes: `Detached workbook ${fileId} from comparison without modifying global library or other comparisons`,
+        created_at: new Date().toISOString(),
+      };
+      pushComparisonAuditLog(comparisonId, auditEntry);
+      await logAuditAction(auditEntry).catch(() => {});
+
+      return NextResponse.json({
+        success: true,
+        files: getAnnotatedComparisonFiles(comparisonId),
+      });
+    }
+
+    const compSingleMatch = subPath.match(/^comparisons\/([^/]+)$/);
+    if (compSingleMatch && (method === 'GET' || method === 'PATCH')) {
+      const comparisonId = compSingleMatch[1];
+      if (!UUID_PATTERN.test(comparisonId)) {
+        return NextResponse.json({ error: 'Invalid comparison ID', code: 'INVALID_COMPARISON_ID' }, { status: 400 });
+      }
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+
+      if (method === 'GET') {
+        await ensureComparisonGroupsHydrated(comparisonId);
+        return NextResponse.json({
+          comparison,
+          files: getAnnotatedComparisonFiles(comparisonId),
+        });
+      }
+
+      // PATCH /comparisons/:id
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can update comparisons.' },
+          { status: 403 },
+        );
+      }
+      if (comparison.is_legacy_baseline) {
+        return NextResponse.json(
+          { error: 'Legacy Historical Baseline comparison is preserved read-only.', code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
+      const body = await req.json().catch(() => ({}));
+      const validStatuses: ComparisonStatus[] = ['draft', 'active', 'completed', 'archived'];
+      if (body.status !== undefined && !validStatuses.includes(body.status)) {
+        return NextResponse.json(
+          { error: `status must be one of: ${validStatuses.join(', ')}` },
+          { status: 400 },
+        );
+      }
+
+      const patch: { name?: string; reference_code?: string | null; status?: ComparisonStatus } = {};
+      if (typeof body.name === 'string' && body.name.trim()) patch.name = body.name.trim();
+      if (body.reference_code !== undefined) {
+        patch.reference_code = typeof body.reference_code === 'string' ? body.reference_code.trim() || null : null;
+      }
+      if (body.status !== undefined) patch.status = body.status;
+
+      let updatedComp: SorComparisonRecord | null = null;
+      try {
+        updatedComp = await updateComparisonInDb(comparisonId, patch);
+      } catch (dbErr: any) {
+        if (isPersistentDbRequired()) {
+          return NextResponse.json(
+            { error: 'Failed to update comparison.', code: dbErr?.code || 'DB_UPDATE_COMPARISON_FAILED' },
+            { status: 503 },
+          );
+        }
+      }
+      if (!updatedComp) {
+        updatedComp = {
+          ...comparison,
+          ...patch,
+          updated_at: new Date().toISOString(),
+          ...(patch.status === 'completed' ? { completed_at: new Date().toISOString() } : {}),
+          ...(patch.status === 'archived' ? { archived_at: new Date().toISOString() } : {}),
+        };
+      }
+      memoryComparisons.set(comparisonId, updatedComp);
+
+      const auditEntry: SorMatchAuditRecord = {
+        id: crypto.randomUUID(),
+        comparison_id: comparisonId,
+        action: 'modified',
+        actor: actor.name,
+        old_value: { name: comparison.name, status: comparison.status, reference_code: comparison.reference_code },
+        new_value: { name: updatedComp.name, status: updatedComp.status, reference_code: updatedComp.reference_code },
+        notes: `Updated comparison metadata/lifecycle`,
+        created_at: new Date().toISOString(),
+      };
+      pushComparisonAuditLog(comparisonId, auditEntry);
+      await logAuditAction(auditEntry).catch(() => {});
+
+      return NextResponse.json({ comparison: updatedComp });
+    }
+
+    // 1. Upload & Analyze Workbook (Strictly Scoped to comparison_id)
     if (method === 'POST' && (subPath === 'upload' || subPath === '')) {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can upload workbooks.' },
+          { status: 403 },
+        );
+      }
       const form = await req.formData();
+      const rawCompId = String(form.get('comparison_id') || url.searchParams.get('comparison_id') || '').trim();
+      if (!rawCompId) {
+        return NextResponse.json(
+          { error: 'comparison_id is required when uploading a workbook.', code: 'COMPARISON_ID_REQUIRED' },
+          { status: 400 },
+        );
+      }
+      if (!UUID_PATTERN.test(rawCompId)) {
+        return NextResponse.json({ error: 'Invalid comparison_id UUID.', code: 'INVALID_COMPARISON_ID' }, { status: 400 });
+      }
+      const comparison = await resolveAndHydrateComparison(rawCompId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+      if (isComparisonReadOnly(comparison)) {
+        return NextResponse.json(
+          { error: `Cannot upload to a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
+
       const file = form.get('file');
       if (!(file instanceof File)) {
         return NextResponse.json({ error: 'Please upload an Excel file (.xlsx or .xls)' }, { status: 400 });
@@ -187,17 +882,61 @@ export async function handleSorComparisonRoute(
         (f) => f.content_fingerprint === fingerprint && f.status !== 'pending_confirmation',
       );
       if (!existingFile) {
-        existingFile = (await findFileByFingerprint(fingerprint)) || undefined;
+        existingFile = (await findFileByFingerprint(fingerprint).catch(() => null)) || undefined;
       }
 
       if (existingFile) {
-        // Return existing file record and alert without re-extracting or creating duplicate records
+        const compFiles = memoryComparisonFiles.get(rawCompId) || [];
+        const matchInCurrentComp = compFiles.find((f) => f.id === existingFile!.id);
+        const annotatedExisting = classifySorFile(existingFile, compFiles);
+        const duplicateScope: 'current_comparison' | 'historical_library' = matchInCurrentComp
+          ? 'current_comparison'
+          : 'historical_library';
+        const isArchivedInCurrent = Boolean(
+          matchInCurrentComp && (matchInCurrentComp.is_active === false || matchInCurrentComp.comparison_is_active === false),
+        );
+
+        let sourceComparisonId: string | null = null;
+        let sourceComparisonName: string | null = null;
+        if (duplicateScope === 'historical_library') {
+          try {
+            const histList = await listHistoricalFilesForReuseFromDb(rawCompId);
+            const hit = histList.find((c) => c.file.id === existingFile!.id);
+            if (hit) {
+              sourceComparisonId = hit.source_comparison_id;
+              sourceComparisonName = hit.source_comparison_name;
+            }
+          } catch {
+            // Non-fatal
+          }
+          if (!sourceComparisonId) {
+            for (const [cid, list] of Array.from(memoryComparisonFiles.entries())) {
+              if (cid !== rawCompId && list.some((f) => f.id === existingFile!.id)) {
+                sourceComparisonId = cid;
+                sourceComparisonName = memoryComparisons.get(cid)?.name || null;
+                break;
+              }
+            }
+          }
+        }
+
         return NextResponse.json({
           is_duplicate: true,
+          duplicate_scope: duplicateScope,
+          comparison_id: rawCompId,
+          is_archived_duplicate: isArchivedInCurrent || (duplicateScope === 'current_comparison' && annotatedExisting.is_active === false),
+          can_attach_existing: duplicateScope === 'historical_library',
+          source_comparison_id: sourceComparisonId,
+          source_comparison_name: sourceComparisonName,
           fingerprint,
-          message: `Identical file content already uploaded as "${existingFile.filename}" on ${new Date(existingFile.created_at).toLocaleDateString()}. Duplicate processing skipped.`,
-          existing_file: existingFile,
-          file: existingFile,
+          message:
+            duplicateScope === 'current_comparison'
+              ? isArchivedInCurrent
+                ? `This workbook is already in this comparison (currently detached/archived): "${annotatedExisting.filename}". Restore it instead of re-uploading.`
+                : `Identical file content "${annotatedExisting.filename}" is already part of this comparison. Duplicate extraction skipped.`
+              : `This file matches existing workbook "${annotatedExisting.filename}"${sourceComparisonName ? ` from "${sourceComparisonName}"` : ''}. Attach it explicitly to this comparison to reuse it without duplicating extraction.`,
+          existing_file: annotatedExisting,
+          file: annotatedExisting,
         });
       }
 
@@ -215,7 +954,6 @@ export async function handleSorComparisonRoute(
       const detectedDiscipline = detectDiscipline(`${file.name} ${allSheetNames}`);
       const defaultTitle = file.name.replace(/\.[^/.]+$/, '');
 
-      // Compute canonical document key using the exact same formula as confirm-and-extract
       const docKey = computeDocumentKey({
         state_name: detection.detected_state,
         authority_code: detection.authority_code,
@@ -225,8 +963,9 @@ export async function handleSorComparisonRoute(
         tender_reference: null,
       });
 
-      // 1B. Check for Candidates for Revision using the exact canonical document key
-      const candidateRevisions = Array.from(memoryFiles.values()).filter(
+      // Only look for revision candidates WITHIN the active comparison so other comparisons stay isolated
+      const compFilesForRevision = memoryComparisonFiles.get(rawCompId) || [];
+      const candidateRevisions = compFilesForRevision.filter(
         (f) => f.document_key === docKey && f.content_fingerprint !== fingerprint && f.status !== 'pending_confirmation',
       );
       const hasCandidateRevision = candidateRevisions.length > 0;
@@ -234,19 +973,20 @@ export async function handleSorComparisonRoute(
       const fileId = crypto.randomUUID();
       const fileRecord: SorFileRecord = {
         id: fileId,
+        comparison_id: rawCompId,
         filename: file.name,
         file_size: file.size,
         storage_path: `sor-uploads/${fileId}-${file.name}`,
         content_fingerprint: fingerprint,
         document_key: docKey,
-        version_number: 1, // Default to 1; becomes v2+ ONLY upon explicit revision confirmation
+        version_number: 1,
         is_active: true,
         is_test: false,
         discipline: detectedDiscipline,
         document_title: defaultTitle,
         tender_reference: null,
         detected_sor_year_raw: yearDetailed.raw_year_text,
-        is_revision: false, // Default to independent document
+        is_revision: false,
         revision_confirmed: false,
         detected_state: detection.detected_state || undefined,
         detection_confidence: detection.confidence,
@@ -269,6 +1009,7 @@ export async function handleSorComparisonRoute(
 
       return NextResponse.json({
         file: fileRecord,
+        comparison_id: rawCompId,
         sheets: sheetScores,
         recommendedSheet,
         detection,
@@ -289,11 +1030,18 @@ export async function handleSorComparisonRoute(
       });
     }
 
-    // 2. Confirm State & Extract Items
+    // 2. Confirm State & Extract Items (Strictly Scoped to comparison_id)
     if (method === 'POST' && subPath === 'confirm-and-extract') {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can confirm and extract workbooks.' },
+          { status: 403 },
+        );
+      }
       const body = await req.json();
       const {
         file_id,
+        comparison_id: bodyCompId,
         state_name,
         authority_code,
         sor_year,
@@ -311,6 +1059,27 @@ export async function handleSorComparisonRoute(
       if (!file_id || !state_name) {
         return NextResponse.json({ error: 'file_id and state_name are required' }, { status: 400 });
       }
+      const originalFileRecord = memoryFiles.get(file_id);
+      const effectiveCompId = String(bodyCompId || originalFileRecord?.comparison_id || url.searchParams.get('comparison_id') || '').trim();
+      if (!effectiveCompId) {
+        return NextResponse.json(
+          { error: 'comparison_id is required to confirm and extract a workbook.', code: 'COMPARISON_ID_REQUIRED' },
+          { status: 400 },
+        );
+      }
+      if (!UUID_PATTERN.test(effectiveCompId)) {
+        return NextResponse.json({ error: 'Invalid comparison_id UUID.', code: 'INVALID_COMPARISON_ID' }, { status: 400 });
+      }
+      const comparison = await resolveAndHydrateComparison(effectiveCompId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+      if (isComparisonReadOnly(comparison)) {
+        return NextResponse.json(
+          { error: `Cannot extract into a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
       if (upload_type === 'revision' && !target_revision_doc_key) {
         return NextResponse.json(
           { error: 'target_revision_doc_key is required when upload_type is "revision".', code: 'REVISION_TARGET_REQUIRED' },
@@ -318,14 +1087,13 @@ export async function handleSorComparisonRoute(
         );
       }
 
-      const originalFileRecord = memoryFiles.get(file_id);
-
       // Idempotent replay guard: if this file_id was already confirmed and persisted, return it without re-persisting or incrementing version
       if (originalFileRecord && originalFileRecord.status === 'extracted' && originalFileRecord.state_confirmed) {
         const committedItems = memoryItems.get(file_id) || [];
         const committedSkipped = memorySkipped.get(file_id) || [];
         return NextResponse.json({
           file: originalFileRecord,
+          comparison_id: effectiveCompId,
           persisted: true,
           already_persisted: true,
           summary: {
@@ -375,7 +1143,6 @@ export async function handleSorComparisonRoute(
           : originalFileRecord.tender_reference || null;
       const isRevision = upload_type === 'revision' && Boolean(target_revision_doc_key);
 
-      // Compute canonical confirmed document key (identical formula to /upload; never auto-revises on title/filename)
       const confirmedDocKey =
         isRevision && target_revision_doc_key
           ? target_revision_doc_key
@@ -388,6 +1155,7 @@ export async function handleSorComparisonRoute(
               tender_reference: confirmedTenderRef,
             });
 
+      // Global physical version lineage checks existing physical files without mutating other comparisons
       const siblingVersions = Array.from(memoryFiles.values()).filter(
         (f) => f.id !== file_id && f.status !== 'pending_confirmation' && f.document_key === confirmedDocKey,
       );
@@ -400,12 +1168,15 @@ export async function handleSorComparisonRoute(
         candidateParentFileId = siblingVersions[0].parent_file_id || siblingVersions[0].id;
       }
 
-      // Never automatically deactivate other documents unless this is an EXPLICIT revision of them
       const shouldSetActive = set_active !== false;
 
-      // Build an isolated candidate record; do NOT mutate originalFileRecord, memoryItems, or memorySkipped before DB commit
       const candidateRecord: SorFileRecord = {
         ...originalFileRecord,
+        comparison_id: effectiveCompId,
+        comparison_is_active: shouldSetActive,
+        association_type: 'uploaded',
+        added_by: actor.name,
+        added_at: new Date().toISOString(),
         state_name,
         state_confirmed: true,
         authority_code: authority_code || originalFileRecord.authority_code,
@@ -428,7 +1199,7 @@ export async function handleSorComparisonRoute(
         is_active: shouldSetActive,
       };
 
-      // Persist to Supabase DB inside a single atomic PostgreSQL transaction
+      // Persist to PostgreSQL inside a single atomic transaction (including sor_comparison_files)
       let dbPersisted = false;
       let committedRecord: SorFileRecord = candidateRecord;
       const requireDb = isPersistentDbRequired();
@@ -438,9 +1209,11 @@ export async function handleSorComparisonRoute(
           isRevision,
           targetRevisionDocKey: isRevision ? target_revision_doc_key : undefined,
           confirmIndependent: Boolean(confirm_independent),
+          comparisonId: effectiveCompId,
+          addedBy: actor.name,
+          addedByEmployeeId: actor.employeeId,
         });
         if (saved && saved.id !== candidateRecord.id) {
-          // A concurrent instance already stored this exact content fingerprint; clear redundant pending session
           memoryFiles.delete(file_id);
           memoryFileBuffers.delete(file_id);
           return NextResponse.json({
@@ -451,7 +1224,6 @@ export async function handleSorComparisonRoute(
             file: saved,
           });
         }
-        // Authoritative committed metadata from DB transaction
         committedRecord = {
           ...candidateRecord,
           document_key: saved.document_key,
@@ -461,7 +1233,6 @@ export async function handleSorComparisonRoute(
         dbPersisted = true;
       } catch (dbErr: any) {
         if (dbErr?.code === 'DOCUMENT_IDENTITY_CONFLICT') {
-          // Pending upload session (memoryFiles + memoryFileBuffers) remains untouched for retry/disambiguation
           return NextResponse.json(
             {
               error: dbErr.message,
@@ -486,7 +1257,6 @@ export async function handleSorComparisonRoute(
         }
 
         const errorRef = crypto.randomUUID();
-        // Sanitize error message: scrub connection strings, passwords, or credentials before logging
         const rawMsg = typeof dbErr?.message === 'string' ? dbErr.message : 'Database operation failed';
         const sanitizedMsg = rawMsg
           .replace(/postgres(?:ql)?:\/\/[^@\s]+@/gi, 'postgresql://***@')
@@ -502,7 +1272,6 @@ export async function handleSorComparisonRoute(
           message: sanitizedMsg,
         });
         if (requireDb) {
-          // Preserve untouched pending file session and workbook buffer so Retry with the same file_id succeeds
           return NextResponse.json(
             {
               error: isConfigError
@@ -514,29 +1283,58 @@ export async function handleSorComparisonRoute(
             { status: 503 },
           );
         } else {
-          // Local development / mock test fallback
           console.warn(`[SOR_DB_PERSIST_WARN] [Correlation: ${errorRef}] Development fallback to in-memory store:`, sanitizedMsg);
         }
       }
 
-      // Only after successful persistence (or non-strict dev fallback): transition session & populate memory stores
-      memoryFiles.set(file_id, committedRecord);
-      memoryItems.set(file_id, extraction.items);
-      memorySkipped.set(file_id, extraction.skippedRows);
-      memoryFileBuffers.delete(file_id);
-      if (isRevision && shouldSetActive) {
-        for (const sib of Array.from(memoryFiles.values())) {
+      // Only after successful persistence: populate comparison-scoped runtime caches
+      // In non-DB fallback mode, ensure same-comparison conflict or cross-comparison series separation
+      if (!dbPersisted && isRevision && shouldSetActive) {
+        const curList = memoryComparisonFiles.get(effectiveCompId) || [];
+        for (const sib of curList) {
           if (sib.id !== file_id && sib.document_key === committedRecord.document_key) {
             sib.is_active = false;
+            sib.comparison_is_active = false;
           }
         }
       }
 
-      // Refresh canonical groups with active files
-      await ensureGroupsHydrated(true);
+      memoryFiles.set(file_id, committedRecord);
+      memoryItems.set(file_id, extraction.items);
+      memorySkipped.set(file_id, extraction.skippedRows);
+      memoryFileBuffers.delete(file_id);
+
+      const compFilesList = (memoryComparisonFiles.get(effectiveCompId) || []).filter((f) => f.id !== file_id);
+      compFilesList.push(committedRecord);
+      memoryComparisonFiles.set(effectiveCompId, compFilesList);
+
+      if (comparison.status === 'draft') {
+        comparison.status = 'active';
+        memoryComparisons.set(effectiveCompId, comparison);
+      }
+
+      await ensureComparisonGroupsHydrated(effectiveCompId, true);
+
+      const auditEntry: SorMatchAuditRecord = {
+        id: crypto.randomUUID(),
+        comparison_id: effectiveCompId,
+        action: 'created',
+        actor: actor.name,
+        new_value: {
+          file_id: committedRecord.id,
+          filename: committedRecord.filename,
+          state_name: committedRecord.state_name,
+          extracted_items: extraction.items.length,
+        },
+        notes: `Confirmed and extracted "${committedRecord.filename}" (${extraction.items.length} items) into comparison`,
+        created_at: new Date().toISOString(),
+      };
+      pushComparisonAuditLog(effectiveCompId, auditEntry);
+      await logAuditAction(auditEntry).catch(() => {});
 
       return NextResponse.json({
         file: committedRecord,
+        comparison_id: effectiveCompId,
         mapping,
         persisted: dbPersisted,
         summary: {
@@ -548,14 +1346,39 @@ export async function handleSorComparisonRoute(
       });
     }
 
-    // 2.5 Set Active File Version
+    // 2.5 Set Active File Version (Scoped to comparison when comparison_id provided)
     if (method === 'POST' && subPath === 'set-active-version') {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can change active versions.' },
+          { status: 403 },
+        );
+      }
       const body = await req.json();
-      const { file_id } = body;
+      const { file_id, comparison_id: rawCompId } = body || {};
       if (!file_id) {
         return NextResponse.json({ error: 'file_id is required' }, { status: 400 });
       }
-      const targetFile = memoryFiles.get(file_id);
+      const targetCompId = rawCompId ? String(rawCompId).trim() : '';
+      if (!targetCompId || !UUID_PATTERN.test(targetCompId)) {
+        return NextResponse.json(
+          { error: 'Valid comparison_id UUID is required.', code: 'COMPARISON_ID_REQUIRED' },
+          { status: 400 },
+        );
+      }
+      const comparison = await resolveAndHydrateComparison(targetCompId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+      if (isComparisonReadOnly(comparison)) {
+        return NextResponse.json(
+          { error: `Cannot modify active versions in a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
+
+      const compFiles = memoryComparisonFiles.get(targetCompId) || [];
+      const targetFile = compFiles.find((f) => f.id === file_id) || memoryFiles.get(file_id);
       if (!targetFile || targetFile.status === 'pending_confirmation') {
         return NextResponse.json({ error: 'File not found' }, { status: 404 });
       }
@@ -570,38 +1393,388 @@ export async function handleSorComparisonRoute(
           tender_reference: targetFile.tender_reference,
         });
 
-      // 1. Await database transaction first - MUST succeed before mutating memory state
+      // Toggle active version strictly within the current comparison without altering other comparisons
       try {
-        await setActiveVersionInDb(targetFile.id, docKey);
+        for (const f of compFiles) {
+          if (f.document_key === docKey && f.id !== file_id && f.is_active !== false) {
+            await detachFileFromComparisonInDb({
+              comparison_id: targetCompId,
+              file_id: f.id,
+              removed_by: actor.name,
+            });
+          }
+        }
+        await attachFileToComparisonInDb({
+          comparison_id: targetCompId,
+          file_id: targetFile.id,
+          association_type: targetFile.association_type || 'uploaded',
+          source_comparison_id: targetFile.source_comparison_id || null,
+          added_by: actor.name,
+          added_by_employee_id: actor.employeeId,
+        });
       } catch (dbErr: any) {
-        console.error('[SOR_DB_ERROR] Failed setActiveVersionInDb:', dbErr);
-        const errMsg = dbErr?.message || 'Database transaction aborted';
-        const isConflict = errMsg.includes('does not belong') || errMsg.includes('not found') || dbErr?.code === '23505';
+        if (isPersistentDbRequired()) {
+          return NextResponse.json(
+            { error: `Version activation failed: ${dbErr?.message || 'DB error'}` },
+            { status: 500 },
+          );
+        }
+      }
+
+      for (const f of compFiles) {
+        if (f.document_key === docKey) {
+          const activeNow = f.id === file_id;
+          f.is_active = activeNow;
+          f.comparison_is_active = activeNow;
+        }
+      }
+
+      await ensureComparisonGroupsHydrated(targetCompId, true);
+
+      return NextResponse.json({
+        success: true,
+        comparison_id: targetCompId,
+        active_file_id: targetFile.id,
+        document_key: docKey,
+        files: getAnnotatedComparisonFiles(targetCompId),
+      });
+    }
+
+    // 2.5A Reversible File Archive (Comparison-local detach when comparison_id provided, or global library archive when scope='library')
+    if (method === 'POST' && subPath === 'files/archive') {
+      if (!hasFileMutationPermission(session)) {
         return NextResponse.json(
-          { error: `Version activation failed: ${errMsg}` },
-          { status: isConflict ? 409 : 500 }
+          { error: 'Forbidden: Only authorized engineers or administrators can archive uploaded workbooks.' },
+          { status: 403 },
         );
       }
 
-      // 2. Database update succeeded: Mutate memory state
-      for (const f of Array.from(memoryFiles.values())) {
-        if (f.document_key === docKey) {
-          f.is_active = f.id === file_id;
+      const body = await req.json();
+      const { file_id, reason, comparison_id: bodyCompId, scope } = body || {};
+      if (!file_id || typeof file_id !== 'string') {
+        return NextResponse.json({ error: 'file_id is required' }, { status: 400 });
+      }
+
+      const requireDb = isPersistentDbRequired();
+      const compId = bodyCompId ? String(bodyCompId).trim() : '';
+
+      if (compId) {
+        if (!UUID_PATTERN.test(compId)) {
+          return NextResponse.json({ error: 'Invalid comparison_id UUID.', code: 'INVALID_COMPARISON_ID' }, { status: 400 });
+        }
+        const comparison = await resolveAndHydrateComparison(compId);
+        if (!comparison) {
+          return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+        }
+        if (isComparisonReadOnly(comparison)) {
+          return NextResponse.json(
+            { error: `Cannot archive files inside a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+            { status: 409 },
+          );
+        }
+
+        const compFiles = memoryComparisonFiles.get(compId) || [];
+        const targetFile = compFiles.find((f) => f.id === file_id);
+        if (!targetFile) {
+          return NextResponse.json({ error: 'File not found in this comparison.' }, { status: 404 });
+        }
+
+        const alreadyArchived = targetFile.is_active === false || targetFile.comparison_is_active === false;
+        try {
+          await detachFileFromComparisonInDb({
+            comparison_id: compId,
+            file_id,
+            removed_by: actor.name,
+          });
+        } catch (dbErr: any) {
+          if (requireDb) {
+            return NextResponse.json(
+              { error: 'Database archive failed safely.', code: dbErr?.code || 'DB_ARCHIVE_FAILED' },
+              { status: 503 },
+            );
+          }
+        }
+
+        memoryComparisonFiles.set(
+          compId,
+          compFiles.map((f) =>
+            f.id === file_id ? { ...f, is_active: false, comparison_is_active: false } : f,
+          ),
+        );
+        await ensureComparisonGroupsHydrated(compId, true);
+
+        const auditEntry: SorMatchAuditRecord = {
+          id: crypto.randomUUID(),
+          comparison_id: compId,
+          action: 'modified',
+          actor: actor.name,
+          old_value: { file_id, is_active: true },
+          new_value: { file_id, is_active: false },
+          notes: reason ? `[FILE_DETACHED] ${reason}` : `[FILE_DETACHED] Removed from comparison`,
+          created_at: new Date().toISOString(),
+        };
+        pushComparisonAuditLog(compId, auditEntry);
+        await logAuditAction(auditEntry).catch(() => {});
+
+        const filesList = getAnnotatedComparisonFiles(compId);
+        const updatedFile = filesList.find((f) => f.id === file_id) || { ...targetFile, is_active: false, comparison_is_active: false };
+        return NextResponse.json({
+          success: true,
+          comparison_id: compId,
+          already_archived: alreadyArchived,
+          archived_file: updatedFile,
+          affected_items_count: memoryItems.get(file_id)?.length ?? targetFile.extracted_items_count ?? 0,
+          remaining_active_files: filesList.filter((f) => f.is_active !== false).length,
+          files: filesList,
+        });
+      }
+
+      if (scope !== 'library') {
+        return NextResponse.json(
+          { error: 'comparison_id is required when archiving a comparison workbook (or specify scope="library").', code: 'COMPARISON_ID_REQUIRED' },
+          { status: 400 },
+        );
+      }
+
+      // Global physical library archive (Phase 4.3.9.38.2 cold-cache PG fallback preserved)
+      let targetFile = memoryFiles.get(file_id);
+      if (!targetFile) {
+        try {
+          targetFile = (await findFileById(file_id)) || undefined;
+        } catch (dbLookupErr: any) {
+          if (requireDb) {
+            return NextResponse.json(
+              {
+                error: 'Database lookup failed while locating file for archive.',
+                code: dbLookupErr?.code || 'DB_LOOKUP_FAILED',
+              },
+              { status: 503 },
+            );
+          }
         }
       }
-      targetFile.is_active = true;
 
-      // 3. Rehydrate canonical groups only after successful activation
-      await ensureGroupsHydrated(true);
+      if (!targetFile || targetFile.is_test === true || targetFile.status === 'pending_confirmation') {
+        return NextResponse.json({ error: 'File not found or not yet extracted' }, { status: 404 });
+      }
 
-      // 4. Return updated file metadata only after successful persistence
+      let affectedItemsCount = memoryItems.get(file_id)?.length ?? targetFile.extracted_items_count ?? 0;
+      let alreadyArchived = targetFile.is_active === false;
+      let committedFile = targetFile;
+
+      try {
+        const resDb = await archiveFileInDb(file_id, actor.name, reason);
+        affectedItemsCount = resDb.affected_items_count;
+        alreadyArchived = resDb.already_archived;
+        committedFile = resDb.archived_file;
+      } catch (dbErr: any) {
+        if (dbErr?.statusCode === 404) {
+          return NextResponse.json({ error: dbErr.message }, { status: 404 });
+        }
+        if (requireDb) {
+          return NextResponse.json(
+            {
+              error: 'Database archive failed safely; file state was not altered.',
+              code: dbErr?.code || 'DB_ARCHIVE_FAILED',
+            },
+            { status: 503 },
+          );
+        }
+      }
+
+      memoryFiles.set(file_id, { ...committedFile, is_active: false });
       return NextResponse.json({
         success: true,
-        active_file_id: targetFile.id,
-        document_key: docKey,
-        files: Array.from(memoryFiles.values()).filter(
-          (f) => f.is_test !== true && f.status !== 'pending_confirmation',
-        ),
+        already_archived: alreadyArchived,
+        archived_file: classifySorFile({ ...committedFile, is_active: false }),
+        affected_items_count: affectedItemsCount,
+      });
+    }
+
+    // 2.5B Restore Archived File (Comparison-local re-attach when comparison_id provided, or library restore when scope='library')
+    if (method === 'POST' && subPath === 'files/restore') {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can restore workbooks.' },
+          { status: 403 },
+        );
+      }
+
+      const body = await req.json();
+      const { file_id, replace_active, comparison_id: bodyCompId, scope } = body || {};
+      if (!file_id || typeof file_id !== 'string') {
+        return NextResponse.json({ error: 'file_id is required' }, { status: 400 });
+      }
+
+      const requireDb = isPersistentDbRequired();
+      const compId = bodyCompId ? String(bodyCompId).trim() : '';
+
+      if (compId) {
+        if (!UUID_PATTERN.test(compId)) {
+          return NextResponse.json({ error: 'Invalid comparison_id UUID.', code: 'INVALID_COMPARISON_ID' }, { status: 400 });
+        }
+        const comparison = await resolveAndHydrateComparison(compId);
+        if (!comparison) {
+          return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+        }
+        if (isComparisonReadOnly(comparison)) {
+          return NextResponse.json(
+            { error: `Cannot restore files inside a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+            { status: 409 },
+          );
+        }
+
+        const compFiles = memoryComparisonFiles.get(compId) || [];
+        const targetFile = compFiles.find((f) => f.id === file_id) || (await findFileById(file_id).catch(() => null));
+        if (!targetFile || targetFile.is_test === true || targetFile.status === 'pending_confirmation') {
+          return NextResponse.json({ error: 'File not found' }, { status: 404 });
+        }
+
+        const activeSibling = targetFile.document_key
+          ? compFiles.find(
+              (f) => f.id !== file_id && f.is_active !== false && f.comparison_is_active !== false && f.document_key === targetFile.document_key,
+            )
+          : undefined;
+        let replacedFileId: string | null = null;
+        if (activeSibling) {
+          if (!replace_active) {
+            return NextResponse.json(
+              {
+                error: `Another active version ("${activeSibling.filename}") exists in this comparison.`,
+                code: 'ACTIVE_VERSION_EXISTS',
+                conflicting_file: activeSibling,
+              },
+              { status: 409 },
+            );
+          }
+          replacedFileId = activeSibling.id;
+          await detachFileFromComparisonInDb({
+            comparison_id: compId,
+            file_id: activeSibling.id,
+            removed_by: actor.name,
+          }).catch(() => {});
+        }
+
+        try {
+          await attachFileToComparisonInDb({
+            comparison_id: compId,
+            file_id,
+            association_type: targetFile.association_type || 'uploaded',
+            source_comparison_id: targetFile.source_comparison_id || null,
+            added_by: actor.name,
+            added_by_employee_id: actor.employeeId,
+          });
+        } catch (dbErr: any) {
+          if (requireDb) {
+            return NextResponse.json(
+              { error: 'Database restore failed safely.', code: dbErr?.code || 'DB_RESTORE_FAILED' },
+              { status: 503 },
+            );
+          }
+        }
+
+        if (!memoryItems.has(file_id)) {
+          const items = await loadExtractedItemsForFileFromDb(file_id).catch(() => []);
+          if (items.length > 0) memoryItems.set(file_id, items);
+        }
+
+        const nextList = compFiles
+          .filter((f) => f.id !== file_id)
+          .map((f) => (f.id === replacedFileId ? { ...f, is_active: false, comparison_is_active: false } : f));
+        nextList.push({ ...targetFile, is_active: true, comparison_is_active: true, comparison_id: compId });
+        memoryComparisonFiles.set(compId, nextList);
+
+        await ensureComparisonGroupsHydrated(compId, true);
+        const filesList = getAnnotatedComparisonFiles(compId);
+        return NextResponse.json({
+          success: true,
+          comparison_id: compId,
+          restored_file: filesList.find((f) => f.id === file_id) || targetFile,
+          replaced_file_id: replacedFileId,
+          files: filesList,
+        });
+      }
+
+      if (scope !== 'library') {
+        return NextResponse.json(
+          { error: 'comparison_id is required when restoring a comparison workbook (or specify scope="library").', code: 'COMPARISON_ID_REQUIRED' },
+          { status: 400 },
+        );
+      }
+
+      let targetFile = memoryFiles.get(file_id);
+      if (!targetFile) {
+        try {
+          targetFile = (await findFileById(file_id)) || undefined;
+        } catch (dbLookupErr: any) {
+          if (requireDb) {
+            return NextResponse.json(
+              {
+                error: 'Database lookup failed while locating file for restore.',
+                code: dbLookupErr?.code || 'DB_LOOKUP_FAILED',
+              },
+              { status: 503 },
+            );
+          }
+        }
+      }
+
+      if (!targetFile || targetFile.is_test === true || targetFile.status === 'pending_confirmation') {
+        return NextResponse.json({ error: 'File not found' }, { status: 404 });
+      }
+
+      let replacedFileId: string | null = null;
+      let committedFile = targetFile;
+
+      try {
+        const resDb = await restoreFileInDb(file_id, actor.name, Boolean(replace_active));
+        replacedFileId = resDb.replaced_file_id;
+        committedFile = resDb.restored_file;
+      } catch (dbErr: any) {
+        if (dbErr?.statusCode === 409) {
+          return NextResponse.json(
+            {
+              error: dbErr.message,
+              code: 'ACTIVE_VERSION_EXISTS',
+              conflicting_file: dbErr.conflictingFile || null,
+            },
+            { status: 409 },
+          );
+        }
+        if (dbErr?.statusCode === 404) {
+          return NextResponse.json({ error: dbErr.message }, { status: 404 });
+        }
+        if (requireDb) {
+          return NextResponse.json(
+            { error: 'Database restore failed safely.', code: dbErr?.code || 'DB_RESTORE_FAILED' },
+            { status: 503 },
+          );
+        }
+      }
+
+      if (replacedFileId) {
+        const prevActive = memoryFiles.get(replacedFileId);
+        if (prevActive) {
+          memoryFiles.set(replacedFileId, { ...prevActive, is_active: false });
+        }
+      }
+
+      memoryFiles.set(file_id, { ...committedFile, is_active: true });
+      if (!memoryItems.has(file_id)) {
+        try {
+          const restoredItems = await loadExtractedItemsForFileFromDb(file_id);
+          if (restoredItems.length > 0) {
+            memoryItems.set(file_id, restoredItems);
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        restored_file: classifySorFile({ ...committedFile, is_active: true }),
+        replaced_file_id: replacedFileId,
       });
     }
 
@@ -660,32 +1833,71 @@ export async function handleSorComparisonRoute(
       });
     }
 
-    // 3. List Files (Supports pagination when requested)
+    // 3. List Files (Strictly Scoped to comparison_id; supports pagination & origin filtering)
     if (method === 'GET' && subPath === 'files') {
+      const compCheck = extractComparisonIdParam(url);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
+
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+
       const isPaginated = url.searchParams.has('page');
       const page = Math.max(1, Number(url.searchParams.get('page')) || 1);
       const pageSize = Math.min(100, Math.max(10, Number(url.searchParams.get('pageSize')) || 25));
       const stateFilter = url.searchParams.get('state') || undefined;
+      const originFilter = (url.searchParams.get('origin') || undefined) as
+        | 'all'
+        | 'uploaded'
+        | 'sample'
+        | 'archived'
+        | undefined;
       const search = url.searchParams.get('search') || undefined;
+
+      await ensureComparisonGroupsHydrated(comparisonId);
+      const comparisonFiles = getAnnotatedComparisonFiles(comparisonId);
 
       if (isPaginated) {
         try {
           const dbFiles = await getPaginatedFilesFromDb({
+            comparisonId,
             page,
             pageSize,
             stateFilter,
             search,
+            originFilter,
           });
-          if (dbFiles && dbFiles.pagination.total > 0) {
-            return NextResponse.json(dbFiles);
+          if (dbFiles) {
+            const annotatedById = new Map(comparisonFiles.map((af) => [af.id, af]));
+            const membershipFallback = computeGroupMembershipCounts(comparisonId, dbFiles.data);
+            dbFiles.data = dbFiles.data.map((df) => {
+              const enriched = annotatedById.get(df.id);
+              const isAct = df.is_active !== false && df.comparison_is_active !== false;
+              return {
+                ...df,
+                is_active: isAct,
+                active_items_count: enriched?.active_items_count ?? (isAct ? df.extracted_items_count : 0),
+                group_membership_count:
+                  enriched?.group_membership_count ??
+                  (isAct ? (membershipFallback.get(df.id) || 0) : 0),
+              };
+            });
+            return NextResponse.json({ ...dbFiles, comparison_id: comparisonId });
           }
-        } catch (dbErr) {
-          // Fallback to in-memory files
+        } catch {
+          // Fallback to hydrated comparison files
         }
 
-        let filtered = Array.from(memoryFiles.values()).filter(
-          (f) => f.is_test !== true && f.status !== 'pending_confirmation',
-        );
+        let filtered = comparisonFiles;
+        if (originFilter === 'sample') {
+          filtered = filtered.filter((f) => f.file_origin === 'sample' && f.is_active !== false);
+        } else if (originFilter === 'uploaded') {
+          filtered = filtered.filter((f) => f.file_origin === 'uploaded' && f.is_active !== false);
+        } else if (originFilter === 'archived') {
+          filtered = filtered.filter((f) => f.is_active === false);
+        }
         if (stateFilter && stateFilter !== 'all') {
           filtered = filtered.filter((f) => f.state_name?.toLowerCase() === stateFilter.toLowerCase());
         }
@@ -698,17 +1910,25 @@ export async function handleSorComparisonRoute(
               (f.authority_code && f.authority_code.toLowerCase().includes(s)),
           );
         }
-        return NextResponse.json(paginateArray(filtered, page, pageSize));
+        return NextResponse.json({ ...paginateArray(filtered, page, pageSize), comparison_id: comparisonId });
       }
       return NextResponse.json({
-        files: Array.from(memoryFiles.values()).filter(
-          (f) => f.is_test !== true && f.status !== 'pending_confirmation',
-        ),
+        comparison_id: comparisonId,
+        files: comparisonFiles,
       });
     }
 
-    // 3A. Server-Side Paginated BOQ Source Items (Phase 4.3)
+    // 3A. Server-Side Paginated BOQ Source Items (Strictly Scoped to comparison_id)
     if (method === 'GET' && subPath === 'items') {
+      const compCheck = extractComparisonIdParam(url);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
+
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+
       const page = Math.max(1, Number(url.searchParams.get('page')) || 1);
       const pageSize = Math.min(100, Math.max(10, Number(url.searchParams.get('pageSize')) || 50));
       const sortBy = url.searchParams.get('sortBy') || 'source_row';
@@ -720,6 +1940,7 @@ export async function handleSorComparisonRoute(
 
       try {
         const dbResult = await getPaginatedItemsFromDb({
+          comparisonId,
           page,
           pageSize,
           sortBy,
@@ -728,20 +1949,18 @@ export async function handleSorComparisonRoute(
           categoryFilter,
           search,
         });
-        if (dbResult && dbResult.pagination.total > 0) {
-          return NextResponse.json(dbResult);
+        if (dbResult && !fileId) {
+          return NextResponse.json({ ...dbResult, comparison_id: comparisonId });
         }
-      } catch (dbErr) {
-        // Fallback to in-memory items
+      } catch {
+        // Fallback to comparison-scoped hydrated items
       }
 
-      // In-memory fallback
       let allItems: SorItemRecord[] = [];
-      for (const [fId, items] of Array.from(memoryItems.entries())) {
-        if (fileId && fId !== fileId) continue;
-        const file = memoryFiles.get(fId);
-        if (file?.is_active === false) continue;
-        allItems.push(...items);
+      const activeCompFiles = getAnnotatedComparisonFiles(comparisonId).filter((f) => f.is_active !== false);
+      for (const file of activeCompFiles) {
+        if (fileId && file.id !== fileId) continue;
+        allItems.push(...(memoryItems.get(file.id) || []));
       }
 
       if (stateFilter && stateFilter !== 'all') {
@@ -775,7 +1994,7 @@ export async function handleSorComparisonRoute(
         return sortOrder === 'desc' ? -cmp : cmp;
       });
 
-      return NextResponse.json(paginateArray(allItems, page, pageSize));
+      return NextResponse.json({ ...paginateArray(allItems, page, pageSize), comparison_id: comparisonId });
     }
 
     // 4. Skipped Rows
@@ -784,7 +2003,11 @@ export async function handleSorComparisonRoute(
       if (!fileId) {
         return NextResponse.json({ error: 'file_id required' }, { status: 400 });
       }
-      const skipped = memorySkipped.get(fileId) || [];
+      let skipped = memorySkipped.get(fileId);
+      if (!skipped) {
+        skipped = await loadSkippedRowsFromDb(fileId).catch(() => []);
+        memorySkipped.set(fileId, skipped);
+      }
       return NextResponse.json({
         file_id: fileId,
         count: skipped.length,
@@ -792,25 +2015,32 @@ export async function handleSorComparisonRoute(
       });
     }
 
-    // 5. State Consolidation Summary
+    // 5. State Consolidation Summary (Strictly Scoped to comparison_id)
     if (method === 'GET' && subPath === 'state-summary') {
+      const compCheck = extractComparisonIdParam(url);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
+
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+
+      const activeFilesList = getAnnotatedComparisonFiles(comparisonId).filter(
+        (f) => f.is_active !== false && f.status === 'extracted',
+      );
       const allExtractedItems: (SorItemRecord & { filename?: string })[] = [];
-      for (const [fileId, items] of Array.from(memoryItems.entries())) {
-        const file = memoryFiles.get(fileId);
-        if (file?.is_active === false) continue;
+      for (const file of activeFilesList) {
+        const items = memoryItems.get(file.id) || [];
         for (const it of items) {
-          allExtractedItems.push({
-            ...it,
-            filename: file?.filename,
-          });
+          allExtractedItems.push({ ...it, filename: file.filename });
         }
       }
 
       const consolidated = consolidateStateItems(allExtractedItems);
 
-      // State groups summary
       const stateGroups = Object.entries(consolidated).map(([state, stateItems]) => {
-        const stateFiles = Array.from(memoryFiles.values()).filter((f) => f.state_name === state);
+        const stateFiles = activeFilesList.filter((f) => f.state_name === state);
         const distinctRateItems = stateItems.filter((i) => i.rates_differ);
         return {
           state_name: state,
@@ -822,13 +2052,23 @@ export async function handleSorComparisonRoute(
       });
 
       return NextResponse.json({
+        comparison_id: comparisonId,
         stateGroups,
         consolidated,
       });
     }
 
-    // 6. Canonical Item Groups (Matching across N states with persisted hash-based memory & pagination)
+    // 6. Canonical Item Groups (Strictly Scoped to comparison_id)
     if (method === 'GET' && subPath === 'groups') {
+      const compCheck = extractComparisonIdParam(url);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
+
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+
       const isPaginated = url.searchParams.has('page');
       const page = Math.max(1, Number(url.searchParams.get('page')) || 1);
       const pageSize = Math.min(100, Math.max(10, Number(url.searchParams.get('pageSize')) || 25));
@@ -837,73 +2077,19 @@ export async function handleSorComparisonRoute(
       const classFilter = url.searchParams.get('match_class') || undefined;
       const conflictsOnly = url.searchParams.get('conflicts_only') === 'true';
 
-      if (isPaginated) {
-        try {
-          const dbGroups = await getPaginatedGroupsFromDb({
-            page,
-            pageSize,
-            categoryFilter,
-            search,
-            classFilter,
-            conflictsOnly,
-          });
-          if (dbGroups && dbGroups.pagination.total > 0) {
-            return NextResponse.json(dbGroups);
-          }
-        } catch (dbErr) {
-          // Fallback to in-memory groups
-        }
-      }
+      const compGroupMap = await ensureComparisonGroupsHydrated(comparisonId);
+      const activeFileIds = new Set(
+        getAnnotatedComparisonFiles(comparisonId)
+          .filter((f) => f.is_active !== false && f.status === 'extracted' && f.state_confirmed && f.gst_basis !== 'unknown')
+          .map((f) => f.id),
+      );
 
-      const allExtractedItems: (SorItemRecord & { filename?: string })[] = [];
-      for (const [fileId, items] of Array.from(memoryItems.entries())) {
-        const file = memoryFiles.get(fileId);
-        // Exclude files with unknown GST basis until confirmed, and exclude inactive/historical versions
-        if (!file?.state_confirmed || file?.gst_basis === 'unknown' || file?.is_active === false) {
-          continue;
-        }
-        for (const it of items) {
-          allExtractedItems.push({
-            ...it,
-            filename: file?.filename,
-          });
-        }
-      }
-
-      const { eligible, exclusions } = filterEligibleItems(allExtractedItems);
-      const { groups: freshGroups, allPairs } = buildCanonicalGroups(eligible);
-
-      // Check persisted approved mappings memory in one single query
-      const approvedMap = await getAllApprovedMappings();
-      const restoredHashes = new Set<string>();
-
-      memoryGroups.clear();
-
-      for (const fg of freshGroups) {
-        if (fg.members) {
-          for (const mem of fg.members) {
-            const hash = computeMappingHash(
-              mem.item?.full_description || '',
-              mem.item?.unit_norm || mem.item?.unit || '',
-              mem.state_name,
-            );
-            const approvedMapping = approvedMap.get(hash);
-            if (approvedMapping && !restoredHashes.has(hash)) {
-              restoredHashes.add(hash);
-              // Previously approved mapping exists for this exact normalized specification!
-              // Rule 1c: Restores onto at most ONE group
-              mem.review_status = (approvedMapping.approval_status as ReviewStatus) || 'approved';
-              mem.match_class = approvedMapping.match_class as MatchClass;
-              mem.reviewer_notes = `Restored from persistent approved memory (${approvedMapping.canonical_name})`;
-            }
-          }
-        }
-
-        memoryGroups.set(fg.id, fg);
-      }
+      const activeGroups = Array.from(compGroupMap.values()).filter(
+        (g) => g.status === 'active' && (g.members || []).some((m) => activeFileIds.has(m.file_id)),
+      );
 
       if (isPaginated) {
-        let groupList = Array.from(memoryGroups.values());
+        let groupList = activeGroups;
         if (categoryFilter && categoryFilter !== 'all') {
           groupList = groupList.filter((g) => g.category?.toLowerCase() === categoryFilter.toLowerCase());
         }
@@ -932,23 +2118,51 @@ export async function handleSorComparisonRoute(
           );
         }
 
-        return NextResponse.json(paginateArray(groupList, page, pageSize));
+        return NextResponse.json({ ...paginateArray(groupList, page, pageSize), comparison_id: comparisonId });
       }
 
+      const activeItemsForExclusions: SorItemRecord[] = [];
+      for (const fId of Array.from(activeFileIds)) {
+        const list = memoryItems.get(fId) || [];
+        activeItemsForExclusions.push(...list);
+      }
+      const { eligible, exclusions } = filterEligibleItems(activeItemsForExclusions);
+
       return NextResponse.json({
-        groups: Array.from(memoryGroups.values()),
-        totalGroups: memoryGroups.size,
+        comparison_id: comparisonId,
+        groups: activeGroups,
+        totalGroups: activeGroups.length,
         eligibleCount: eligible.length,
         exclusions,
-        pairsCount: allPairs.length,
+        pairsCount: activeGroups.reduce((acc, g) => acc + Math.max(0, (g.members?.length || 1) - 1), 0),
       });
     }
 
-    // 7. Review Decision on Group Member (Approve, Reject, Promote to Strong, Mark Conditional)
+    // 7. Review Decision on Group Member (Scoped to comparison_id)
     if (method === 'POST' && subPath === 'groups/decision') {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can submit matching decisions.' },
+          { status: 403 },
+        );
+      }
       const body = await req.json();
-      const { group_id, member_id, action, notes, actor } = body;
+      const compCheck = extractComparisonIdParam(url, body);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
 
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+      if (isComparisonReadOnly(comparison)) {
+        return NextResponse.json(
+          { error: `Cannot modify decisions in a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
+
+      const { group_id, member_id, action, notes } = body;
       if (!group_id || !member_id || !action) {
         return NextResponse.json({ error: 'group_id, member_id, and action are required' }, { status: 400 });
       }
@@ -968,9 +2182,10 @@ export async function handleSorComparisonRoute(
         );
       }
 
-      const group = memoryGroups.get(group_id);
+      const compGroupMap = await ensureComparisonGroupsHydrated(comparisonId);
+      const group = compGroupMap.get(group_id);
       if (!group || !group.members) {
-        return NextResponse.json({ error: `Group "${group_id}" not found` }, { status: 404 });
+        return NextResponse.json({ error: `Group "${group_id}" not found in this comparison` }, { status: 404 });
       }
 
       const member = group.members.find((m) => m.id === member_id);
@@ -991,48 +2206,34 @@ export async function handleSorComparisonRoute(
         }
       }
 
+      member.comparison_id = comparisonId;
+      group.comparison_id = comparisonId;
       member.reviewer_notes = notes || null;
-      member.reviewed_by = actor || 'reviewer';
+      member.reviewed_by = actor.name;
       member.reviewed_at = new Date().toISOString();
 
-      // Audit Log
       const auditEntry: SorMatchAuditRecord = {
-        id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: crypto.randomUUID(),
+        comparison_id: comparisonId,
         group_id,
         member_id,
         action,
-        actor: actor || 'reviewer',
+        actor: actor.name,
         old_value: { review_status: oldStatus, match_class: oldClass },
         new_value: { review_status: member.review_status, match_class: member.match_class },
         notes: notes || null,
         created_at: new Date().toISOString(),
       };
-      memoryAuditLogs.push(auditEntry);
+      pushComparisonAuditLog(comparisonId, auditEntry);
 
-      // Persist decision & audit to DB
       try {
         await saveCanonicalGroup(group);
         await logAuditAction(auditEntry);
-
-        // If approved or promoted, persist mapping hash to memory
-        if (action === 'approved' || action === 'promoted_strong') {
-          await persistApprovedMapping(
-            member.item?.full_description || '',
-            member.item?.unit_norm || member.item?.unit || '',
-            member.state_name,
-            group.id,
-            group.canonical_name,
-            member.match_class,
-            action,
-            actor || 'reviewer',
-          );
-        }
       } catch (dbErr: any) {
         console.error('[SOR_DB_PERSIST_ERROR] Review decision persistence failed:', dbErr);
         if (isPersistentDbRequired()) {
           member.review_status = oldStatus;
           member.match_class = oldClass;
-          memoryAuditLogs.pop();
           return NextResponse.json(
             {
               error: 'Failed to persist review decision to database.',
@@ -1042,21 +2243,41 @@ export async function handleSorComparisonRoute(
             { status: 503 },
           );
         }
-        console.warn('[SOR_DB_PERSIST_WARN] Using memory fallback for review decision:', dbErr);
       }
 
       return NextResponse.json({
         success: true,
+        comparison_id: comparisonId,
         member,
         audit: auditEntry,
       });
     }
 
-    // 8. Resolve State Rate Conflict (User selects applicable rate or keeps variant)
+    // 8. Resolve State Rate Conflict (Scoped to comparison_id)
     if (method === 'POST' && subPath === 'groups/resolve-conflict') {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can resolve rate conflicts.' },
+          { status: 403 },
+        );
+      }
       const body = await req.json();
-      const { group_id, member_id, selected_rate_ex_gst, notes, actor } = body;
+      const compCheck = extractComparisonIdParam(url, body);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
 
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+      if (isComparisonReadOnly(comparison)) {
+        return NextResponse.json(
+          { error: `Cannot resolve conflicts in a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
+
+      const { group_id, member_id, selected_rate_ex_gst, notes } = body;
       if (!group_id || !member_id || selected_rate_ex_gst == null) {
         return NextResponse.json(
           { error: 'group_id, member_id, and selected_rate_ex_gst are required' },
@@ -1064,9 +2285,10 @@ export async function handleSorComparisonRoute(
         );
       }
 
-      const group = memoryGroups.get(group_id);
+      const compGroupMap = await ensureComparisonGroupsHydrated(comparisonId);
+      const group = compGroupMap.get(group_id);
       if (!group || !group.members) {
-        return NextResponse.json({ error: `Group "${group_id}" not found` }, { status: 404 });
+        return NextResponse.json({ error: `Group "${group_id}" not found in this comparison` }, { status: 404 });
       }
 
       const member = group.members.find((m) => m.id === member_id);
@@ -1075,21 +2297,25 @@ export async function handleSorComparisonRoute(
       }
 
       const oldRate = member.selected_rate_ex_gst;
+      const oldStatus = member.state_rate_status;
       member.selected_rate_ex_gst = Number(selected_rate_ex_gst);
       member.state_rate_status = 'consolidated';
+      member.comparison_id = comparisonId;
+      group.comparison_id = comparisonId;
 
       const auditEntry: SorMatchAuditRecord = {
-        id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: crypto.randomUUID(),
+        comparison_id: comparisonId,
         group_id,
         member_id,
         action: 'state_rate_selected',
-        actor: actor || 'reviewer',
+        actor: actor.name,
         old_value: { selected_rate_ex_gst: oldRate, status: 'state_rate_conflict' },
         new_value: { selected_rate_ex_gst: member.selected_rate_ex_gst, status: 'consolidated' },
         notes: notes || 'User resolved state rate conflict by selecting applicable rate',
         created_at: new Date().toISOString(),
       };
-      memoryAuditLogs.push(auditEntry);
+      pushComparisonAuditLog(comparisonId, auditEntry);
 
       try {
         await saveCanonicalGroup(group);
@@ -1098,8 +2324,7 @@ export async function handleSorComparisonRoute(
         console.error('[SOR_DB_PERSIST_ERROR] Conflict resolution persistence failed:', dbErr);
         if (isPersistentDbRequired()) {
           member.selected_rate_ex_gst = oldRate;
-          member.state_rate_status = 'state_rate_conflict';
-          memoryAuditLogs.pop();
+          member.state_rate_status = oldStatus;
           return NextResponse.json(
             {
               error: 'Failed to persist conflict resolution to database.',
@@ -1109,44 +2334,67 @@ export async function handleSorComparisonRoute(
             { status: 503 },
           );
         }
-        console.warn('[SOR_DB_PERSIST_WARN]', dbErr);
       }
 
       return NextResponse.json({
         success: true,
+        comparison_id: comparisonId,
         member,
         audit: auditEntry,
       });
     }
 
-    // 9. Attribute Override
+    // 9. Attribute Override (Scoped to comparison_id)
     if (method === 'POST' && subPath === 'groups/override-attributes') {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can override group attributes.' },
+          { status: 403 },
+        );
+      }
       const body = await req.json();
-      const { group_id, attributes, notes, actor } = body;
+      const compCheck = extractComparisonIdParam(url, body);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
 
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+      if (isComparisonReadOnly(comparison)) {
+        return NextResponse.json(
+          { error: `Cannot override attributes in a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
+
+      const { group_id, attributes, notes } = body;
       if (!group_id || !attributes) {
         return NextResponse.json({ error: 'group_id and attributes are required' }, { status: 400 });
       }
 
-      const group = memoryGroups.get(group_id);
+      const compGroupMap = await ensureComparisonGroupsHydrated(comparisonId);
+      const group = compGroupMap.get(group_id);
       if (!group) {
-        return NextResponse.json({ error: `Group "${group_id}" not found` }, { status: 404 });
+        return NextResponse.json({ error: `Group "${group_id}" not found in this comparison` }, { status: 404 });
       }
 
       const oldAttrs = { ...group.attributes };
       group.attributes = { ...group.attributes, ...attributes };
+      group.comparison_id = comparisonId;
 
       const auditEntry: SorMatchAuditRecord = {
-        id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: crypto.randomUUID(),
+        comparison_id: comparisonId,
         group_id,
         action: 'modified',
-        actor: actor || 'reviewer',
+        actor: actor.name,
         old_value: oldAttrs,
         new_value: group.attributes,
         notes: notes || 'Attribute override by reviewer',
         created_at: new Date().toISOString(),
       };
-      memoryAuditLogs.push(auditEntry);
+      pushComparisonAuditLog(comparisonId, auditEntry);
 
       try {
         await saveCanonicalGroup(group);
@@ -1155,7 +2403,6 @@ export async function handleSorComparisonRoute(
         console.error('[SOR_DB_PERSIST_ERROR] Override attributes persistence failed:', dbErr);
         if (isPersistentDbRequired()) {
           group.attributes = oldAttrs;
-          memoryAuditLogs.pop();
           return NextResponse.json(
             {
               error: 'Failed to persist attribute override to database.',
@@ -1165,35 +2412,58 @@ export async function handleSorComparisonRoute(
             { status: 503 },
           );
         }
-        console.warn('[SOR_DB_PERSIST_WARN]', dbErr);
       }
 
       return NextResponse.json({
         success: true,
+        comparison_id: comparisonId,
         group,
         audit: auditEntry,
       });
     }
 
-    // 10. Merge Groups (Combines source_group_id into target_group_id)
+    // 10. Merge Groups (Scoped to comparison_id)
     if (method === 'POST' && subPath === 'groups/merge') {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can merge groups.' },
+          { status: 403 },
+        );
+      }
       const body = await req.json();
-      const { source_group_id, target_group_id, actor, notes } = body;
+      const compCheck = extractComparisonIdParam(url, body);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
 
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+      if (isComparisonReadOnly(comparison)) {
+        return NextResponse.json(
+          { error: `Cannot merge groups in a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
+
+      const { source_group_id, target_group_id, notes } = body;
       if (!source_group_id || !target_group_id) {
         return NextResponse.json({ error: 'source_group_id and target_group_id are required' }, { status: 400 });
       }
 
-      const srcGroup = memoryGroups.get(source_group_id);
-      const tgtGroup = memoryGroups.get(target_group_id);
+      const compGroupMap = await ensureComparisonGroupsHydrated(comparisonId);
+      const srcGroup = compGroupMap.get(source_group_id);
+      const tgtGroup = compGroupMap.get(target_group_id);
       if (!srcGroup || !tgtGroup) {
-        return NextResponse.json({ error: 'Source or target group not found' }, { status: 404 });
+        return NextResponse.json({ error: 'Source or target group not found in this comparison' }, { status: 404 });
       }
 
-      // Move members
       tgtGroup.members = tgtGroup.members || [];
+      tgtGroup.comparison_id = comparisonId;
+      srcGroup.comparison_id = comparisonId;
       for (const m of srcGroup.members || []) {
         m.group_id = tgtGroup.id;
+        m.comparison_id = comparisonId;
         tgtGroup.members.push(m);
       }
 
@@ -1201,16 +2471,17 @@ export async function handleSorComparisonRoute(
       srcGroup.status = 'merged';
 
       const auditEntry: SorMatchAuditRecord = {
-        id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: crypto.randomUUID(),
+        comparison_id: comparisonId,
         group_id: target_group_id,
         action: 'modified',
-        actor: actor || 'reviewer',
+        actor: actor.name,
         old_value: { merged_from: source_group_id },
         new_value: { status: 'merged_into', target_group: target_group_id },
         notes: notes || `Merged group ${source_group_id} into ${target_group_id}`,
         created_at: new Date().toISOString(),
       };
-      memoryAuditLogs.push(auditEntry);
+      pushComparisonAuditLog(comparisonId, auditEntry);
 
       try {
         await saveCanonicalGroup(tgtGroup);
@@ -1219,7 +2490,6 @@ export async function handleSorComparisonRoute(
       } catch (dbErr: any) {
         console.error('[SOR_DB_PERSIST_ERROR] Merge groups persistence failed:', dbErr);
         if (isPersistentDbRequired()) {
-          memoryAuditLogs.pop();
           return NextResponse.json(
             {
               error: 'Failed to persist group merge to database.',
@@ -1229,28 +2499,49 @@ export async function handleSorComparisonRoute(
             { status: 503 },
           );
         }
-        console.warn('[SOR_DB_PERSIST_WARN]', dbErr);
       }
 
       return NextResponse.json({
         success: true,
+        comparison_id: comparisonId,
         targetGroup: tgtGroup,
         audit: auditEntry,
       });
     }
 
-    // 11. Split Member (Separates member_id from group_id into its own group)
+    // 11. Split Member (Scoped to comparison_id)
     if (method === 'POST' && subPath === 'groups/split') {
+      if (!hasFileMutationPermission(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only authorized engineers or administrators can split groups.' },
+          { status: 403 },
+        );
+      }
       const body = await req.json();
-      const { group_id, member_id, actor, notes } = body;
+      const compCheck = extractComparisonIdParam(url, body);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
 
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+      if (isComparisonReadOnly(comparison)) {
+        return NextResponse.json(
+          { error: `Cannot split groups in a ${comparison.status} comparison.`, code: 'COMPARISON_READ_ONLY' },
+          { status: 409 },
+        );
+      }
+
+      const { group_id, member_id, notes } = body;
       if (!group_id || !member_id) {
         return NextResponse.json({ error: 'group_id and member_id are required' }, { status: 400 });
       }
 
-      const group = memoryGroups.get(group_id);
+      const compGroupMap = await ensureComparisonGroupsHydrated(comparisonId);
+      const group = compGroupMap.get(group_id);
       if (!group || !group.members) {
-        return NextResponse.json({ error: `Group "${group_id}" not found` }, { status: 404 });
+        return NextResponse.json({ error: `Group "${group_id}" not found in this comparison` }, { status: 404 });
       }
 
       const memIndex = group.members.findIndex((m) => m.id === member_id);
@@ -1259,14 +2550,16 @@ export async function handleSorComparisonRoute(
       }
 
       const [member] = group.members.splice(memIndex, 1);
-      const newGroupId = `grp_${Date.now()}_split_${Math.random().toString(36).slice(2, 6)}`;
+      const newGroupId = crypto.randomUUID();
       member.group_id = newGroupId;
+      member.comparison_id = comparisonId;
       member.match_class = 'Strong';
       member.confidence = 100;
       member.review_status = 'approved';
 
       const newGroup: SorItemGroupRecord = {
         id: newGroupId,
+        comparison_id: comparisonId,
         canonical_name: (member.item?.raw_description || member.item?.full_description || 'Split Group Item').slice(0, 80),
         category: member.item?.category || group.category,
         canonical_unit: member.item?.unit_norm || group.canonical_unit,
@@ -1275,20 +2568,21 @@ export async function handleSorComparisonRoute(
         members: [member],
       };
 
-      memoryGroups.set(newGroupId, newGroup);
+      compGroupMap.set(newGroupId, newGroup);
 
       const auditEntry: SorMatchAuditRecord = {
-        id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: crypto.randomUUID(),
+        comparison_id: comparisonId,
         group_id: newGroupId,
         member_id,
         action: 'modified',
-        actor: actor || 'reviewer',
+        actor: actor.name,
         old_value: { split_from_group: group_id },
         new_value: { new_group_id: newGroupId },
         notes: notes || `Split member ${member_id} from group ${group_id} into ${newGroupId}`,
         created_at: new Date().toISOString(),
       };
-      memoryAuditLogs.push(auditEntry);
+      pushComparisonAuditLog(comparisonId, auditEntry);
 
       try {
         await saveCanonicalGroup(group);
@@ -1297,10 +2591,9 @@ export async function handleSorComparisonRoute(
       } catch (dbErr: any) {
         console.error('[SOR_DB_PERSIST_ERROR] Split member persistence failed:', dbErr);
         if (isPersistentDbRequired()) {
-          memoryGroups.delete(newGroupId);
+          compGroupMap.delete(newGroupId);
           group.members.splice(memIndex, 0, member);
           member.group_id = group_id;
-          memoryAuditLogs.pop();
           return NextResponse.json(
             {
               error: 'Failed to persist split member to database.',
@@ -1310,11 +2603,11 @@ export async function handleSorComparisonRoute(
             { status: 503 },
           );
         }
-        console.warn('[SOR_DB_PERSIST_WARN]', dbErr);
       }
 
       return NextResponse.json({
         success: true,
+        comparison_id: comparisonId,
         newGroup,
         remainingGroup: group,
         audit: auditEntry,
@@ -1362,19 +2655,29 @@ export async function handleSorComparisonRoute(
       });
     }
 
-    // 13. Audit Logs (From live DB or fallback)
+    // 13. Audit Logs (Strictly Scoped to comparison_id)
     if (method === 'GET' && subPath === 'audit-logs') {
-      let logs = memoryAuditLogs;
+      const compCheck = extractComparisonIdParam(url);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
+
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+
+      let logs = memoryAuditLogsByComparison.get(comparisonId) || [];
       try {
-        const dbLogs = await getAuditLogs();
+        const dbLogs = await getAuditLogsForComparisonFromDb(comparisonId);
         if (dbLogs && dbLogs.length > 0) {
           logs = dbLogs;
         }
-      } catch (dbErr) {
-        // Fallback to memory
+      } catch {
+        // Fallback to comparison memory logs
       }
 
       return NextResponse.json({
+        comparison_id: comparisonId,
         total: logs.length,
         logs,
       });
@@ -1407,38 +2710,39 @@ export async function handleSorComparisonRoute(
       });
     }
 
-    // 13B. Server-Side Dashboard Metrics Aggregation (Phase 4.3)
+    // 13B. Server-Side Dashboard Metrics Aggregation (Strictly Scoped to comparison_id)
     if (method === 'GET' && subPath === 'dashboard-metrics') {
-      try {
-        const metrics = await getDashboardMetricsFromDb();
-        if (metrics.totalItems > 0 || metrics.totalFiles > 0) {
-          return NextResponse.json(metrics);
-        }
-      } catch (dbErr) {
-        // Fallback to memory calculation
+      const compCheck = extractComparisonIdParam(url);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
+
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
       }
 
-      await ensureGroupsHydrated();
-      const files = Array.from(memoryFiles.values()).filter(
-        (f) => f.is_active !== false && f.status !== 'pending_confirmation' && f.is_test !== true,
+      const compGroupMap = await ensureComparisonGroupsHydrated(comparisonId);
+      const allAnnotated = getAnnotatedComparisonFiles(comparisonId);
+      const files = allAnnotated.filter(
+        (f) => f.is_active !== false && f.status === 'extracted',
       );
-      const groups = Array.from(memoryGroups.values());
+      const sampleFilesCount = files.filter((f) => f.file_origin === 'sample').length;
+      const archivedFilesCount = allAnnotated.filter((f) => f.is_active === false).length;
+      const groups = Array.from(compGroupMap.values());
 
       let totalItems = 0;
       const stateCounts: Record<string, number> = {};
       const catCounts: Record<string, number> = {};
 
-      for (const [fileId, items] of Array.from(memoryItems.entries())) {
-        const file = memoryFiles.get(fileId);
-        if (!file || file.is_active === false || file.status === 'pending_confirmation' || file.is_test === true) continue;
+      for (const file of files) {
+        const items = memoryItems.get(file.id) || [];
         for (const it of items) {
           totalItems++;
           if (it.state_name) {
             stateCounts[it.state_name] = (stateCounts[it.state_name] || 0) + 1;
           }
-          if (it.category) {
-            catCounts[it.category] = (catCounts[it.category] || 0) + 1;
-          }
+          const cat = it.category || 'Other';
+          catCounts[cat] = (catCounts[cat] || 0) + 1;
         }
       }
 
@@ -1453,32 +2757,34 @@ export async function handleSorComparisonRoute(
       let tier2Count = 0;
       let conflictCount = 0;
       let pendingReviewCount = 0;
+      let approvedReviewCount = 0;
+      let rejectedReviewCount = 0;
+      const activeFileIds = new Set(files.map((f) => f.id));
 
       for (const g of groups) {
         if (g.status !== 'active') continue;
-        const mems = (g.members || []).filter((m) => {
-          const f = m.file_id ? memoryFiles.get(m.file_id) : undefined;
-          return f ? f.is_active !== false && f.is_test !== true && f.status !== 'pending_confirmation' : true;
-        });
+        const mems = (g.members || []).filter((m) => activeFileIds.has(m.file_id));
+        if (mems.length === 0) continue;
 
         const proposalStates = new Set(mems.map((m) => m.state_name));
-        if (proposalStates.size >= 2) {
-          if (mems.some((m) => m.review_status === 'pending')) {
-            pendingReviewCount++;
-          }
-          if (mems.some((m) => m.state_rate_status === 'state_rate_conflict')) {
-            conflictCount++;
-          }
+        if (mems.some((m) => m.state_rate_status === 'state_rate_conflict')) {
+          conflictCount++;
+        }
+        if (proposalStates.size >= 2 && mems.some((m) => m.review_status === 'pending')) {
+          pendingReviewCount++;
+        }
+        for (const m of mems) {
+          if (m.review_status === 'approved' || m.review_status === 'promoted_strong') approvedReviewCount++;
+          else if (m.review_status === 'rejected') rejectedReviewCount++;
         }
 
-        // Qualifying states for Tier calculation according to comparisonEngine rules:
-        // Must be approved, no conflict, valid rate > 0, cross-state (>= 2 distinct states), and match_class IN ('Strong', 'Conditional')
+        const fileMap = new Map(files.map((f) => [f.id, f]));
         const approvedMems = mems.filter((m) => {
-          const f = m.file_id ? memoryFiles.get(m.file_id) : undefined;
+          const f = m.file_id ? fileMap.get(m.file_id) : undefined;
           const gstKnown = !f || f.gst_basis !== 'unknown';
           const rate = m.selected_rate_ex_gst ?? m.item?.rate_ex_gst;
           return (
-            m.review_status === 'approved' &&
+            (m.review_status === 'approved' || m.review_status === 'promoted_strong') &&
             m.state_rate_status !== 'state_rate_conflict' &&
             gstKnown &&
             rate != null &&
@@ -1499,25 +2805,25 @@ export async function handleSorComparisonRoute(
       }
 
       const activeGroups = groups.filter(
-        (g) =>
-          g.status === 'active' &&
-          g.is_test !== true &&
-          (g.members || []).some((m) => {
-            const f = m.file_id ? memoryFiles.get(m.file_id) : undefined;
-            return f ? f.is_active !== false && f.is_test !== true && f.status !== 'pending_confirmation' : false;
-          }),
+        (g) => g.status === 'active' && g.is_test !== true && (g.members || []).some((m) => activeFileIds.has(m.file_id)),
       );
 
       const summary: DashboardMetricSummary = {
+        comparison_id: comparisonId,
         totalItems,
         totalGroups: activeGroups.length,
         totalStates: statesList.length,
         statesList,
         totalFiles: files.length,
+        activeFilesCount: files.length,
+        sampleFilesCount,
+        archivedFilesCount,
         tier1Count,
         tier2Count,
         conflictCount,
         pendingReviewCount,
+        approvedReviewCount,
+        rejectedReviewCount,
         stateCounts,
         categoryDistribution,
       };
@@ -1525,47 +2831,120 @@ export async function handleSorComparisonRoute(
       return NextResponse.json(summary);
     }
 
-    // 14. Phase 3 Comparison Dashboard Data
+    // 14. Phase 3 Comparison Dashboard Data (Strictly Scoped to comparison_id)
     if (method === 'GET' && subPath === 'dashboard') {
+      const compCheck = extractComparisonIdParam(url);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
+
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+
       const includeConditional = url.searchParams.get('include_conditional') === 'true';
       const referenceState = url.searchParams.get('reference_state') || undefined;
 
-      await ensureGroupsHydrated();
-      const groups = Array.from(memoryGroups.values());
-      const files = Array.from(memoryFiles.values());
+      const compGroupMap = await ensureComparisonGroupsHydrated(comparisonId);
+      const annotatedFiles = getAnnotatedComparisonFiles(comparisonId).filter(
+        (f) => f.is_active !== false && f.status === 'extracted',
+      );
+      const activeIds = new Set(annotatedFiles.map((f) => f.id));
+      const groups = Array.from(compGroupMap.values()).filter(
+        (g) => g.status === 'active' && (g.members || []).some((m) => activeIds.has(m.file_id)),
+      );
+      const activeItems: SorItemRecord[] = [];
+      for (const fId of Array.from(activeIds)) {
+        activeItems.push(...(memoryItems.get(fId) || []));
+      }
+      const { exclusions } = filterEligibleItems(activeItems);
+      const realExclusions: Record<string, number> = {
+        'Add-on items': exclusions.is_addon,
+        'Percentage-based items': exclusions.is_percentage_based,
+        'Lump-sum packages': exclusions.is_lump_sum,
+        'Missing unit / headings': exclusions.unit_missing + exclusions.zero_rate + exclusions.null_rate,
+      };
 
-      const dataset = buildComparisonDataset(groups, files, {
+      const dataset = buildComparisonDataset(groups, annotatedFiles, {
         includeConditional,
         referenceState,
+        exclusions: realExclusions,
+        activeItems,
       });
 
-      const insights = generateVerifiedInsights(dataset.rows, dataset.categorySummaries);
+      const insights =
+        annotatedFiles.length === 0
+          ? []
+          : generateVerifiedInsights(
+              dataset.rows,
+              dataset.categorySummaries,
+              dataset.sourceAnalytics,
+              dataset.kpis,
+            );
 
       return NextResponse.json({
+        comparison_id: comparisonId,
         ...dataset,
         insights,
       });
     }
 
-    // 15. Phase 3 Excel Export
+    // 15. Phase 3 Excel Export (Strictly Scoped to comparison_id)
     if (method === 'GET' && subPath === 'export/excel') {
+      const compCheck = extractComparisonIdParam(url);
+      if (compCheck.errorResponse) return compCheck.errorResponse;
+      const comparisonId = compCheck.comparisonId!;
+
+      const comparison = await resolveAndHydrateComparison(comparisonId);
+      if (!comparison) {
+        return NextResponse.json({ error: 'Comparison not found.', code: 'COMPARISON_NOT_FOUND' }, { status: 404 });
+      }
+
       const referenceState = url.searchParams.get('reference_state') || undefined;
-      await ensureGroupsHydrated();
-      const groups = Array.from(memoryGroups.values());
-      const files = Array.from(memoryFiles.values());
+      const compGroupMap = await ensureComparisonGroupsHydrated(comparisonId);
+      const annotatedFiles = getAnnotatedComparisonFiles(comparisonId).filter(
+        (f) => f.is_active !== false && f.status === 'extracted',
+      );
+      const activeIds = new Set(annotatedFiles.map((f) => f.id));
+      const groups = Array.from(compGroupMap.values()).filter(
+        (g) => g.status === 'active' && (g.members || []).some((m) => activeIds.has(m.file_id)),
+      );
+      const activeItems: SorItemRecord[] = [];
+      for (const fId of Array.from(activeIds)) {
+        activeItems.push(...(memoryItems.get(fId) || []));
+      }
+      const { exclusions } = filterEligibleItems(activeItems);
+      const realExclusions: Record<string, number> = {
+        'Add-on items': exclusions.is_addon,
+        'Percentage-based items': exclusions.is_percentage_based,
+        'Lump-sum packages': exclusions.is_lump_sum,
+        'Missing unit / headings': exclusions.unit_missing + exclusions.zero_rate + exclusions.null_rate,
+      };
+      const files = annotatedFiles;
 
       const tier1Dataset = buildComparisonDataset(groups, files, {
         includeConditional: false,
         referenceState,
+        exclusions: realExclusions,
+        activeItems,
       });
       const tier2Dataset = buildComparisonDataset(groups, files, {
         includeConditional: true,
         referenceState,
+        exclusions: realExclusions,
+        activeItems,
       });
 
-      const insights = generateVerifiedInsights(tier2Dataset.rows, tier2Dataset.categorySummaries);
+      const insights =
+        files.length === 0
+          ? []
+          : generateVerifiedInsights(
+              tier2Dataset.rows,
+              tier2Dataset.categorySummaries,
+              tier2Dataset.sourceAnalytics,
+              tier2Dataset.kpis,
+            );
 
-      // Build pending and conflicts list
       const pendingAndConflicts: any[] = [];
       for (const g of groups) {
         const mems = g.members || [];
@@ -1585,11 +2964,9 @@ export async function handleSorComparisonRoute(
         }
       }
 
-      // Build real excluded items list (priced items excluded by filter rules)
       const excludedItems: any[] = [];
-      for (const [fileId, items] of Array.from(memoryItems.entries())) {
-        const f = memoryFiles.get(fileId);
-        if (f?.is_active === false) continue;
+      for (const f of files) {
+        const items = memoryItems.get(f.id) || [];
         for (const it of items) {
           let reason: string | null = null;
           if (it.is_addon) reason = 'Add-on item';
@@ -1601,8 +2978,8 @@ export async function handleSorComparisonRoute(
 
           if (reason) {
             excludedItems.push({
-              file_name: f?.filename || 'Uploaded File',
-              sheet_name: it.sheet_name || f?.selected_sheet || 'Sheet1',
+              file_name: f.filename || 'Uploaded File',
+              sheet_name: it.sheet_name || f.selected_sheet || 'Sheet1',
               source_row: it.source_row,
               item_no: it.item_no || '—',
               description: it.full_description,
@@ -1614,28 +2991,16 @@ export async function handleSorComparisonRoute(
         }
       }
 
-      // Build structural skipped rows list
       const skippedRows: any[] = [];
-      if (memorySkipped.size > 0) {
-        for (const [fileId, skipped] of Array.from(memorySkipped.entries())) {
-          const f = memoryFiles.get(fileId);
-          if (f?.is_active === false) continue;
-          for (const sk of skipped) {
-            skippedRows.push({
-              file_name: f?.filename || 'Uploaded File',
-              sheet_name: sk.sheet_name || f?.selected_sheet || 'Sheet1',
-              source_row: sk.source_row,
-              description: (sk.raw_data?.desc as string) || (sk.raw_data?.raw_description as string) || (sk.raw_data as any)?.full_description || 'Non-item structural row',
-              skip_reason: sk.skip_reason || 'Structural non-item row',
-            });
-          }
+      for (const f of files) {
+        let skipped = memorySkipped.get(f.id);
+        if (!skipped) {
+          skipped = await loadSkippedRowsFromDb(f.id).catch(() => []);
         }
-      } else {
-        const dbSkipped = await loadSkippedRowsFromDb();
-        for (const sk of dbSkipped) {
+        for (const sk of skipped) {
           skippedRows.push({
-            file_name: sk.filename || 'Uploaded File',
-            sheet_name: sk.sheet_name || 'Sheet1',
+            file_name: f.filename || 'Uploaded File',
+            sheet_name: sk.sheet_name || f.selected_sheet || 'Sheet1',
             source_row: sk.source_row,
             description: (sk.raw_data?.desc as string) || (sk.raw_data?.raw_description as string) || (sk.raw_data as any)?.full_description || 'Non-item structural row',
             skip_reason: sk.skip_reason || 'Structural non-item row',
@@ -1643,8 +3008,7 @@ export async function handleSorComparisonRoute(
         }
       }
 
-      // Build Single-State Unmatched Items across ALL uploaded states
-      const crossStateRowKeys = new Set<string>(); // file_id + '_' + source_row
+      const crossStateRowKeys = new Set<string>();
       const crossStateItemIds = new Set<string>();
 
       for (const g of groups) {
@@ -1666,16 +3030,16 @@ export async function handleSorComparisonRoute(
       }
 
       const activeConfirmedStates = new Set(
-        Array.from(memoryFiles.values())
+        files
           .filter((f) => f.state_confirmed && f.state_name)
           .map((f) => f.state_name!)
       );
       const multiStateAvailable = activeConfirmedStates.size >= 2;
 
       const unmatchedRows: any[] = [];
-      for (const [fileId, items] of Array.from(memoryItems.entries())) {
-        const f = memoryFiles.get(fileId);
-        if (!f?.state_confirmed || !f?.state_name || f?.is_active === false) continue;
+      for (const f of files) {
+        if (!f.state_confirmed || !f.state_name || f.is_active === false) continue;
+        const items = memoryItems.get(f.id) || [];
 
         for (const it of items) {
           if (
@@ -1688,16 +3052,16 @@ export async function handleSorComparisonRoute(
             it.flag_notes?.includes('unit_missing') ||
             it.flag_notes?.includes('zero_rate')
           ) {
-            continue; // Handled in exclusions
+            continue;
           }
 
-          const rowKey = `${fileId}_${it.source_row}`;
+          const rowKey = `${f.id}_${it.source_row}`;
           const isCrossStateMatched = (it.id && crossStateItemIds.has(it.id)) || crossStateRowKeys.has(rowKey);
 
           if (!isCrossStateMatched) {
             const reason = multiStateAvailable
-              ? 'No comparable canonical item found across other uploaded state schedules'
-              : 'Single-state schedule uploaded; no second state available for comparison';
+              ? 'No comparable canonical item found across other active state schedules in this comparison'
+              : 'Single-state schedule in this comparison; add a second state workbook to compare';
 
             unmatchedRows.push({
               source_state: f.state_name,
@@ -1741,13 +3105,19 @@ export async function handleSorComparisonRoute(
         status: 200,
         headers: {
           'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-          'Content-Disposition': 'attachment; filename="State_SOR_Comparison_Report.xlsx"',
+          'Content-Disposition': `attachment; filename="State_SOR_Comparison_${comparison.reference_code || comparisonId.slice(0, 8)}.xlsx"`,
         },
       });
     }
 
-    // 16. Admin Data Purge (Cleans live DB and in-memory caches)
+    // 16. Admin Data Purge (Admin role required)
     if (method === 'POST' && subPath === 'admin/purge') {
+      if (!isAdminUser(session)) {
+        return NextResponse.json(
+          { error: 'Forbidden: Only administrators may run purge operations.' },
+          { status: 403 },
+        );
+      }
       const body = await req.json().catch(() => ({}));
       const testOnly = !!body.testOnly;
       const includeApprovedMappings = !!body.includeApprovedMappings;
@@ -1759,12 +3129,7 @@ export async function handleSorComparisonRoute(
       }
 
       if (!testOnly) {
-        memoryFiles.clear();
-        memoryItems.clear();
-        memorySkipped.clear();
-        memoryFileBuffers.clear();
-        memoryGroups.clear();
-        memoryAuditLogs.length = 0;
+        clearRuntimeCachesForTest();
       }
 
       return NextResponse.json({

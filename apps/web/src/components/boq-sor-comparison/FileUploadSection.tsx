@@ -17,14 +17,18 @@ import {
   Copy,
   Layers,
   X,
+  Archive,
+  RotateCcw,
 } from 'lucide-react';
-import type { DocumentDiscipline, GstBasis, SheetScoreResult, SorFileRecord } from '@/lib/boq-sor-comparison/types';
+import type { DocumentDiscipline, GstBasis, HistoricalFileReuseCandidate, SheetScoreResult, SorFileRecord } from '@/lib/boq-sor-comparison/types';
 import {
   ALL_INDIAN_STATES_AND_UTS,
   getAuthoritiesByState,
 } from '@/lib/boq-sor-comparison/stateAuthorityRegistry';
 
 interface FileUploadSectionProps {
+  comparisonId: string;
+  isReadOnly?: boolean;
   files: SorFileRecord[];
   onUploadFile: (
     file: File,
@@ -33,6 +37,11 @@ interface FileUploadSectionProps {
         file: SorFileRecord;
         sheets: SheetScoreResult[];
         is_duplicate?: boolean;
+        duplicate_scope?: 'current_comparison' | 'historical_library';
+        can_attach_existing?: boolean;
+        source_comparison_id?: string | null;
+        source_comparison_name?: string | null;
+        is_archived_duplicate?: boolean;
         message?: string;
         candidate_revisions?: any[];
       }
@@ -53,16 +62,24 @@ interface FileUploadSectionProps {
     selected_sheet: string;
     set_active?: boolean;
   }) => Promise<void>;
+  onAttachHistoricalFile?: (fileId: string, sourceComparisonId?: string | null) => Promise<void>;
   onSetActiveVersion?: (file_id: string) => Promise<void>;
+  onArchiveFile?: (file_id: string, reason?: string) => Promise<void>;
+  onRestoreFile?: (file_id: string, replace_active?: boolean) => Promise<void>;
   onViewSkipped: (file: SorFileRecord) => void;
   isLoading: boolean;
 }
 
 export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
+  comparisonId,
+  isReadOnly = false,
   files,
   onUploadFile,
   onConfirmFile,
+  onAttachHistoricalFile,
   onSetActiveVersion,
+  onArchiveFile,
+  onRestoreFile,
   onViewSkipped,
   isLoading,
 }) => {
@@ -71,7 +88,23 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
     message: string;
     filename: string;
     fingerprint?: string;
+    duplicateScope?: 'current_comparison' | 'historical_library';
+    canAttachExisting?: boolean;
+    sourceComparisonId?: string | null;
+    sourceComparisonName?: string | null;
+    isArchivedDuplicate?: boolean;
+    existingFileId?: string;
   } | null>(null);
+  const [showHistoricalModal, setShowHistoricalModal] = useState(false);
+  const [historicalCandidates, setHistoricalCandidates] = useState<HistoricalFileReuseCandidate[]>([]);
+  const [isLoadingHistorical, setIsLoadingHistorical] = useState(false);
+  const [attachingFileId, setAttachingFileId] = useState<string | null>(null);
+  const [originFilter, setOriginFilter] = useState<'all' | 'uploaded' | 'sample' | 'archived'>('all');
+  const [fileToArchive, setFileToArchive] = useState<SorFileRecord | null>(null);
+  const [archiveReason, setArchiveReason] = useState('');
+  const [isArchiving, setIsArchiving] = useState(false);
+  const [fileActionError, setFileActionError] = useState<string | null>(null);
+  const [restoringFileId, setRestoringFileId] = useState<string | null>(null);
 
   const [extractError, setExtractError] = useState<string | null>(null);
   const [identityConflict, setIdentityConflict] = useState<{
@@ -122,33 +155,83 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
   const [serverTotalPages, setServerTotalPages] = useState<number | null>(null);
   const [isFilesLoading, setIsFilesLoading] = useState<boolean>(false);
 
-  const fetchPaginatedFiles = React.useCallback(async (page: number, pageSize: number) => {
-    setIsFilesLoading(true);
-    try {
-      const res = await fetch(`/api/v1/sor-comparison/files?page=${page}&pageSize=${pageSize}`);
-      if (res.ok) {
-        const json = await res.json();
-        if (json && Array.isArray(json.data) && json.pagination) {
-          setServerFiles(json.data);
-          setServerTotal(json.pagination.total);
-          setServerTotalPages(json.pagination.totalPages);
-          return;
-        }
+  const fetchPaginatedFiles = React.useCallback(
+    async (page: number, pageSize: number, origin: 'all' | 'uploaded' | 'sample' | 'archived' = 'all') => {
+      if (!comparisonId) {
+        setServerFiles([]);
+        setServerTotal(0);
+        setServerTotalPages(1);
+        return;
       }
-    } catch (err) {
-      console.warn('Failed to fetch paginated files from server, using fallback:', err);
-    } finally {
-      setIsFilesLoading(false);
-    }
-  }, []);
+      setIsFilesLoading(true);
+      try {
+        const originParam = origin !== 'all' ? `&origin=${origin}` : '';
+        const res = await fetch(
+          `/api/v1/sor-comparison/files?comparison_id=${encodeURIComponent(comparisonId)}&page=${page}&pageSize=${pageSize}${originParam}`,
+        );
+        if (res.ok) {
+          const json = await res.json();
+          if (json && Array.isArray(json.data) && json.pagination) {
+            setServerFiles(json.data);
+            setServerTotal(json.pagination.total);
+            setServerTotalPages(json.pagination.totalPages);
+            return;
+          }
+        }
+      } catch (err) {
+        console.warn('Failed to fetch paginated files from server, using fallback:', err);
+      } finally {
+        setIsFilesLoading(false);
+      }
+    },
+    [comparisonId],
+  );
 
   React.useEffect(() => {
-    fetchPaginatedFiles(filesPage, filesPageSize);
-  }, [fetchPaginatedFiles, filesPage, filesPageSize, files]);
+    setFilesPage(1);
+    setDuplicateNotice(null);
+  }, [comparisonId]);
 
-  const totalFiles = serverTotal !== null ? serverTotal : files.length;
+  React.useEffect(() => {
+    fetchPaginatedFiles(filesPage, filesPageSize, originFilter);
+  }, [fetchPaginatedFiles, filesPage, filesPageSize, originFilter, files]);
+
+  const loadHistoricalCandidates = async () => {
+    if (!comparisonId) return;
+    setShowHistoricalModal(true);
+    setIsLoadingHistorical(true);
+    try {
+      const res = await fetch(
+        `/api/v1/sor-comparison/comparisons/historical-files?exclude_comparison_id=${encodeURIComponent(comparisonId)}`,
+      );
+      if (res.ok) {
+        const json = await res.json();
+        setHistoricalCandidates(Array.isArray(json.candidates) ? json.candidates : []);
+      }
+    } catch (err) {
+      console.warn('Failed to load historical workbooks:', err);
+    } finally {
+      setIsLoadingHistorical(false);
+    }
+  };
+
+  const uploadedCount = files.filter((f) => f.file_origin !== 'sample' && f.is_active !== false).length;
+  const sampleCount = files.filter((f) => f.file_origin === 'sample' && f.is_active !== false).length;
+  const archivedCount = files.filter((f) => f.is_active === false).length;
+
+  const filteredLocalFiles = useMemo(() => {
+    if (originFilter === 'uploaded') return files.filter((f) => f.file_origin !== 'sample' && f.is_active !== false);
+    if (originFilter === 'sample') return files.filter((f) => f.file_origin === 'sample' && f.is_active !== false);
+    if (originFilter === 'archived') return files.filter((f) => f.is_active === false);
+    return files;
+  }, [files, originFilter]);
+
+  const totalFiles = serverTotal !== null ? serverTotal : filteredLocalFiles.length;
   const filesTotalPages = serverTotalPages !== null ? serverTotalPages : Math.max(1, Math.ceil(totalFiles / filesPageSize));
-  const displayedFiles = serverFiles !== null ? serverFiles : files.slice((filesPage - 1) * filesPageSize, filesPage * filesPageSize);
+  const displayedFiles =
+    serverFiles !== null
+      ? serverFiles
+      : filteredLocalFiles.slice((filesPage - 1) * filesPageSize, filesPage * filesPageSize);
   const [confirmedGst, setConfirmedGst] = useState<GstBasis>('unknown');
   const [selectedSheet, setSelectedSheet] = useState('');
   const [setActiveOnConfirm, setSetActiveOnConfirm] = useState(true);
@@ -174,6 +257,12 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
         message: res.message || 'Identical file content already uploaded. Duplicate extraction skipped.',
         filename: res.file.filename,
         fingerprint: res.file.content_fingerprint,
+        duplicateScope: res.duplicate_scope,
+        canAttachExisting: Boolean(res.can_attach_existing),
+        sourceComparisonId: res.source_comparison_id || null,
+        sourceComparisonName: res.source_comparison_name || null,
+        isArchivedDuplicate: Boolean(res.is_archived_duplicate),
+        existingFileId: res.file.id,
       });
       return;
     }
@@ -260,12 +349,69 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
           <div className="flex items-start space-x-2.5">
             <AlertCircle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
             <div>
-              <p className="font-bold">Duplicate Upload Prevented</p>
+              <p className="font-bold">
+                {duplicateNotice.isArchivedDuplicate ? 'Archived Workbook Detected' : 'Duplicate Upload Prevented'}
+              </p>
               <p className="mt-0.5">{duplicateNotice.message}</p>
               {duplicateNotice.fingerprint && (
                 <p className="font-mono text-[10px] text-amber-700 dark:text-amber-300 mt-1">
                   SHA-256: {duplicateNotice.fingerprint}
                 </p>
+              )}
+              {duplicateNotice.canAttachExisting && duplicateNotice.existingFileId && onAttachHistoricalFile && !isReadOnly && (
+                <button
+                  type="button"
+                  disabled={attachingFileId === duplicateNotice.existingFileId}
+                  onClick={async () => {
+                    if (!duplicateNotice.existingFileId) return;
+                    setAttachingFileId(duplicateNotice.existingFileId);
+                    setFileActionError(null);
+                    try {
+                      await onAttachHistoricalFile(
+                        duplicateNotice.existingFileId,
+                        duplicateNotice.sourceComparisonId,
+                      );
+                      setDuplicateNotice(null);
+                      await fetchPaginatedFiles(filesPage, filesPageSize, originFilter);
+                    } catch (err: any) {
+                      setFileActionError(err?.message || 'Failed to reuse workbook in comparison');
+                    } finally {
+                      setAttachingFileId(null);
+                    }
+                  }}
+                  className="mt-2 mr-2 inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold shadow-sm"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>
+                    {attachingFileId === duplicateNotice.existingFileId
+                      ? 'Attaching...'
+                      : 'Attach Historical File to This Comparison'}
+                  </span>
+                </button>
+              )}
+              {duplicateNotice.isArchivedDuplicate && duplicateNotice.existingFileId && onRestoreFile && !isReadOnly && (
+                <button
+                  type="button"
+                  disabled={restoringFileId === duplicateNotice.existingFileId}
+                  onClick={async () => {
+                    if (!duplicateNotice.existingFileId) return;
+                    setRestoringFileId(duplicateNotice.existingFileId);
+                    setFileActionError(null);
+                    try {
+                      await onRestoreFile(duplicateNotice.existingFileId);
+                      setDuplicateNotice(null);
+                      await fetchPaginatedFiles(filesPage, filesPageSize, originFilter);
+                    } catch (err: any) {
+                      setFileActionError(err?.message || 'Failed to restore archived file');
+                    } finally {
+                      setRestoringFileId(null);
+                    }
+                  }}
+                  className="mt-2 inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shadow-sm"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Restore Archived File</span>
+                </button>
               )}
             </div>
           </div>
@@ -278,95 +424,246 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
         </div>
       )}
 
-      {/* Upload Drop Zone */}
-      <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setIsDragging(true);
-        }}
-        onDragLeave={() => setIsDragging(false)}
-        onDrop={handleFileDrop}
-        onClick={() => fileInputRef.current?.click()}
-        className={`border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer transition-all duration-200 ${
-          isDragging
-            ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/20'
-            : 'border-slate-300 dark:border-slate-700 hover:border-indigo-400 dark:hover:border-indigo-600 bg-slate-50/50 dark:bg-slate-900/40'
-        }`}
-      >
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept=".xlsx,.xls"
-          onChange={handleFileSelect}
-          className="hidden"
-        />
-
-        <div className="flex flex-col items-center justify-center space-y-3">
-          <div className="w-14 h-14 rounded-2xl bg-white dark:bg-slate-800 shadow-sm flex items-center justify-center text-indigo-600 dark:text-indigo-400 border border-slate-200 dark:border-slate-700">
-            {isLoading ? <Loader2 className="w-7 h-7 animate-spin" /> : <Upload className="w-7 h-7" />}
+      {fileActionError && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-center justify-between text-rose-800 dark:text-rose-200 text-xs">
+          <div className="flex items-center space-x-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>{fileActionError}</span>
           </div>
-          <div>
-            <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-              Click to select or drag & drop Government BOQ / SOR Excel file (.xlsx, .xls)
-            </p>
-            <p className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">
-              Features binary SHA-256 fingerprinting, automatic revision versioning, and multi-state department detection.
-            </p>
-          </div>
+          <button onClick={() => setFileActionError(null)} className="p-1 hover:text-rose-950">
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
-      </div>
+      )}
 
-      {/* Uploaded Files Table */}
-      {totalFiles > 0 && (
-        <div className="border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden bg-white dark:bg-[#0b1426] shadow-sm">
-          <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      {/* Upload Drop Zone & Historical Reuse Controls */}
+      <div className="space-y-3">
+        <div
+          onDragOver={(e) => {
+            if (isReadOnly) return;
+            e.preventDefault();
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={(e) => {
+            if (isReadOnly) {
+              e.preventDefault();
+              return;
+            }
+            handleFileDrop(e);
+          }}
+          onClick={() => {
+            if (!isReadOnly) fileInputRef.current?.click();
+          }}
+          className={`border-2 border-dashed rounded-2xl p-8 text-center transition-all duration-200 ${
+            isReadOnly
+              ? 'border-slate-200 dark:border-slate-800 bg-slate-100/60 dark:bg-slate-900/20 opacity-60 cursor-not-allowed'
+              : isDragging
+                ? 'border-indigo-500 bg-indigo-50/50 dark:bg-indigo-950/20 cursor-pointer'
+                : 'border-slate-300 dark:border-slate-700 hover:border-indigo-400 dark:hover:border-indigo-600 bg-slate-50/50 dark:bg-slate-900/40 cursor-pointer'
+          }`}
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".xlsx,.xls"
+            disabled={isReadOnly}
+            onChange={handleFileSelect}
+            className="hidden"
+          />
+
+          <div className="flex flex-col items-center justify-center space-y-3">
+            <div className="w-14 h-14 rounded-2xl bg-white dark:bg-slate-800 shadow-sm flex items-center justify-center text-indigo-600 dark:text-indigo-400 border border-slate-200 dark:border-slate-700">
+              {isLoading ? <Loader2 className="w-7 h-7 animate-spin" /> : <Upload className="w-7 h-7" />}
+            </div>
             <div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center space-x-2">
-                <FileSpreadsheet className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                <span>Uploaded State BOQ Files ({totalFiles})</span>
-              </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Every version is preserved with its binary SHA-256 fingerprint and source provenance.
+              <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                {isReadOnly
+                  ? 'Workspace is read-only. Reopen it or create a New Comparison to upload workbooks.'
+                  : 'Click to select or drag & drop Government BOQ / SOR Excel file (.xlsx, .xls)'}
+              </p>
+              <p className="text-xs text-slate-400 dark:text-slate-500 mt-0.5">
+                Features binary SHA-256 fingerprinting, comparison-isolated extraction, and multi-state department detection.
               </p>
             </div>
-            {totalFiles > 10 && (
-              <div className="flex items-center space-x-3 text-xs text-slate-600 dark:text-slate-400">
-                <div className="flex items-center space-x-1">
-                  <span>Page size:</span>
-                  <select
-                    value={filesPageSize}
-                    onChange={(e) => {
-                      setFilesPageSize(Number(e.target.value));
-                      setFilesPage(1);
-                    }}
-                    className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
-                  >
-                    <option value={10}>10</option>
-                    <option value={25}>25</option>
-                    <option value={50}>50</option>
-                  </select>
-                </div>
-                <div className="flex items-center space-x-1">
-                  <button
-                    onClick={() => setFilesPage((p) => Math.max(1, p - 1))}
-                    disabled={filesPage <= 1}
-                    className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-40"
-                  >
-                    Prev
-                  </button>
-                  <span className="font-semibold text-slate-800 dark:text-slate-200">
-                    {filesPage} / {filesTotalPages}
-                  </span>
-                  <button
-                    onClick={() => setFilesPage((p) => Math.min(filesTotalPages, p + 1))}
-                    disabled={filesPage >= filesTotalPages}
-                    className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-40"
-                  >
-                    Next
-                  </button>
-                </div>
+          </div>
+        </div>
+
+        {onAttachHistoricalFile && !isReadOnly && (
+          <div className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-indigo-50/50 dark:bg-indigo-950/20 border border-indigo-200/70 dark:border-indigo-900/50 text-xs">
+            <span className="text-slate-600 dark:text-slate-300">
+              Need an already-uploaded historical SOR workbook? Historical files stay isolated unless you explicitly select one.
+            </span>
+            <button
+              type="button"
+              onClick={loadHistoricalCandidates}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-indigo-200 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 font-semibold hover:bg-indigo-50 cursor-pointer shrink-0 ml-3"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Reuse Historical Workbook</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Empty Comparison State */}
+      {files.length === 0 && totalFiles === 0 && (
+        <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center bg-white dark:bg-[#0b1426] space-y-2">
+          <FileSpreadsheet className="w-8 h-8 text-slate-300 mx-auto" />
+          <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">Fresh Empty Comparison Workspace</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+            0 workbooks are attached to this comparison. Upload two or more state SOR workbooks above, or explicitly select a historical workbook to begin.
+          </p>
+        </div>
+      )}
+
+      {/* Historical Workbook Reuse Selection Modal */}
+      {showHistoricalModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#0b1426] rounded-2xl border border-slate-200 dark:border-slate-800 max-w-2xl w-full p-6 shadow-xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">Select Historical Workbook to Reuse</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Associates existing extracted items with this comparison without duplicating physical extraction records or leaking prior matching decisions.
+                </p>
+              </div>
+              <button onClick={() => setShowHistoricalModal(false)} className="p-1 text-slate-400 hover:text-slate-600">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {isLoadingHistorical ? (
+              <div className="py-8 text-center text-xs text-slate-400">Loading historical workbooks...</div>
+            ) : historicalCandidates.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-400">No unattached historical workbooks available to reuse.</div>
+            ) : (
+              <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl">
+                {historicalCandidates.map((cand) => (
+                  <div key={cand.file.id} className="p-3.5 flex items-center justify-between gap-3 text-xs">
+                    <div className="min-w-0">
+                      <p className="font-bold text-slate-900 dark:text-white truncate">{cand.file.filename}</p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        State: <span className="font-semibold">{cand.file.state_name || '—'}</span> • Authority:{' '}
+                        <span className="font-semibold">{cand.file.authority_code || '—'}</span> •{' '}
+                        {cand.file.extracted_items_count} items
+                      </p>
+                      <p className="text-[11px] text-indigo-600 dark:text-indigo-400 mt-0.5">
+                        Source: {cand.source_comparison_name || 'Historical Library'} • Uploaded{' '}
+                        {new Date(cand.added_at || cand.file.created_at).toLocaleDateString()}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={attachingFileId === cand.file.id}
+                      onClick={async () => {
+                        if (!onAttachHistoricalFile) return;
+                        setAttachingFileId(cand.file.id);
+                        try {
+                          await onAttachHistoricalFile(cand.file.id, cand.source_comparison_id);
+                          setHistoricalCandidates((prev) => prev.filter((x) => x.file.id !== cand.file.id));
+                          await fetchPaginatedFiles(filesPage, filesPageSize, originFilter);
+                        } finally {
+                          setAttachingFileId(null);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shrink-0 disabled:opacity-50"
+                    >
+                      {attachingFileId === cand.file.id ? 'Attaching...' : 'Select & Attach'}
+                    </button>
+                  </div>
+                ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Uploaded Files Table */}
+      {(files.length > 0 || totalFiles > 0) && (
+        <div className="border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden bg-white dark:bg-[#0b1426] shadow-sm">
+          <div className="p-4 border-b border-slate-100 dark:border-slate-800 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center space-x-2">
+                  <FileSpreadsheet className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  <span>BOQ &amp; SOR Workbooks ({totalFiles})</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Business uploads, seeded reference samples, and archived versions are tracked separately with reversible archive controls.
+                </p>
+              </div>
+              {totalFiles > 10 && (
+                <div className="flex items-center space-x-3 text-xs text-slate-600 dark:text-slate-400">
+                  <div className="flex items-center space-x-1">
+                    <span>Page size:</span>
+                    <select
+                      value={filesPageSize}
+                      onChange={(e) => {
+                        setFilesPageSize(Number(e.target.value));
+                        setFilesPage(1);
+                      }}
+                      className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
+                    >
+                      <option value={10}>10</option>
+                      <option value={25}>25</option>
+                      <option value={50}>50</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center space-x-1">
+                    <button
+                      onClick={() => setFilesPage((p) => Math.max(1, p - 1))}
+                      disabled={filesPage <= 1}
+                      className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-40"
+                    >
+                      Prev
+                    </button>
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {filesPage} / {filesTotalPages}
+                    </span>
+                    <button
+                      onClick={() => setFilesPage((p) => Math.min(filesTotalPages, p + 1))}
+                      disabled={filesPage >= filesTotalPages}
+                      className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-40"
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Origin & Lifecycle Filter Pills */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {[
+                  { id: 'all' as const, label: `All Files (${files.length})` },
+                  { id: 'uploaded' as const, label: `Business Uploads (${uploadedCount})` },
+                  { id: 'sample' as const, label: `Sample / Baseline (${sampleCount})` },
+                  { id: 'archived' as const, label: `Archived & Inactive (${archivedCount})` },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => {
+                      setOriginFilter(tab.id);
+                      setFilesPage(1);
+                    }}
+                    className={`px-3 py-1 rounded-lg text-[11px] font-semibold transition-all border ${
+                      originFilter === tab.id
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                        : 'bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              {sampleCount > 0 && (
+                <span className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-2.5 py-1 rounded-lg">
+                  {sampleCount} Sample / Baseline file(s) active — archive any sample if you only want your own uploads compared.
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="overflow-x-auto">
@@ -393,6 +690,18 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                         <span className="truncate max-w-[200px]" title={f.filename}>
                           {f.filename}
                         </span>
+                        {f.file_origin === 'sample' ? (
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 shrink-0"
+                            title="Seeded baseline reference file"
+                          >
+                            Sample / Demo
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 shrink-0">
+                            Uploaded
+                          </span>
+                        )}
                       </div>
                       {f.content_fingerprint && (
                         <div
@@ -426,8 +735,12 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
                             Active
                           </span>
-                        ) : (
+                        ) : f.archive_state === 'superseded_version' ? (
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                            Superseded
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
                             Archived
                           </span>
                         )}
@@ -457,7 +770,7 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                         <span className="text-slate-400">—</span>
                       )}
                     </td>
-                    <td className="p-3.5 text-right space-x-1.5">
+                    <td className="p-3.5 text-right space-x-1.5 whitespace-nowrap">
                       {f.status === 'pending_confirmation' ? (
                         <button
                           onClick={() => {
@@ -471,21 +784,75 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                           }}
                           className="px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white transition-all shadow-sm"
                         >
-                          Confirm & Extract
+                          Confirm &amp; Extract
                         </button>
-                      ) : f.is_active === false && onSetActiveVersion ? (
-                        <button
-                          onClick={() => onSetActiveVersion(f.id)}
-                          className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 border border-indigo-200 dark:border-indigo-800"
-                          title="Designate this version as active for comparison"
-                        >
-                          Set Active
-                        </button>
+                      ) : f.is_active === false ? (
+                        <div className="inline-flex items-center space-x-1.5">
+                          {f.archive_state === 'superseded_version' && onSetActiveVersion ? (
+                            <button
+                              type="button"
+                              onClick={() => onSetActiveVersion(f.id)}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 border border-indigo-200 dark:border-indigo-800"
+                              title="Designate this version as active for comparison"
+                            >
+                              Set Active
+                            </button>
+                          ) : onRestoreFile ? (
+                            <button
+                              type="button"
+                              disabled={restoringFileId === f.id}
+                              onClick={async () => {
+                                setRestoringFileId(f.id);
+                                setFileActionError(null);
+                                try {
+                                  await onRestoreFile(f.id);
+                                  await fetchPaginatedFiles(filesPage, filesPageSize, originFilter);
+                                } catch (err: any) {
+                                  if (err?.code === 'ACTIVE_VERSION_EXISTS') {
+                                    const ok = window.confirm(
+                                      `${err.message}\n\nReplace the currently active version with this file?`,
+                                    );
+                                    if (ok) {
+                                      await onRestoreFile(f.id, true);
+                                      await fetchPaginatedFiles(filesPage, filesPageSize, originFilter);
+                                    }
+                                  } else {
+                                    setFileActionError(err?.message || 'Failed to restore file');
+                                  }
+                                } finally {
+                                  setRestoringFileId(null);
+                                }
+                              }}
+                              className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 border border-emerald-200 dark:border-emerald-800 disabled:opacity-50"
+                              title="Restore this workbook into active comparisons"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              <span>{restoringFileId === f.id ? 'Restoring...' : 'Restore'}</span>
+                            </button>
+                          ) : null}
+                        </div>
                       ) : (
-                        <span className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold inline-flex items-center space-x-1">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Ready</span>
-                        </span>
+                        <div className="inline-flex items-center space-x-2">
+                          <span className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold inline-flex items-center space-x-1">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Ready</span>
+                          </span>
+                          {onArchiveFile && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFileActionError(null);
+                                setArchiveReason('');
+                                setFileToArchive(f);
+                              }}
+                              className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-rose-50 hover:text-rose-700 dark:hover:bg-rose-950/50 dark:hover:text-rose-300 border border-slate-200 dark:border-slate-700 transition-colors"
+                              title="Archive / remove this workbook from active comparisons (reversible)"
+                            >
+                              <Archive className="w-3 h-3" />
+                              <span>Archive</span>
+                            </button>
+                          )}
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -991,6 +1358,108 @@ export const FileUploadSection: React.FC<FileUploadSectionProps> = ({
                     <span>{extractError ? 'Retry Extraction' : 'Confirm & Extract Items'}</span>
                   </>
                 )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reversible Archive Confirmation Modal */}
+      {fileToArchive && onArchiveFile && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-150">
+          <div className="bg-white dark:bg-[#0b1426] border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between">
+              <div className="flex items-center space-x-2.5">
+                <div className="w-9 h-9 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 flex items-center justify-center">
+                  <Archive className="w-4 h-4" />
+                </div>
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900 dark:text-white">Archive Workbook (Reversible)</h4>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Removes items from active comparisons without deleting source data.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFileToArchive(null)}
+                disabled={isArchiving}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-xs space-y-1.5">
+              <div className="flex justify-between">
+                <span className="text-slate-500">Filename:</span>
+                <span className="font-semibold text-slate-900 dark:text-white truncate max-w-[230px]" title={fileToArchive.filename}>
+                  {fileToArchive.filename}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Origin:</span>
+                <span className="font-medium text-slate-800 dark:text-slate-200">
+                  {fileToArchive.file_origin === 'sample' ? 'Sample / Baseline Reference' : 'Business Upload'}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">State / Authority:</span>
+                <span className="font-medium text-slate-800 dark:text-slate-200">
+                  {fileToArchive.state_name || '—'} / {fileToArchive.authority_code || '—'} (v{fileToArchive.version_number || 1})
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">Impact:</span>
+                <span className="font-semibold text-amber-700 dark:text-amber-300">
+                  {fileToArchive.extracted_items_count} items ({fileToArchive.group_membership_count ?? 'related'} canonical groups) hidden
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                Reason (optional)
+              </label>
+              <input
+                type="text"
+                value={archiveReason}
+                onChange={(e) => setArchiveReason(e.target.value)}
+                placeholder="e.g. Incorrect sheet selected / Sample file hidden"
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-200"
+              />
+            </div>
+
+            <div className="flex justify-end space-x-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setFileToArchive(null)}
+                disabled={isArchiving}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isArchiving}
+                onClick={async () => {
+                  setIsArchiving(true);
+                  setFileActionError(null);
+                  try {
+                    await onArchiveFile(fileToArchive.id, archiveReason.trim() || undefined);
+                    setFileToArchive(null);
+                    await fetchPaginatedFiles(filesPage, filesPageSize, originFilter);
+                  } catch (err: any) {
+                    setFileActionError(err?.message || 'Failed to archive workbook');
+                    setFileToArchive(null);
+                  } finally {
+                    setIsArchiving(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-sm flex items-center space-x-1.5 disabled:opacity-50"
+              >
+                {isArchiving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
+                <span>{isArchiving ? 'Archiving...' : 'Confirm Archive'}</span>
               </button>
             </div>
           </div>

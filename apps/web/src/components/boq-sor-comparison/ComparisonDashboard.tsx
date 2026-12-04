@@ -33,12 +33,25 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import type { SorItemGroupRecord, SorFileRecord, DashboardMetricSummary } from '@/lib/boq-sor-comparison/types';
-import { buildComparisonDataset, type ComparisonRow, type ComparisonDatasetResult } from '@/lib/boq-sor-comparison/comparisonEngine';
-import { generateVerifiedInsights, type InsightItem } from '@/lib/boq-sor-comparison/insightsEngine';
+import {
+  buildComparisonDataset,
+  type ComparisonRow,
+  type ComparisonDatasetResult,
+  type SourceAnalyticsSummary,
+} from '@/lib/boq-sor-comparison/comparisonEngine';
+import {
+  generateVerifiedInsights,
+  type InsightCategoryType,
+  type InsightItem,
+} from '@/lib/boq-sor-comparison/insightsEngine';
 
 interface ComparisonDashboardProps {
+  comparisonId?: string;
+  comparisonName?: string;
+  isReadOnly?: boolean;
   groups?: SorItemGroupRecord[];
   files?: SorFileRecord[];
+  activeTab?: 'rate_analysis' | 'insights' | 'export';
   onBackToMatching?: () => void;
   onRefresh?: () => void;
 }
@@ -107,8 +120,12 @@ function exportChartAsPng(containerId: string, filename: string) {
 }
 
 export function ComparisonDashboard({
+  comparisonId = '',
+  comparisonName,
+  isReadOnly = false,
   groups: propGroups,
   files: propFiles,
+  activeTab = 'rate_analysis',
   onBackToMatching,
   onRefresh,
 }: ComparisonDashboardProps) {
@@ -117,6 +134,7 @@ export function ComparisonDashboard({
   const [serverMetrics, setServerMetrics] = useState<DashboardMetricSummary | null>(null);
   const [serverDataset, setServerDataset] = useState<ComparisonDatasetResult | null>(null);
   const [serverInsights, setServerInsights] = useState<InsightItem[]>([]);
+  const [insightFilter, setInsightFilter] = useState<'all' | InsightCategoryType>('all');
   const [isLoadingData, setIsLoadingData] = useState<boolean>(!propGroups?.length);
 
   const [includeConditional, setIncludeConditional] = useState<boolean>(false);
@@ -135,11 +153,21 @@ export function ComparisonDashboard({
   const [matrixPageSize, setMatrixPageSize] = useState<number>(25);
 
   const loadData = async () => {
+    if (!comparisonId) {
+      setServerMetrics(null);
+      setServerDataset(null);
+      setServerInsights([]);
+      setIsLoadingData(false);
+      return;
+    }
     setIsLoadingData(true);
     try {
+      const qComp = `comparison_id=${encodeURIComponent(comparisonId)}`;
       const [mRes, dRes] = await Promise.all([
-        fetch('/api/v1/sor-comparison/dashboard-metrics'),
-        fetch(`/api/v1/sor-comparison/dashboard?include_conditional=${includeConditional}${referenceState ? `&reference_state=${encodeURIComponent(referenceState)}` : ''}`),
+        fetch(`/api/v1/sor-comparison/dashboard-metrics?${qComp}`),
+        fetch(
+          `/api/v1/sor-comparison/dashboard?${qComp}&include_conditional=${includeConditional}${referenceState ? `&reference_state=${encodeURIComponent(referenceState)}` : ''}`,
+        ),
       ]);
       if (mRes.ok) {
         const mData: DashboardMetricSummary = await mRes.json();
@@ -148,7 +176,7 @@ export function ComparisonDashboard({
       if (dRes.ok) {
         const dData = await dRes.json();
         setServerDataset(dData);
-        if (dData.insights) setServerInsights(dData.insights);
+        setServerInsights(Array.isArray(dData.insights) ? dData.insights : []);
       }
     } catch (e) {
       console.error('Error fetching server dashboard data:', e);
@@ -163,7 +191,7 @@ export function ComparisonDashboard({
     } else {
       setInternalGroups(propGroups);
     }
-  }, [propGroups, includeConditional, referenceState]);
+  }, [comparisonId, propGroups, includeConditional, referenceState]);
 
   React.useEffect(() => {
     if (propFiles && propFiles.length > 0) {
@@ -189,8 +217,58 @@ export function ComparisonDashboard({
     if (serverInsights.length > 0 && (!propGroups || propGroups.length === 0)) {
       return serverInsights;
     }
-    return generateVerifiedInsights(dataset.rows, dataset.categorySummaries);
-  }, [serverInsights, dataset.rows, dataset.categorySummaries, propGroups]);
+    return generateVerifiedInsights(
+      dataset.rows,
+      dataset.categorySummaries,
+      dataset.sourceAnalytics,
+      dataset.kpis,
+    );
+  }, [serverInsights, dataset, propGroups]);
+
+  const sourceAnalytics: SourceAnalyticsSummary | undefined = dataset.sourceAnalytics;
+
+  const filterCategories = useMemo(() => {
+    if (dataset.rows.length > 0) return dataset.categories;
+    return (sourceAnalytics?.categoryDistribution || []).map((c) => c.category);
+  }, [dataset.rows.length, dataset.categories, sourceAnalytics]);
+
+  const filteredSourceCategories = useMemo(() => {
+    const list = sourceAnalytics?.categoryDistribution || [];
+    return list.filter((c) => {
+      const matchCat = selectedCategory === 'ALL' || c.category === selectedCategory;
+      const matchSearch =
+        !searchQuery ||
+        c.category.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        c.states.some((s) => s.toLowerCase().includes(searchQuery.toLowerCase()));
+      return matchCat && matchSearch;
+    });
+  }, [sourceAnalytics, selectedCategory, searchQuery]);
+
+  const filteredSourceConflicts = useMemo(() => {
+    const list = sourceAnalytics?.conflictRecords || [];
+    return list.filter((c) => {
+      const matchCat = selectedCategory === 'ALL' || c.category === selectedCategory;
+      const matchSearch =
+        !searchQuery ||
+        c.canonical_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        c.category.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        c.state_name.toLowerCase().includes(searchQuery.toLowerCase());
+      return matchCat && matchSearch;
+    });
+  }, [sourceAnalytics, selectedCategory, searchQuery]);
+
+  const filteredInsights = useMemo(() => {
+    return insights.filter((ins) => {
+      const matchType = insightFilter === 'all' || ins.insight_category === insightFilter;
+      const matchSearch =
+        !searchQuery ||
+        ins.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (ins.explanation || ins.narrative).toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (ins.state || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (ins.item_or_spec || '').toLowerCase().includes(searchQuery.toLowerCase());
+      return matchType && matchSearch;
+    });
+  }, [insights, insightFilter, searchQuery]);
 
   // 3. Filter rows by category and search
   const filteredRows = useMemo(() => {
@@ -318,10 +396,11 @@ export function ComparisonDashboard({
 
   // 8. Handle Excel Export
   const handleExportExcel = async () => {
+    if (!comparisonId) return;
     setIsExporting(true);
     try {
       const res = await fetch(
-        `/api/v1/sor-comparison/export/excel?reference_state=${encodeURIComponent(activeRefState)}`,
+        `/api/v1/sor-comparison/export/excel?comparison_id=${encodeURIComponent(comparisonId)}&reference_state=${encodeURIComponent(activeRefState)}`,
       );
       if (!res.ok) throw new Error('Excel export failed');
       const blob = await res.blob();
@@ -379,11 +458,11 @@ export function ComparisonDashboard({
               <h1 className="text-xl font-bold text-slate-900 flex items-center gap-2">
                 BOQ & SOR Comparative Dashboard
                 <span className="text-xs px-2.5 py-0.5 rounded-full font-medium bg-blue-100 text-blue-700">
-                  Phase 3 Live
+                  {comparisonName || 'Comparison Workspace'}
                 </span>
               </h1>
               <p className="text-xs text-slate-500 mt-0.5">
-                Normalized cross-state benchmark rate comparison, Recharts visualizations & AI insights
+                Comparison-scoped normalized rate analysis, Recharts visualizations & evidence-backed AI insights
               </p>
             </div>
           </div>
@@ -533,7 +612,7 @@ export function ComparisonDashboard({
 
         {/* Category Pills & Search */}
         <div className="flex items-center gap-3 flex-wrap">
-          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
+          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg flex-wrap">
             <button
               onClick={() => setSelectedCategory('ALL')}
               className={`px-2.5 py-1 text-xs font-medium rounded-md transition ${
@@ -542,10 +621,15 @@ export function ComparisonDashboard({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              All ({dataset.rows.length})
+              {dataset.rows.length > 0
+                ? `All Approved (${dataset.rows.length})`
+                : `All Eligible (${dataset.kpis.eligible_items_count})`}
             </button>
-            {dataset.categories.map((cat) => {
-              const count = dataset.rows.filter((r) => r.category === cat).length;
+            {filterCategories.slice(0, 8).map((cat) => {
+              const count =
+                dataset.rows.length > 0
+                  ? dataset.rows.filter((r) => r.category === cat).length
+                  : (sourceAnalytics?.categoryDistribution.find((c) => c.category === cat)?.item_count || 0);
               return (
                 <button
                   key={cat}
@@ -575,25 +659,314 @@ export function ComparisonDashboard({
         </div>
       </div>
 
-      {/* ─── CHARTS SECTION (6 CHARTS FULLY IMPLEMENTED) ──────────────────── */}
-      {dataset.rows.length === 0 ? (
-        <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center shadow-xs space-y-4">
-          <div className="w-12 h-12 bg-indigo-50 text-indigo-600 rounded-full flex items-center justify-center mx-auto">
-            <Layers className="w-6 h-6" />
-          </div>
-          <h3 className="text-base font-bold text-slate-900">No approved matches yet</h3>
-          <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-            Multi-state comparative analysis, rate spread charts, and verified insights require at least one user-approved canonical match.
-          </p>
-          <div className="pt-2">
+      {/* ─── DEDICATED EXPORT VIEW ─────────────────────────────────────────── */}
+      {activeTab === 'export' && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 pb-4">
+            <div>
+              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <FileSpreadsheet className="w-5 h-5 text-emerald-600" />
+                BOQ / SOR Audit & Benchmark Workbook (.xlsx)
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">
+                Includes Tier 1 & Tier 2 comparative sheets, genuine unresolved conflicts, excluded items, skipped rows, single-state unmatched items, and evidence-backed insights for active non-archived files only.
+              </p>
+            </div>
             <button
-              onClick={onBackToMatching}
-              className="inline-flex items-center space-x-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition shadow-xs cursor-pointer"
+              onClick={handleExportExcel}
+              disabled={isExporting || dataset.kpis.total_files === 0}
+              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm disabled:opacity-40 cursor-pointer"
             >
-              <span>Review items in Item Matching</span>
-              <ArrowRight className="w-4 h-4" />
+              <Download className="w-4 h-4" />
+              <span>{isExporting ? 'Generating Workbook...' : 'Download Multi-Sheet Excel (.xlsx)'}</span>
             </button>
           </div>
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+              <div className="text-slate-500">Active Workbooks</div>
+              <div className="text-lg font-bold text-slate-900 mt-0.5">{dataset.kpis.total_files}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+              <div className="text-slate-500">Approved Cross-State Rows</div>
+              <div className="text-lg font-bold text-slate-900 mt-0.5">{dataset.rows.length}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+              <div className="text-slate-500">Unresolved Conflicts</div>
+              <div className="text-lg font-bold text-rose-600 mt-0.5">{dataset.kpis.unresolved_conflicts_count}</div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+              <div className="text-slate-500">Excluded / Filtered</div>
+              <div className="text-lg font-bold text-slate-900 mt-0.5">
+                {Object.values(dataset.kpis.excluded_by_reason).reduce((a, b) => a + b, 0)}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+              <div className="text-slate-500">Verified Insights</div>
+              <div className="text-lg font-bold text-indigo-700 mt-0.5">{insights.length}</div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ─── CHARTS SECTION (SOURCE ANALYTICS + COMPARATIVE CHARTS) ──────── */}
+      {activeTab === 'rate_analysis' && (dataset.rows.length === 0 ? (
+        <div className="space-y-6">
+          {/* Informative Banner Explaining Pending Approval Gate */}
+          <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 bg-amber-100 text-amber-700 rounded-xl flex items-center justify-center shrink-0">
+                <Layers className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Cross-State Savings & Comparative Index Awaiting Match Approvals (0 Approved Matches Yet)
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 max-w-2xl leading-relaxed">
+                  <strong>{sourceAnalytics?.reviewStatusCounts.multiStateGroups || dataset.kpis.pending_review_count}</strong> cross-state canonical groups and{' '}
+                  <strong>{sourceAnalytics?.reviewStatusCounts.unresolvedConflictGroups || dataset.kpis.unresolved_conflicts_count}</strong> state rate conflicts are staged in{' '}
+                  <em>Item Matching</em>. Comparative savings are withheld until matches are approved, while live source-level analytics below reflect all active workbooks.
+                </p>
+              </div>
+            </div>
+            {onBackToMatching && (
+              <button
+                onClick={onBackToMatching}
+                className="inline-flex items-center space-x-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-xl transition shadow-xs cursor-pointer shrink-0"
+              >
+                <span>Approve Matches in Item Matching</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+
+          {sourceAnalytics && (
+            <>
+              {/* Source Charts Grid */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* Chart S1: Items & Canonical Groups by Engineering Category */}
+                <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm">
+                  <div className="mb-4">
+                    <h2 className="text-sm font-bold text-slate-900">
+                      1. Source Coverage by Engineering Category
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Eligible priced items and canonical spec groups across active workbooks
+                    </p>
+                  </div>
+                  <div className="h-72 w-full">
+                    {filteredSourceCategories.length > 0 ? (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={filteredSourceCategories.slice(0, 12)}
+                          margin={{ top: 10, right: 20, left: 0, bottom: 55 }}
+                        >
+                          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" />
+                          <XAxis
+                            dataKey="category"
+                            tick={{ fontSize: 10, fill: '#475569' }}
+                            interval={0}
+                            angle={-25}
+                            textAnchor="end"
+                            height={60}
+                          />
+                          <YAxis tick={{ fontSize: 11, fill: '#475569' }} />
+                          <Tooltip contentStyle={{ fontSize: '12px', borderRadius: '8px' }} />
+                          <Legend wrapperStyle={{ fontSize: '11px' }} />
+                          <Bar dataKey="item_count" name="Eligible Items" fill="#3B82F6" radius={[4, 4, 0, 0]} />
+                          <Bar dataKey="group_count" name="Canonical Groups" fill="#10B981" radius={[4, 4, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    ) : (
+                      <div className="h-full flex items-center justify-center text-xs text-slate-400">
+                        No active category data matching current filter.
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Chart S2: Unresolved State Rate Conflicts by Spread % */}
+                <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm">
+                  <div className="mb-4">
+                    <h2 className="text-sm font-bold text-slate-900">
+                      2. Unresolved Intra-State Rate Conflicts (Spread %)
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Genuine conflicting rates for identical normalized specifications within the same state
+                    </p>
+                  </div>
+                  <div className="h-72 w-full">
+                    {filteredSourceConflicts.length > 0 ? (
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart
+                          data={filteredSourceConflicts.slice(0, 10).map((c) => ({
+                            name: c.canonical_name.length > 22 ? `${c.canonical_name.slice(0, 20)}...` : c.canonical_name,
+                            fullName: c.canonical_name,
+                            spread_pct: c.spread_pct,
+                            min_rate: c.min_rate,
+                            max_rate: c.max_rate,
+                            state: c.state_name,
+                          }))}
+                          layout="vertical"
+                          margin={{ top: 5, right: 25, left: 10, bottom: 5 }}
+                        >
+                          <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke="#E2E8F0" />
+                          <XAxis type="number" tick={{ fontSize: 11, fill: '#475569' }} tickFormatter={(v) => `+${v}%`} />
+                          <YAxis type="category" dataKey="name" width={140} tick={{ fontSize: 10, fill: '#475569' }} />
+                          <Tooltip
+                            contentStyle={{ fontSize: '12px', borderRadius: '8px' }}
+                            formatter={(val: any) => [`+${val}%`, 'Rate Spread']}
+                          />
+                          <Bar dataKey="spread_pct" name="Rate Spread %" fill="#F43F5E" radius={[0, 4, 4, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    ) : (
+                      <div className="h-full flex flex-col items-center justify-center text-xs text-emerald-600 gap-2">
+                        <CheckCircle2 className="w-7 h-7" />
+                        <span>Zero unresolved intra-state rate conflicts for current filter.</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Review Status Breakdown + Source Coverage Table */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3">
+                  <h2 className="text-sm font-bold text-slate-900">Review & Match Classification Breakdown</h2>
+                  <div className="grid grid-cols-3 gap-3 text-xs">
+                    <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200">
+                      <div className="text-emerald-700 font-medium">Strong Candidates</div>
+                      <div className="text-xl font-bold text-emerald-900 mt-0.5">
+                        {sourceAnalytics.reviewStatusCounts.strongMembers}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-amber-50 border border-amber-200">
+                      <div className="text-amber-700 font-medium">Conditional Candidates</div>
+                      <div className="text-xl font-bold text-amber-900 mt-0.5">
+                        {sourceAnalytics.reviewStatusCounts.conditionalMembers}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-indigo-50 border border-indigo-200">
+                      <div className="text-indigo-700 font-medium">Multi-State Proposals</div>
+                      <div className="text-xl font-bold text-indigo-900 mt-0.5">
+                        {sourceAnalytics.reviewStatusCounts.multiStateGroups}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                      <div className="text-slate-600 font-medium">Approved Members</div>
+                      <div className="text-lg font-bold text-slate-900 mt-0.5">
+                        {sourceAnalytics.reviewStatusCounts.approvedMembers}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                      <div className="text-slate-600 font-medium">Pending Decisions</div>
+                      <div className="text-lg font-bold text-slate-900 mt-0.5">
+                        {sourceAnalytics.reviewStatusCounts.pendingMembers}
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-rose-50 border border-rose-200">
+                      <div className="text-rose-700 font-medium">Rejected Members</div>
+                      <div className="text-lg font-bold text-rose-900 mt-0.5">
+                        {sourceAnalytics.reviewStatusCounts.rejectedMembers}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3 overflow-x-auto">
+                  <h2 className="text-sm font-bold text-slate-900">Active Source Coverage & Quality</h2>
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-[10px] uppercase text-slate-500">
+                      <tr>
+                        <th className="p-2">Workbook</th>
+                        <th className="p-2">Origin</th>
+                        <th className="p-2">State / Auth</th>
+                        <th className="p-2">GST</th>
+                        <th className="p-2 text-right">Eligible</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {sourceAnalytics.sourceCoverage.map((sc) => (
+                        <tr key={sc.file_id}>
+                          <td className="p-2 font-medium text-slate-800 truncate max-w-[160px]" title={sc.filename}>
+                            {sc.filename}
+                          </td>
+                          <td className="p-2">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                sc.file_origin === 'sample'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-sky-100 text-sky-800'
+                              }`}
+                            >
+                              {sc.file_origin === 'sample' ? 'Sample' : 'Uploaded'}
+                            </span>
+                          </td>
+                          <td className="p-2 text-slate-600 font-mono text-[11px]">
+                            {sc.state_name} / {sc.authority_code}
+                          </td>
+                          <td className="p-2 uppercase font-mono text-[10px]">{sc.gst_basis}</td>
+                          <td className="p-2 text-right font-mono font-bold text-emerald-700">
+                            {sc.eligible_items_count}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Unit-Consistent Category Rate Distribution Table */}
+              <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm overflow-x-auto">
+                <div className="mb-3">
+                  <h2 className="text-sm font-bold text-slate-900">
+                    Unit-Consistent Category Rate Distribution (Ex-GST ₹)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Min, Median, Mean, and Max rates separated strictly by unit dimension (excluding unknown GST files)
+                  </p>
+                </div>
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                    <tr>
+                      <th className="p-2.5">Category</th>
+                      <th className="p-2.5">Unit</th>
+                      <th className="p-2.5 text-right">Samples</th>
+                      <th className="p-2.5 text-right">Min Rate (₹)</th>
+                      <th className="p-2.5 text-right">Median (₹)</th>
+                      <th className="p-2.5 text-right">Avg (₹)</th>
+                      <th className="p-2.5 text-right">Max Rate (₹)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredSourceCategories
+                      .flatMap((c) =>
+                        c.unit_breakdown.slice(0, 2).map((u) => ({
+                          category: c.category,
+                          ...u,
+                        })),
+                      )
+                      .slice(0, 20)
+                      .map((row, idx) => (
+                        <tr key={`${row.category}-${row.unit}-${idx}`} className="hover:bg-slate-50">
+                          <td className="p-2.5 font-medium text-slate-900">{row.category}</td>
+                          <td className="p-2.5 font-mono text-slate-600">{row.unit}</td>
+                          <td className="p-2.5 text-right font-mono">{row.count}</td>
+                          <td className="p-2.5 text-right font-mono">₹{row.min.toLocaleString('en-IN')}</td>
+                          <td className="p-2.5 text-right font-mono font-semibold text-indigo-700">
+                            ₹{row.median.toLocaleString('en-IN')}
+                          </td>
+                          <td className="p-2.5 text-right font-mono">₹{row.avg.toLocaleString('en-IN')}</td>
+                          <td className="p-2.5 text-right font-mono font-semibold text-slate-900">
+                            ₹{row.max.toLocaleString('en-IN')}
+                          </td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
         </div>
       ) : (
         <>
@@ -1119,55 +1492,143 @@ export function ComparisonDashboard({
           </div>
         </div>
       </div>
+      </>
+      ))}
 
-      {/* ─── AI INSIGHTS SECTION (STRICT NUMBER VALIDATION & LABELS) ─────── */}
-      <div id="ai-insights-section" className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm">
-        <div className="flex items-center gap-2 mb-4">
-          <Sparkles className="w-5 h-5 text-indigo-600" />
-          <h2 className="text-base font-bold text-slate-900">AI Civil Engineering Insights & Disparity Analytics</h2>
-          <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-medium">
-            Strict Number Validation
-          </span>
-        </div>
+      {/* ─── EVIDENCE-BACKED AI INSIGHTS SECTION (ALWAYS RENDERED ON INSIGHTS & AFTER CHARTS) ─ */}
+      {(activeTab === 'insights' || (activeTab === 'rate_analysis' && insights.length > 0)) && (
+        <div id="ai-insights-section" className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Sparkles className="w-5 h-5 text-indigo-600" />
+              <h2 className="text-base font-bold text-slate-900">
+                Engineering &amp; Cost Insights ({filteredInsights.length})
+              </h2>
+              <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-medium">
+                Source-Verified • Zero Fabricated Numbers
+              </span>
+            </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {insights.map((ins) => (
-            <div
-              key={ins.id}
-              className="p-4 rounded-lg border border-slate-200 bg-slate-50/50 hover:bg-white hover:border-indigo-200 transition space-y-2.5"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <h3 className="text-sm font-semibold text-slate-900">{ins.title}</h3>
-                <span
-                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${
-                    ins.badge === 'Observed difference'
-                      ? 'bg-blue-100 text-blue-800'
-                      : 'bg-amber-100 text-amber-800'
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              {[
+                { id: 'all' as const, label: 'All Insights' },
+                { id: 'rate_conflict' as const, label: 'Rate Conflicts' },
+                { id: 'outlier_anomaly' as const, label: 'Outliers' },
+                { id: 'high_cost_category' as const, label: 'High-Cost Categories' },
+                { id: 'similar_spec_rate_gap' as const, label: 'Spec Rate Variance' },
+                { id: 'pending_review_decision' as const, label: 'Pending Reviews' },
+                { id: 'data_quality_warning' as const, label: 'Data Quality' },
+                { id: 'cost_saving_opportunity' as const, label: 'Savings & State Gaps' },
+              ].map((pill) => (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => setInsightFilter(pill.id)}
+                  className={`px-2.5 py-1 rounded-lg font-medium border transition ${
+                    insightFilter === pill.id
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
                   }`}
                 >
-                  {ins.badge}
-                </span>
-              </div>
-
-              <div className="text-xs text-indigo-900 font-medium bg-indigo-50/60 px-2.5 py-1 rounded">
-                {ins.metric_summary}
-              </div>
-
-              <p className="text-xs text-slate-600 leading-relaxed">{ins.narrative}</p>
-
-              <div className="flex items-center gap-3 pt-1 border-t border-slate-200/60 text-[11px]">
-                {ins.verified_numbers.map((vn, i) => (
-                  <div key={i} className="text-slate-500">
-                    <span className="text-slate-400">{vn.label}:</span>{' '}
-                    <span className="font-semibold text-slate-700 font-mono">{vn.value}</span>
-                  </div>
-                ))}
-              </div>
+                  {pill.label}
+                </button>
+              ))}
             </div>
-          ))}
+          </div>
+
+          {filteredInsights.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
+              No verified insights match this filter. Upload and confirm SOR schedules to populate analytics.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {filteredInsights.map((ins) => (
+                <div
+                  key={ins.id}
+                  className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 hover:bg-white hover:border-indigo-200 transition space-y-2.5 flex flex-col justify-between"
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <h3 className="text-sm font-bold text-slate-900">{ins.title}</h3>
+                      <span
+                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 ${
+                          ins.confidence_status === 'Approved Comparable'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : ins.severity === 'warning'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-blue-100 text-blue-800'
+                        }`}
+                      >
+                        {ins.confidence_status || ins.badge}
+                      </span>
+                    </div>
+
+                    <div className="text-xs text-indigo-900 font-medium bg-indigo-50/70 px-2.5 py-1.5 rounded-lg">
+                      {ins.metric_summary}
+                    </div>
+
+                    <p className="text-xs text-slate-700 leading-relaxed">{ins.explanation || ins.narrative}</p>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] bg-white p-2.5 rounded-lg border border-slate-200/80">
+                      <div>
+                        <span className="text-slate-400">State:</span>{' '}
+                        <span className="font-semibold text-slate-800">{ins.state}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-400">Category / Spec:</span>{' '}
+                        <span className="font-semibold text-slate-800">{ins.category}</span>
+                      </div>
+                      <div className="sm:col-span-2 truncate" title={ins.supporting_rates?.join(' | ')}>
+                        <span className="text-slate-400">Rates:</span>{' '}
+                        <span className="font-mono font-semibold text-slate-800">
+                          {ins.supporting_rates?.join(' • ') || '—'}
+                        </span>
+                      </div>
+                      <div className="sm:col-span-2 truncate" title={ins.workbooks_and_authorities?.join(' | ')}>
+                        <span className="text-slate-400">Sources:</span>{' '}
+                        <span className="font-mono text-slate-700">
+                          {ins.workbooks_and_authorities?.join(', ') || '—'}
+                        </span>
+                      </div>
+                      <div className="sm:col-span-2 truncate" title={ins.source_rows?.join(', ')}>
+                        <span className="text-slate-400">Row Refs:</span>{' '}
+                        <span className="font-mono text-slate-700">{ins.source_rows?.join(', ') || '—'}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-200/70 space-y-2">
+                    <div className="text-[11px] text-slate-700">
+                      <span className="font-semibold text-indigo-700">Action:</span> {ins.recommended_action}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-3">
+                        {ins.verified_numbers.map((vn, i) => (
+                          <div key={i} className="text-slate-500">
+                            <span className="text-slate-400">{vn.label}:</span>{' '}
+                            <span className="font-semibold text-slate-800 font-mono">{vn.value}</span>
+                          </div>
+                        ))}
+                      </div>
+                      {(ins.confidence_status === 'Pending Engineer Review' ||
+                        ins.insight_category === 'rate_conflict') &&
+                        onBackToMatching && (
+                          <button
+                            type="button"
+                            onClick={onBackToMatching}
+                            className="text-[11px] font-semibold text-indigo-600 hover:text-indigo-800 inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <span>Open Item Matching</span>
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                        )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
-      </div>
-      </>
       )}
 
       {/* ─── DETAIL MODAL / DRAWER FOR SELECTED ROW (CHART 6) ─────────────── */}

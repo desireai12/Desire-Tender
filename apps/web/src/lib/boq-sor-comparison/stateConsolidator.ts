@@ -1,6 +1,7 @@
 // State Consolidator: Groups files of the same state into ONE group.
 // Consolidates identical items within a state, listing all source rows.
 // Flags differing rates within a state without blind averaging.
+import { buildAttributeSpecSignature, extractAttributes } from './attributeExtractor';
 import type { ConsolidatedStateItem, SorItemRecord } from './types';
 
 function cleanText(s: string): string {
@@ -34,7 +35,9 @@ export function consolidateStateItems(
       stateMap[state] = new Map();
     }
 
-    const itemKey = `${cleanText(item.full_description)}||${item.unit_norm}`;
+    const attr = extractAttributes(item.full_description, item.unit, item.raw_description);
+    const specSig = buildAttributeSpecSignature(attr);
+    const itemKey = `${cleanText(item.full_description)}||${item.unit_norm || item.unit || 'unit'}||${specSig}`;
     const existing = stateMap[state].get(itemKey);
 
     const sourceEntry = {

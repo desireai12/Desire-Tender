@@ -12,12 +12,24 @@ import {
   Building,
   Info,
   CheckCircle2,
+  Plus,
+  Archive,
+  Lock,
+  RotateCcw,
+  FolderKanban,
 } from 'lucide-react';
 import { FileUploadSection } from './FileUploadSection';
 import { ItemMatchingReview } from './ItemMatchingReview';
 import { ComparisonDashboard } from './ComparisonDashboard';
 import { SkippedRowsModal } from './SkippedRowsModal';
-import type { DocumentDiscipline, GstBasis, SheetScoreResult, SkippedRowRecord, SorFileRecord } from '@/lib/boq-sor-comparison/types';
+import type {
+  DocumentDiscipline,
+  GstBasis,
+  SheetScoreResult,
+  SkippedRowRecord,
+  SorComparisonRecord,
+  SorFileRecord,
+} from '@/lib/boq-sor-comparison/types';
 
 export const BoqSorComparisonView: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<
@@ -33,25 +45,169 @@ export const BoqSorComparisonView: React.FC = () => {
     return 'upload';
   });
 
+  const [comparisons, setComparisons] = useState<SorComparisonRecord[]>([]);
+  const [activeComparison, setActiveComparison] = useState<SorComparisonRecord | null>(null);
+  const [showNewCompModal, setShowNewCompModal] = useState(false);
+  const [newCompName, setNewCompName] = useState('');
+  const [newCompRef, setNewCompRef] = useState('');
+  const [isWorkspaceBusy, setIsWorkspaceBusy] = useState(false);
+
   const [files, setFiles] = useState<SorFileRecord[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [datasetRefreshKey, setDatasetRefreshKey] = useState(0);
+  const [analyticsRefreshKey, setAnalyticsRefreshKey] = useState(0);
 
-  const refreshFiles = async () => {
+  const activeComparisonId = activeComparison?.id || '';
+  const isReadOnly = Boolean(
+    activeComparison &&
+      (activeComparison.is_legacy_baseline ||
+        activeComparison.status === 'completed' ||
+        activeComparison.status === 'archived' ||
+        activeComparison.status === 'historical'),
+  );
+
+  const syncComparisonUrlAndStorage = (comparisonId: string) => {
+    if (typeof window === 'undefined') return;
     try {
-      const r = await fetch('/api/v1/sor-comparison/files');
+      sessionStorage.setItem('sor_active_comparison_id', comparisonId);
+      const url = new URL(window.location.href);
+      url.searchParams.set('comparison_id', comparisonId);
+      window.history.replaceState({}, '', url.toString());
+    } catch {
+      // Ignore storage/history failures
+    }
+  };
+
+  const refreshComparisons = async (): Promise<SorComparisonRecord[]> => {
+    try {
+      const r = await fetch('/api/v1/sor-comparison/comparisons');
+      const data = await r.json();
+      if (data && Array.isArray(data.comparisons)) {
+        setComparisons(data.comparisons);
+        return data.comparisons;
+      }
+    } catch (err) {
+      console.error('Failed to load comparisons:', err);
+    }
+    return [];
+  };
+
+  const refreshFiles = async (targetCompId = activeComparisonId) => {
+    if (!targetCompId) {
+      setFiles([]);
+      return;
+    }
+    try {
+      const r = await fetch(`/api/v1/sor-comparison/files?comparison_id=${encodeURIComponent(targetCompId)}`);
       const data = await r.json();
       if (data && Array.isArray(data.files)) {
         setFiles(data.files);
+      } else {
+        setFiles([]);
       }
     } catch (err) {
       console.error('Failed to load files:', err);
+      setFiles([]);
+    }
+  };
+
+  const selectComparison = async (comp: SorComparisonRecord) => {
+    setActiveComparison(comp);
+    setFiles([]);
+    setError(null);
+    syncComparisonUrlAndStorage(comp.id);
+    await refreshFiles(comp.id);
+    setDatasetRefreshKey((prev) => prev + 1);
+  };
+
+  const createFreshComparison = async (customName?: string, customRef?: string) => {
+    setIsWorkspaceBusy(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/v1/sor-comparison/comparisons', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: customName?.trim() || undefined,
+          reference_code: customRef?.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.comparison) {
+        throw new Error(data.error || 'Failed to create new comparison workspace');
+      }
+      const created: SorComparisonRecord = data.comparison;
+      setComparisons((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
+      setActiveComparison(created);
+      setFiles([]);
+      syncComparisonUrlAndStorage(created.id);
+      setActiveSubTab('upload');
+      setShowNewCompModal(false);
+      setNewCompName('');
+      setNewCompRef('');
+      setDatasetRefreshKey((prev) => prev + 1);
+      return created;
+    } catch (err: any) {
+      setError(err.message || 'Failed to create comparison workspace');
+      return null;
+    } finally {
+      setIsWorkspaceBusy(false);
+    }
+  };
+
+  const handleUpdateComparisonStatus = async (status: 'active' | 'completed' | 'archived') => {
+    if (!activeComparison || activeComparison.is_legacy_baseline) return;
+    setIsWorkspaceBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/v1/sor-comparison/comparisons/${encodeURIComponent(activeComparison.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.comparison) {
+        throw new Error(data.error || 'Failed to update comparison status');
+      }
+      setActiveComparison(data.comparison);
+      setComparisons((prev) => prev.map((c) => (c.id === data.comparison.id ? data.comparison : c)));
+      setDatasetRefreshKey((prev) => prev + 1);
+    } catch (err: any) {
+      setError(err.message || 'Failed to update comparison lifecycle');
+    } finally {
+      setIsWorkspaceBusy(false);
     }
   };
 
   React.useEffect(() => {
-    refreshFiles();
+    let cancelled = false;
+    (async () => {
+      const list = await refreshComparisons();
+      if (cancelled) return;
+      let targetId = '';
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        targetId = params.get('comparison_id') || sessionStorage.getItem('sor_active_comparison_id') || '';
+      }
+      const matched = targetId ? list.find((c) => c.id === targetId) : undefined;
+      if (matched) {
+        await selectComparison(matched);
+        return;
+      }
+      // Fresh entry without an active URL/session comparison MUST start empty — reuse an empty draft or create a brand-new empty workspace (never auto-load historical files)
+      const existingEmptyDraft = list.find(
+        (c) => !c.is_legacy_baseline && c.status === 'draft' && (c.active_file_count || 0) === 0,
+      );
+      if (existingEmptyDraft) {
+        await selectComparison(existingEmptyDraft);
+      } else {
+        await createFreshComparison();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Skipped rows modal state
@@ -60,10 +216,14 @@ export const BoqSorComparisonView: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
 
   const handleUploadFile = async (file: File) => {
+    if (!activeComparisonId) {
+      throw new Error('No active comparison workspace selected.');
+    }
     setIsLoading(true);
     setError(null);
     try {
       const formData = new FormData();
+      formData.append('comparison_id', activeComparisonId);
       formData.append('file', file);
 
       const res = await fetch('/api/v1/sor-comparison/upload', {
@@ -82,6 +242,11 @@ export const BoqSorComparisonView: React.FC = () => {
           file: data.existing_file || data.file,
           sheets: [],
           is_duplicate: true,
+          duplicate_scope: data.duplicate_scope,
+          can_attach_existing: Boolean(data.can_attach_existing),
+          source_comparison_id: data.source_comparison_id || null,
+          source_comparison_name: data.source_comparison_name || null,
+          is_archived_duplicate: Boolean(data.is_archived_duplicate),
           message: data.message,
         };
       }
@@ -120,7 +285,7 @@ export const BoqSorComparisonView: React.FC = () => {
       const res = await fetch('/api/v1/sor-comparison/confirm-and-extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params),
+        body: JSON.stringify({ ...params, comparison_id: activeComparisonId }),
       });
 
       if (!res.ok) {
@@ -145,6 +310,9 @@ export const BoqSorComparisonView: React.FC = () => {
           return [data.file, ...prev];
         }
       });
+      await refreshFiles(activeComparisonId);
+      await refreshComparisons();
+      setDatasetRefreshKey((prev) => prev + 1);
     } catch (err: any) {
       console.error('[SOR_EXTRACT_ERROR]', err);
       setError(err.message || 'Failed to extract items from sheet');
@@ -175,7 +343,7 @@ export const BoqSorComparisonView: React.FC = () => {
       const res = await fetch('/api/v1/sor-comparison/set-active-version', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file_id }),
+        body: JSON.stringify({ file_id, comparison_id: activeComparisonId }),
       });
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
@@ -195,17 +363,113 @@ export const BoqSorComparisonView: React.FC = () => {
     }
   };
 
-  // Group files by confirmed state
+  const handleArchiveFile = async (file_id: string, reason?: string) => {
+    setIsLoading(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/v1/sor-comparison/files/archive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_id, reason, comparison_id: activeComparisonId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Archive failed with status ${res.status}`);
+      }
+      if (Array.isArray(data.files)) {
+        setFiles(data.files);
+      } else {
+        await refreshFiles(activeComparisonId);
+      }
+      await refreshComparisons();
+      setDatasetRefreshKey((prev) => prev + 1);
+    } catch (err: any) {
+      console.error('[SOR_ARCHIVE_ERROR]', err);
+      setError(err.message || 'Failed to archive file');
+      throw err;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleRestoreFile = async (file_id: string, replace_active = false) => {
+    setIsLoading(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/v1/sor-comparison/files/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_id, replace_active, comparison_id: activeComparisonId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err: any = new Error(data.error || `Restore failed with status ${res.status}`);
+        err.code = data.code;
+        err.status = res.status;
+        throw err;
+      }
+      if (Array.isArray(data.files)) {
+        setFiles(data.files);
+      } else {
+        await refreshFiles(activeComparisonId);
+      }
+      await refreshComparisons();
+      setDatasetRefreshKey((prev) => prev + 1);
+    } catch (err: any) {
+      console.error('[SOR_RESTORE_ERROR]', err);
+      if (err?.code !== 'ACTIVE_VERSION_EXISTS') {
+        setError(err.message || 'Failed to restore file');
+      }
+      throw err;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleAttachHistoricalFile = async (fileId: string, sourceComparisonId?: string | null) => {
+    if (!activeComparisonId) return;
+    setIsLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/v1/sor-comparison/comparisons/${encodeURIComponent(activeComparisonId)}/attach-file`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_id: fileId, source_comparison_id: sourceComparisonId || null }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to attach historical workbook');
+      }
+      if (Array.isArray(data.files)) {
+        setFiles(data.files);
+      } else {
+        await refreshFiles(activeComparisonId);
+      }
+      await refreshComparisons();
+      setDatasetRefreshKey((prev) => prev + 1);
+    } catch (err: any) {
+      setError(err.message || 'Failed to attach historical file');
+      throw err;
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Group active confirmed files by state (excludes archived / inactive versions)
+  const activeFiles = React.useMemo(
+    () => files.filter((f) => f.is_active !== false && f.is_test !== true && f.status !== 'pending_confirmation'),
+    [files],
+  );
   const stateGroups = React.useMemo(() => {
     const groups: Record<string, SorFileRecord[]> = {};
-    for (const f of files) {
+    for (const f of activeFiles) {
       if (f.state_confirmed && f.state_name) {
         groups[f.state_name] = groups[f.state_name] || [];
         groups[f.state_name].push(f);
       }
     }
     return groups;
-  }, [files]);
+  }, [activeFiles]);
 
   return (
     <div className="space-y-6">
@@ -232,10 +496,115 @@ export const BoqSorComparisonView: React.FC = () => {
           <div className="flex items-center space-x-3 text-xs font-mono bg-slate-50 dark:bg-slate-900/60 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800">
             <Building className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
             <span className="text-slate-600 dark:text-slate-400">
-              {Object.keys(stateGroups).length} State Groups • {files.length} Files Loaded
+              {Object.keys(stateGroups).length} State Groups • {activeFiles.length} Active Files
+              {files.length > activeFiles.length ? ` (${files.length - activeFiles.length} Archived)` : ''}
             </span>
           </div>
         </div>
+
+        {/* Comparison Workspace Selector & Lifecycle Bar */}
+        <div className="mt-4 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <div className="flex items-center space-x-1.5 font-semibold text-slate-700 dark:text-slate-200">
+              <FolderKanban className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              <span>Workspace:</span>
+            </div>
+            <select
+              aria-label="Active Comparison Workspace"
+              value={activeComparisonId}
+              disabled={isWorkspaceBusy || comparisons.length === 0}
+              onChange={(e) => {
+                const chosen = comparisons.find((c) => c.id === e.target.value);
+                if (chosen) selectComparison(chosen);
+              }}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-semibold max-w-[340px]"
+            >
+              {comparisons.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name} [{c.status.toUpperCase()}] ({c.active_file_count ?? 0} files)
+                </option>
+              ))}
+            </select>
+            {activeComparison && (
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase border ${
+                  activeComparison.status === 'active'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : activeComparison.status === 'draft'
+                      ? 'bg-sky-50 text-sky-700 border-sky-200'
+                      : activeComparison.status === 'completed'
+                        ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                }`}
+              >
+                {activeComparison.is_legacy_baseline ? 'Historical Baseline' : activeComparison.status}
+              </span>
+            )}
+            {activeComparison && (
+              <span className="text-[11px] font-mono text-slate-400" title={activeComparison.id}>
+                ID: {activeComparison.id.slice(0, 8)}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <button
+              type="button"
+              disabled={isWorkspaceBusy}
+              onClick={() => setShowNewCompModal(true)}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shadow-sm cursor-pointer disabled:opacity-50"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New Comparison</span>
+            </button>
+            {activeComparison && !activeComparison.is_legacy_baseline && (
+              <>
+                {(activeComparison.status === 'draft' || activeComparison.status === 'active') && (
+                  <button
+                    type="button"
+                    disabled={isWorkspaceBusy}
+                    onClick={() => handleUpdateComparisonStatus('completed')}
+                    className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-semibold"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>Complete</span>
+                  </button>
+                )}
+                {activeComparison.status !== 'archived' && (
+                  <button
+                    type="button"
+                    disabled={isWorkspaceBusy}
+                    onClick={() => handleUpdateComparisonStatus('archived')}
+                    className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 font-semibold"
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                    <span>Archive</span>
+                  </button>
+                )}
+                {(activeComparison.status === 'completed' || activeComparison.status === 'archived') && (
+                  <button
+                    type="button"
+                    disabled={isWorkspaceBusy}
+                    onClick={() => handleUpdateComparisonStatus('active')}
+                    className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 font-semibold"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Reopen</span>
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+
+        {isReadOnly && activeComparison && (
+          <div className="mt-3 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex items-center space-x-2 text-xs text-amber-800 dark:text-amber-200">
+            <Lock className="w-4 h-4 shrink-0" />
+            <span>
+              Viewing <span className="font-bold">{activeComparison.name}</span> ({activeComparison.status}) in read-only reproducibility mode. Click <span className="font-bold">New Comparison</span> to start a fresh workspace.
+            </span>
+          </div>
+        )}
 
         {/* Tab Navigation */}
         <div className="flex items-center space-x-1 mt-6 border-b border-slate-100 dark:border-slate-800 pb-1 overflow-x-auto text-xs font-medium">
@@ -327,10 +696,15 @@ export const BoqSorComparisonView: React.FC = () => {
       {/* Tab 1: Upload & Files */}
       {activeSubTab === 'upload' && (
         <FileUploadSection
+          comparisonId={activeComparisonId}
+          isReadOnly={isReadOnly}
           files={files}
           onUploadFile={handleUploadFile}
           onConfirmFile={handleConfirmFile}
+          onAttachHistoricalFile={handleAttachHistoricalFile}
           onSetActiveVersion={handleSetActiveVersion}
+          onArchiveFile={handleArchiveFile}
+          onRestoreFile={handleRestoreFile}
           onViewSkipped={handleOpenSkippedRows}
           isLoading={isLoading}
         />
@@ -388,15 +762,81 @@ export const BoqSorComparisonView: React.FC = () => {
       )}
 
       {/* Tab 3: Item Matching & Review (Phase 2 Step B) */}
-      {activeSubTab === 'matching' && <ItemMatchingReview key={`matching-${datasetRefreshKey}`} />}
+      {activeSubTab === 'matching' && (
+        <ItemMatchingReview
+          key={`matching-${activeComparisonId}-${datasetRefreshKey}`}
+          comparisonId={activeComparisonId}
+          isReadOnly={isReadOnly}
+          onRefreshSummary={() => setAnalyticsRefreshKey((prev) => prev + 1)}
+        />
+      )}
 
       {/* Phase 3: Analytics, Dashboard, Charts, Insights & Export */}
       {(activeSubTab === 'rate_analysis' || activeSubTab === 'insights' || activeSubTab === 'export') && (
         <ComparisonDashboard
-          key={`dashboard-${datasetRefreshKey}`}
+          key={`dashboard-${activeComparisonId}-${datasetRefreshKey}-${analyticsRefreshKey}-${activeSubTab}`}
+          comparisonId={activeComparisonId}
+          comparisonName={activeComparison?.name}
+          isReadOnly={isReadOnly}
           files={files}
+          activeTab={activeSubTab}
           onBackToMatching={() => setActiveSubTab('matching')}
+          onRefresh={() => {
+            refreshFiles(activeComparisonId);
+            setDatasetRefreshKey((prev) => prev + 1);
+          }}
         />
+      )}
+
+      {/* New Comparison Creation Modal */}
+      {showNewCompModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#0b1426] rounded-2xl border border-slate-200 dark:border-slate-800 max-w-md w-full p-6 shadow-xl space-y-4">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">Start New Fresh Comparison</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Creates an isolated workspace starting with zero files, zero canonical groups, and zero historical metrics.
+            </p>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Comparison Name</label>
+                <input
+                  type="text"
+                  value={newCompName}
+                  onChange={(e) => setNewCompName(e.target.value)}
+                  placeholder="e.g., Rajasthan vs MP Water Supply Tender 2026"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">Tender / Reference Code (optional)</label>
+                <input
+                  type="text"
+                  value={newCompRef}
+                  onChange={(e) => setNewCompRef(e.target.value)}
+                  placeholder="e.g., NIT-2026-RJ-04"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end space-x-2 pt-2 text-xs">
+              <button
+                type="button"
+                onClick={() => setShowNewCompModal(false)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isWorkspaceBusy}
+                onClick={() => createFreshComparison(newCompName, newCompRef)}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold disabled:opacity-50"
+              >
+                {isWorkspaceBusy ? 'Creating...' : 'Create Empty Workspace'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Skipped Rows Modal */}

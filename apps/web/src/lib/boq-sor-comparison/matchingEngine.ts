@@ -1,6 +1,10 @@
 // Matching Engine: Deterministic rule guards, candidate generation, and inter-state classification.
-import { extractAttributes } from './attributeExtractor';
+import { buildAttributeSpecSignature, extractAttributes } from './attributeExtractor';
 import { areUnitsDimensionallyCompatible, getUnitInfo } from './unitNormalizer';
+
+export function getItemCacheKey(item: Pick<SorItemRecord, 'id' | 'file_id' | 'state_name' | 'sheet_name' | 'source_row'>): string {
+  return item.id || `${item.file_id || item.state_name}::${item.sheet_name || ''}::${item.source_row}`;
+}
 
 function generateUUID(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -160,20 +164,159 @@ export function hasSufficientCriticalAttributes(
         attr1.depthMax != null &&
         attr2.depthMax != null
       );
-    case 'Filling / Backfilling':
-    case 'Site Preparation':
-    case 'Steel Reinforcement':
     case 'Brick Work':
     case 'Plastering & Pointing':
     case 'Stone Masonry':
-    case 'Formwork / Shuttering':
+      return attr1.mixRatio != null && attr2.mixRatio != null && attr1.mixRatio === attr2.mixRatio;
+    case 'Drain Covers & Gratings':
+      return (
+        attr1.dimensionsMm != null &&
+        attr2.dimensionsMm != null &&
+        attr1.dimensionsMm === attr2.dimensionsMm &&
+        attr1.thicknessMm === attr2.thicknessMm
+      );
+    case 'Carriage':
+      return attr1.leadDistanceKm != null && attr2.leadDistanceKm != null && attr1.leadDistanceKm === attr2.leadDistanceKm;
     case 'Trenchless Technology':
+      return (
+        (attr1.pipeDiameter != null && attr2.pipeDiameter != null && attr1.pipeDiameter === attr2.pipeDiameter) ||
+        (attr1.pipeDiaRangeMm != null && attr2.pipeDiaRangeMm != null && attr1.pipeDiaRangeMm === attr2.pipeDiaRangeMm)
+      );
+    case 'Filling / Backfilling':
+    case 'Site Preparation':
+    case 'Steel Reinforcement':
+    case 'Formwork / Shuttering':
     case 'IoT & Instrumentation':
     case 'Specialized Equipment / Robotics':
       return true;
     default:
       return false;
   }
+}
+
+/**
+ * Shared deterministic guard checking whether two items have mutually exclusive
+ * technical specifications (lead, diameter, dimensions, thickness, mix ratio, RCC/PCC,
+ * electrical ratings, vehicle model, component type, or structural location).
+ */
+export function checkSpecContradictions(
+  itemA: SorItemRecord,
+  attrA: ParsedItemAttributes,
+  itemB: SorItemRecord,
+  attrB: ParsedItemAttributes,
+  mode: 'cross_state' | 'intra_state',
+): string | null {
+  const mismatch = (a: unknown, b: unknown, strictPresence = false): boolean => {
+    const hasA = a != null && a !== '';
+    const hasB = b != null && b !== '';
+    if (hasA && hasB) return a !== b;
+    if ((mode === 'intra_state' || strictPresence) && (hasA || hasB)) return true;
+    return false;
+  };
+
+  // Carriage lead distance & carried material
+  if (mismatch(attrA.leadDistanceKm, attrB.leadDistanceKm, attrA.category === 'Carriage')) {
+    return `Lead distance mismatch (${attrA.leadDistanceKm ?? 'unspecified'}km vs ${attrB.leadDistanceKm ?? 'unspecified'}km)`;
+  }
+  if (mismatch(attrA.carriageMaterial, attrB.carriageMaterial, attrA.category === 'Carriage')) {
+    return `Carriage material mismatch (${attrA.carriageMaterial ?? 'unspecified'} vs ${attrB.carriageMaterial ?? 'unspecified'})`;
+  }
+
+  // Pipe / Trenchless / Valve diameter range & outer diameter
+  if (mismatch(attrA.pipeDiaRangeMm, attrB.pipeDiaRangeMm, true)) {
+    return `Diameter range mismatch (${attrA.pipeDiaRangeMm ?? 'unspecified'} vs ${attrB.pipeDiaRangeMm ?? 'unspecified'})`;
+  }
+  if (
+    (attrA.category === 'Trenchless Technology' || attrA.category === 'Drain Covers & Gratings') &&
+    (mismatch(attrA.pipeDiameter, attrB.pipeDiameter, true) || mismatch(attrA.pipeOuterDiameter, attrB.pipeOuterDiameter))
+  ) {
+    return `Pipe diameter mismatch (${attrA.pipeDiameter ?? 'unspecified'}mm vs ${attrB.pipeDiameter ?? 'unspecified'}mm)`;
+  }
+
+  // Concrete reinforcement type (RCC vs PCC)
+  if (mismatch(attrA.concreteType, attrB.concreteType)) {
+    return `Concrete type mismatch (${attrA.concreteType ?? 'unspecified'} vs ${attrB.concreteType ?? 'unspecified'})`;
+  }
+
+  // Mix ratio (Concrete, Brick Work, Stone Masonry, Plastering)
+  if (mismatch(attrA.mixRatio, attrB.mixRatio, mode === 'intra_state' && ['Concrete', 'Brick Work', 'Stone Masonry', 'Plastering & Pointing'].includes(attrA.category))) {
+    return `Mix ratio mismatch (${attrA.mixRatio ?? 'unspecified'} vs ${attrB.mixRatio ?? 'unspecified'})`;
+  }
+
+  // Physical dimensions, thickness, span, length bands (covers, chambers, house sewer pipes, H-beams)
+  if (mismatch(attrA.dimensionsMm, attrB.dimensionsMm, true)) {
+    return `Dimensions mismatch (${attrA.dimensionsMm ?? 'unspecified'}mm vs ${attrB.dimensionsMm ?? 'unspecified'}mm)`;
+  }
+  if (mismatch(attrA.thicknessMm, attrB.thicknessMm, true)) {
+    return `Thickness mismatch (${attrA.thicknessMm ?? 'unspecified'}mm vs ${attrB.thicknessMm ?? 'unspecified'}mm)`;
+  }
+  if (mismatch(attrA.spanRangeMm, attrB.spanRangeMm, true)) {
+    return `Span range mismatch (${attrA.spanRangeMm ?? 'unspecified'}mm vs ${attrB.spanRangeMm ?? 'unspecified'}mm)`;
+  }
+  if (mismatch(attrA.lengthRangeM, attrB.lengthRangeM, true)) {
+    return `Length/span specification mismatch (${attrA.lengthRangeM ?? 'unspecified'}m vs ${attrB.lengthRangeM ?? 'unspecified'}m)`;
+  }
+
+  // Aggregate size & road screening/grading type
+  if (mismatch(attrA.aggregateSizeMm, attrB.aggregateSizeMm)) {
+    return `Aggregate size mismatch (${attrA.aggregateSizeMm ?? 'unspecified'}mm vs ${attrB.aggregateSizeMm ?? 'unspecified'}mm)`;
+  }
+  if (mismatch(attrA.screeningOrGradingType, attrB.screeningOrGradingType, true)) {
+    return `Screening/grading type mismatch (${attrA.screeningOrGradingType ?? 'unspecified'} vs ${attrB.screeningOrGradingType ?? 'unspecified'})`;
+  }
+
+  // Electrical, mechanical, paint & vehicle specs
+  if (mismatch(attrA.electricalVoltageKv, attrB.electricalVoltageKv, mode === 'intra_state')) {
+    return `Voltage rating mismatch (${attrA.electricalVoltageKv ?? 'unspecified'} vs ${attrB.electricalVoltageKv ?? 'unspecified'})`;
+  }
+  if (mismatch(attrA.electricalCapacityKva, attrB.electricalCapacityKva, true)) {
+    return `Capacity rating mismatch (${attrA.electricalCapacityKva ?? 'unspecified'} vs ${attrB.electricalCapacityKva ?? 'unspecified'})`;
+  }
+  if (mismatch(attrA.cableAreaSqmm, attrB.cableAreaSqmm, true)) {
+    return `Cable cross-section mismatch (${attrA.cableAreaSqmm ?? 'unspecified'} sq.mm vs ${attrB.cableAreaSqmm ?? 'unspecified'} sq.mm)`;
+  }
+  if (mismatch(attrA.mechanicalRatingKn, attrB.mechanicalRatingKn, true)) {
+    return `Mechanical strength mismatch (${attrA.mechanicalRatingKn ?? 'unspecified'}kN vs ${attrB.mechanicalRatingKn ?? 'unspecified'}kN)`;
+  }
+  if (mismatch(attrA.conductorOrWireGauge, attrB.conductorOrWireGauge, true)) {
+    return `Conductor/wire gauge mismatch (${attrA.conductorOrWireGauge ?? 'unspecified'} vs ${attrB.conductorOrWireGauge ?? 'unspecified'})`;
+  }
+  if (mismatch(attrA.stayDiaMm, attrB.stayDiaMm, true)) {
+    return `Stay set diameter mismatch (${attrA.stayDiaMm ?? 'unspecified'}mm vs ${attrB.stayDiaMm ?? 'unspecified'}mm)`;
+  }
+  if (mismatch(attrA.voltageClass, attrB.voltageClass, true)) {
+    return `Voltage class mismatch (${attrA.voltageClass ?? 'unspecified'} vs ${attrB.voltageClass ?? 'unspecified'})`;
+  }
+  if (mismatch(attrA.insulatorType, attrB.insulatorType, true)) {
+    return `Insulator type mismatch (${attrA.insulatorType ?? 'unspecified'} vs ${attrB.insulatorType ?? 'unspecified'})`;
+  }
+  if (mismatch(attrA.volumePerUnitCmt, attrB.volumePerUnitCmt, true)) {
+    return `Volume per unit mismatch (${attrA.volumePerUnitCmt ?? 'unspecified'} cmt vs ${attrB.volumePerUnitCmt ?? 'unspecified'} cmt)`;
+  }
+  if (mismatch(attrA.paintType, attrB.paintType, true)) {
+    return `Paint specification mismatch (${attrA.paintType ?? 'unspecified'} vs ${attrB.paintType ?? 'unspecified'})`;
+  }
+  if (mismatch(attrA.vehicleModelOrGvw, attrB.vehicleModelOrGvw, true)) {
+    return `Vehicle specification mismatch (${attrA.vehicleModelOrGvw ?? 'unspecified'} vs ${attrB.vehicleModelOrGvw ?? 'unspecified'})`;
+  }
+  if (mismatch(attrA.electricalComponentType, attrB.electricalComponentType, true)) {
+    return `Equipment component mismatch (${attrA.electricalComponentType ?? 'unspecified'} vs ${attrB.electricalComponentType ?? 'unspecified'})`;
+  }
+  if (mismatch(attrA.structuralLocation, attrB.structuralLocation)) {
+    return `Structural element/location mismatch (${attrA.structuralLocation ?? 'unspecified'} vs ${attrB.structuralLocation ?? 'unspecified'})`;
+  }
+  if (mismatch(attrA.spacingOrCentre, attrB.spacingOrCentre)) {
+    return `Spacing/centre mismatch (${attrA.spacingOrCentre ?? 'unspecified'} vs ${attrB.spacingOrCentre ?? 'unspecified'})`;
+  }
+
+  // Raw summary rows ("Total") must never merge with detailed items
+  const rawA = (itemA.raw_description || '').trim().toLowerCase();
+  const rawB = (itemB.raw_description || '').trim().toLowerCase();
+  if ((rawA === 'total' || rawB === 'total') && rawA !== rawB) {
+    return 'Summary row mismatch (Total row cannot merge with line item)';
+  }
+
+  return null;
 }
 
 export function evaluatePair(
@@ -207,9 +350,9 @@ export function evaluatePair(
     };
   }
 
-  // 2. Extract structured civil attributes
-  const attr1 = cachedAttr1 || extractAttributes(sourceItem.full_description, sourceItem.unit);
-  const attr2 = cachedAttr2 || extractAttributes(targetItem.full_description, targetItem.unit);
+  // 2. Extract structured civil attributes (using raw_description to avoid parent header poisoning)
+  const attr1 = cachedAttr1 || extractAttributes(sourceItem.full_description, sourceItem.unit, sourceItem.raw_description);
+  const attr2 = cachedAttr2 || extractAttributes(targetItem.full_description, targetItem.unit, targetItem.raw_description);
 
   // Deterministic Guard: Backfilling / Earth Filling vs Excavation
   const isExcavationA = attr1.category === 'Excavation' || (/\bexcavat/i.test(sourceItem.full_description) && !/\b(filling|backfilling|refilling)\b/i.test(sourceItem.full_description));
@@ -264,6 +407,23 @@ export function evaluatePair(
     };
   }
 
+  // Generalized Engineering Specification Contradiction Guard
+  const specContradiction = checkSpecContradictions(sourceItem, attr1, targetItem, attr2, 'cross_state');
+  if (specContradiction) {
+    return {
+      pair_hash: pairHash,
+      source_item: sourceItem,
+      target_item: targetItem,
+      source_state: sourceItem.state_name,
+      target_state: targetItem.state_name,
+      match_class: 'Not comparable',
+      confidence: 18,
+      reasoning: `Deterministic reject: ${specContradiction}`,
+      scope_differences: [specContradiction],
+      status: 'pending',
+    };
+  }
+
   // 4. Pipe Laying Guards
   if (attr1.category === 'Pipe Laying' || attr2.category === 'Pipe Laying') {
     // Pipe Material Check (Strict: Different pipe materials never match)
@@ -282,13 +442,17 @@ export function evaluatePair(
       };
     }
 
-    // Pipe Diameter Check
+  // Pipe Diameter Check
     if (attr1.pipeDiameter !== attr2.pipeDiameter) {
       const matchInnerOuter =
-        (attr1.pipeOuterDiameter && attr1.pipeDiameter === attr2.pipeDiameter) ||
-        (attr2.pipeOuterDiameter && attr2.pipeDiameter === attr1.pipeDiameter);
+        (attr1.pipeOuterDiameter && attr1.pipeOuterDiameter === attr2.pipeDiameter) ||
+        (attr2.pipeOuterDiameter && attr2.pipeOuterDiameter === attr1.pipeDiameter);
 
-      if (!matchInnerOuter) {
+      if (matchInnerOuter) {
+        scopeDifferences.push(
+          `Diameter basis difference: OD/ID comparison (${attr1.pipeDiameter ?? 'none'}mm ID / ${attr1.pipeOuterDiameter ?? 'none'}mm OD vs ${attr2.pipeDiameter ?? 'none'}mm ID / ${attr2.pipeOuterDiameter ?? 'none'}mm OD)`,
+        );
+      } else {
         return {
           pair_hash: pairHash,
           source_item: sourceItem,
@@ -327,8 +491,13 @@ export function evaluatePair(
       }
     }
 
-    if ((attr1.pipeClass === 'SN8' && !attr2.pipeClass) || (attr2.pipeClass === 'SN8' && !attr1.pipeClass)) {
-      scopeDifferences.push('Stiffness class: SN8 specified on one side only');
+    if ((attr1.pipeClass && !attr2.pipeClass) || (!attr1.pipeClass && attr2.pipeClass)) {
+      const knownClass = attr1.pipeClass || attr2.pipeClass;
+      scopeDifferences.push(
+        knownClass === 'SN8'
+          ? 'Stiffness class: SN8 specified on one side only'
+          : `Pipe class specified on one side only (${knownClass})`,
+      );
     }
 
     // Pipe Application Standard Check (e.g. IS 15328 Non-Pressure Sewer vs IS 4985 Pressure)
@@ -421,6 +590,11 @@ export function evaluatePair(
   }
 
   if (attr1.category === 'Concrete' && attr2.category === 'Concrete') {
+    if ((attr1.concreteType && !attr2.concreteType) || (!attr1.concreteType && attr2.concreteType)) {
+      scopeDifferences.push(
+        `Concrete reinforcement type specified on one side only (${attr1.concreteType || attr2.concreteType} vs unspecified)`,
+      );
+    }
     const desc1 = sourceItem.full_description.toLowerCase();
     const desc2 = targetItem.full_description.toLowerCase();
     const isDesign1 = desc1.includes('design mix');
@@ -485,7 +659,7 @@ export function evaluatePair(
   if (attr1.category === 'Manhole' && attr2.category === 'Manhole') {
     if (attr1.manholeDia && attr2.manholeDia) {
       const diaDiff = Math.abs(attr1.manholeDia - attr2.manholeDia);
-      if (diaDiff > 150) {
+      if (diaDiff > 50) {
         return {
           pair_hash: pairHash,
           source_item: sourceItem,
@@ -521,6 +695,10 @@ export function evaluatePair(
         scope_differences: [`Manhole construction mismatch: ${attr1.manholeConstruction} vs ${attr2.manholeConstruction}`],
         status: 'pending',
       };
+    } else if ((attr1.manholeConstruction && !attr2.manholeConstruction) || (!attr1.manholeConstruction && attr2.manholeConstruction)) {
+      scopeDifferences.push(
+        `Manhole construction type specified on one side only (${attr1.manholeConstruction || attr2.manholeConstruction})`,
+      );
     }
   }
 
@@ -743,6 +921,7 @@ export function computeCanonicalGroupKey(
   category: string,
   canonicalName: string,
   unit: string,
+  specSignature = '',
 ): string {
   const normCat = (category || 'Other').trim().toLowerCase();
   const normName = (canonicalName || 'item')
@@ -750,7 +929,9 @@ export function computeCanonicalGroupKey(
     .toLowerCase()
     .replace(/\s+/g, ' ');
   const normUnit = (unit || 'unit').trim().toLowerCase();
-  return `${normCat}:::${normName}:::${normUnit}`;
+  return specSignature
+    ? `${normCat}:::${normName}:::${normUnit}:::${specSignature}`
+    : `${normCat}:::${normName}:::${normUnit}`;
 }
 
 export function deterministicUuid(key: string): string {
@@ -805,18 +986,37 @@ export function isSameCanonicalSpec(
   const unitInfoB = getUnitInfo(itemB.unit);
   if (unitInfoA?.canonicalUnit && unitInfoB?.canonicalUnit) {
     if (unitInfoA.canonicalUnit !== unitInfoB.canonicalUnit) return false;
+  } else if ((itemA.unit_norm || itemA.unit || '').toLowerCase() !== (itemB.unit_norm || itemB.unit || '').toLowerCase()) {
+    return false;
+  }
+
+  // Strict engineering specification check across ALL categories
+  if (checkSpecContradictions(itemA, attrA, itemB, attrB, 'intra_state')) {
+    return false;
   }
 
   if (attrA.category === 'Pipe Laying' || attrB.category === 'Pipe Laying') {
     if (attrA.pipeMaterial !== attrB.pipeMaterial) return false;
     if (attrA.pipeDiameter !== attrB.pipeDiameter) return false;
+    if (attrA.pipeOuterDiameter !== attrB.pipeOuterDiameter) return false;
     if (attrA.pipeClass !== attrB.pipeClass) return false;
     if (attrA.pipeStandard !== attrB.pipeStandard) return false;
+    if (attrA.pipeSupplyIncluded != null && attrB.pipeSupplyIncluded != null && attrA.pipeSupplyIncluded !== attrB.pipeSupplyIncluded) {
+      return false;
+    }
+  }
+
+  if (attrA.category === 'Trenchless Technology' || attrB.category === 'Trenchless Technology') {
+    if (attrA.pipeDiameter !== attrB.pipeDiameter) return false;
+    if (attrA.pipeOuterDiameter !== attrB.pipeOuterDiameter) return false;
+    if (attrA.pipeDiaRangeMm !== attrB.pipeDiaRangeMm) return false;
+    if (attrA.pipeMaterial !== attrB.pipeMaterial) return false;
   }
 
   if (attrA.category === 'Concrete' || attrB.category === 'Concrete') {
     if (attrA.concreteGrade !== attrB.concreteGrade) return false;
     if (attrA.mixRatio !== attrB.mixRatio) return false;
+    if (attrA.concreteType !== attrB.concreteType) return false;
   }
 
   if (attrA.category === 'Timbering' || attrB.category === 'Timbering') {
@@ -839,6 +1039,7 @@ export function isSameCanonicalSpec(
 
   if (attrA.category === 'Manhole' || attrB.category === 'Manhole') {
     if (attrA.manholeDia !== attrB.manholeDia) return false;
+    if (attrA.manholeDepth !== attrB.manholeDepth) return false;
     if (attrA.manholeConstruction !== attrB.manholeConstruction) return false;
     const isRingA = /\b(circular\s*ring|extra\s*depth)\b/i.test(itemA.raw_description || itemA.full_description);
     const isRingB = /\b(circular\s*ring|extra\s*depth)\b/i.test(itemB.raw_description || itemB.full_description);
@@ -849,32 +1050,47 @@ export function isSameCanonicalSpec(
     if (attrA.pipeDiameter !== attrB.pipeDiameter) return false;
   }
 
+  // Prevent shared hierarchical parent text from merging different leaf items
+  const rawA = (itemA.raw_description || '').trim();
+  const rawB = (itemB.raw_description || '').trim();
+  if (rawA && rawB) {
+    const rawTokensA = tokenizeText(rawA);
+    const rawTokensB = tokenizeText(rawB);
+    if (rawTokensA.size >= 2 && rawTokensB.size >= 2) {
+      const rawJaccard = calculateJaccard(rawA, rawB);
+      if (rawJaccard < 0.35) return false;
+    }
+  }
+
   const jaccard = calculateJaccard(itemA.full_description, itemB.full_description);
-  if (jaccard < 0.25) return false;
+  if (jaccard < 0.35) return false;
 
   return true;
 }
 
 export function buildCanonicalGroups(
   items: (SorItemRecord & { filename?: string })[],
+  options?: { comparisonId?: string },
 ): {
   groups: SorItemGroupRecord[];
   allPairs: SorMatchRecord[];
 } {
   const groups: SorItemGroupRecord[] = [];
   const allPairs: SorMatchRecord[] = [];
+  const usedGroupIds = new Set<string>();
+  const comparisonId = options?.comparisonId;
 
-  // Precompute and cache attributes for all items once (O(N) instead of O(N^2))
+  // Precompute and cache attributes using unique per-file/sheet/row key (prevents same-state row collisions)
   const attrCache = new Map<string, ParsedItemAttributes>();
   for (const item of items) {
-    const key = `${item.state_name}_${item.source_row}`;
-    attrCache.set(key, extractAttributes(item.full_description, item.unit));
+    const key = getItemCacheKey(item);
+    attrCache.set(key, extractAttributes(item.full_description, item.unit, item.raw_description));
   }
 
   // 1. Group items across states
   for (const item of items) {
-    const itemKey = `${item.state_name}_${item.source_row}`;
-    const itemAttr = attrCache.get(itemKey) || extractAttributes(item.full_description, item.unit);
+    const itemKey = getItemCacheKey(item);
+    const itemAttr = attrCache.get(itemKey) || extractAttributes(item.full_description, item.unit, item.raw_description);
     let matchedGroup: SorItemGroupRecord | null = null;
     let bestEval: SorMatchRecord | null = null;
 
@@ -885,12 +1101,14 @@ export function buildCanonicalGroups(
       const sameStateMem = (group.members || []).find((m) => m.state_name === item.state_name);
       if (sameStateMem) {
         // Intra-state check: must be IDENTICAL canonical spec
-        const sameMemKey = `${sameStateMem.state_name}_${sameStateMem.item?.source_row}`;
-        const sameMemAttr = attrCache.get(sameMemKey) || extractAttributes(sameStateMem.item?.full_description || '', sameStateMem.item?.unit || null);
+        const sameMemKey = sameStateMem.item ? getItemCacheKey(sameStateMem.item) : `${sameStateMem.file_id}::${sameStateMem.item_id}`;
+        const sameMemAttr =
+          attrCache.get(sameMemKey) ||
+          extractAttributes(sameStateMem.item?.full_description || '', sameStateMem.item?.unit || null, sameStateMem.item?.raw_description);
         if (sameStateMem.item && isSameCanonicalSpec(sameStateMem.item, sameMemAttr, item, itemAttr)) {
           matchedGroup = group;
           bestEval = {
-            pair_hash: generatePairHash(`${sameStateMem.state_name}_${sameStateMem.item.source_row}`, `${item.state_name}_${item.source_row}`),
+            pair_hash: generatePairHash(sameMemKey, itemKey),
             source_item: sameStateMem.item,
             target_item: item,
             source_state: sameStateMem.state_name,
@@ -912,7 +1130,7 @@ export function buildCanonicalGroups(
       const exemplar = group.members?.[0]?.item;
       if (!exemplar) continue;
 
-      const exemplarKey = `${exemplar.state_name}_${exemplar.source_row}`;
+      const exemplarKey = getItemCacheKey(exemplar);
       const evalResult = evaluatePair(exemplar, item, attrCache.get(exemplarKey), itemAttr);
 
       if (evalResult.match_class !== 'Not comparable') {
@@ -950,12 +1168,13 @@ export function buildCanonicalGroups(
         }
       }
 
-      const memberId = deterministicUuid(`${matchedGroup.id}::${item.id || item.state_name + '_' + item.source_row}`);
+      const memberId = deterministicUuid(`${matchedGroup.id}::${itemKey}`);
 
       const member: SorItemGroupMemberRecord = {
         id: memberId,
+        ...(comparisonId ? { comparison_id: comparisonId } : {}),
         group_id: matchedGroup.id,
-        item_id: item.id || deterministicUuid(`item::${item.state_name}_${item.source_row}`),
+        item_id: item.id || deterministicUuid(`item::${itemKey}`),
         file_id: item.file_id,
         state_name: item.state_name,
         match_class: matchClass,
@@ -966,6 +1185,7 @@ export function buildCanonicalGroups(
         item,
         source_rows: [item.source_row],
         source_files: item.filename ? [item.filename] : [],
+        source_file_ids: item.file_id ? [item.file_id] : [],
       };
       matchedGroup.members = matchedGroup.members || [];
       matchedGroup.members.push(member);
@@ -973,13 +1193,20 @@ export function buildCanonicalGroups(
     } else {
       const cleanName = formatCanonicalTitle(item);
       const groupUnit = item.unit_norm || item.unit || 'unit';
-      const groupKey = computeCanonicalGroupKey(itemAttr.category, cleanName, groupUnit);
-      
-      const groupId = deterministicUuid(groupKey);
-      const anchorMemberId = deterministicUuid(`${groupId}::${item.id || item.state_name + '_' + item.source_row}`);
+      const specSig = buildAttributeSpecSignature(itemAttr);
+      let groupKey = computeCanonicalGroupKey(itemAttr.category, cleanName, groupUnit, specSig);
+      const idSeedPrefix = comparisonId ? `${comparisonId}:::` : '';
+      let groupId = deterministicUuid(`${idSeedPrefix}${groupKey}`);
+      if (usedGroupIds.has(groupId)) {
+        groupKey = `${groupKey}:::${itemKey}`;
+        groupId = deterministicUuid(`${idSeedPrefix}${groupKey}`);
+      }
+      usedGroupIds.add(groupId);
+      const anchorMemberId = deterministicUuid(`${groupId}::${itemKey}`);
 
       const newGroup: SorItemGroupRecord = {
         id: groupId,
+        ...(comparisonId ? { comparison_id: comparisonId } : {}),
         canonical_name: cleanName,
         category: itemAttr.category,
         canonical_unit: groupUnit,
@@ -989,8 +1216,9 @@ export function buildCanonicalGroups(
         members: [
           {
             id: anchorMemberId,
+            ...(comparisonId ? { comparison_id: comparisonId } : {}),
             group_id: groupId,
-            item_id: item.id || deterministicUuid(`item::${item.state_name}_${item.source_row}`),
+            item_id: item.id || deterministicUuid(`item::${itemKey}`),
             file_id: item.file_id,
             state_name: item.state_name,
             match_class: 'Conditional', // Anchor placeholder
@@ -1001,6 +1229,7 @@ export function buildCanonicalGroups(
             item,
             source_rows: [item.source_row],
             source_files: item.filename ? [item.filename] : [],
+            source_file_ids: item.file_id ? [item.file_id] : [],
           },
         ],
       };
@@ -1027,6 +1256,7 @@ export function buildCanonicalGroups(
         m.state_rate_status = 'consolidated';
         m.selected_rate_ex_gst = m.item?.rate_ex_gst ?? null;
         m.distinct_state_rates = m.item?.rate_ex_gst != null ? [m.item.rate_ex_gst] : [];
+        m.source_file_ids = Array.from(new Set(m.source_file_ids || (m.file_id ? [m.file_id] : [])));
         m.description_variants = [(m.item?.raw_description || m.item?.full_description || '').trim()].filter(Boolean);
         consolidatedMembers.push(m);
       } else {
@@ -1043,6 +1273,9 @@ export function buildCanonicalGroups(
         const allFiles = Array.from(
           new Set(stateMems.flatMap((m) => m.source_files || ((m.item as any)?.filename ? [(m.item as any).filename] : []))),
         );
+        const allFileIds = Array.from(
+          new Set(stateMems.flatMap((m) => m.source_file_ids || (m.file_id ? [m.file_id] : []))),
+        );
         const descriptionVariants = Array.from(
           new Set(stateMems.map((m) => (m.item?.raw_description || m.item?.full_description || '').trim()).filter(Boolean)),
         );
@@ -1054,6 +1287,7 @@ export function buildCanonicalGroups(
           primary.distinct_state_rates = distinctRates;
           primary.source_rows = allSourceRows;
           primary.source_files = allFiles;
+          primary.source_file_ids = allFileIds;
           primary.description_variants = descriptionVariants;
           consolidatedMembers.push(primary);
         } else {
@@ -1064,6 +1298,7 @@ export function buildCanonicalGroups(
           primary.distinct_state_rates = distinctRates;
           primary.source_rows = allSourceRows;
           primary.source_files = allFiles;
+          primary.source_file_ids = allFileIds;
           primary.description_variants = descriptionVariants;
           primary.warnings.push(
             isMultiFile

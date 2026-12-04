@@ -15,6 +15,51 @@ export type GstBasis = 'ex_gst' | 'incl_gst' | 'unknown';
 export type FileStatus = 'uploaded' | 'pending_confirmation' | 'extracted' | 'error';
 export type DocumentDiscipline = 'Civil' | 'Electrical' | 'Mechanical' | 'Plumbing' | 'General' | 'Other';
 
+export type ComparisonStatus = 'draft' | 'active' | 'completed' | 'archived' | 'historical';
+export type ComparisonFileAssociationType = 'uploaded' | 'reused_historical' | 'legacy_backfill';
+
+export interface SorComparisonRecord {
+  id: string;
+  name: string;
+  reference_code?: string | null;
+  status: ComparisonStatus;
+  is_legacy_baseline: boolean;
+  is_test?: boolean;
+  created_by: string;
+  created_by_employee_id?: string | null;
+  created_at: string;
+  updated_at?: string;
+  completed_at?: string | null;
+  archived_at?: string | null;
+  file_count?: number;
+  active_file_count?: number;
+  states_list?: string[];
+}
+
+export interface SorComparisonFileRecord {
+  id: string;
+  comparison_id: string;
+  file_id: string;
+  association_type: ComparisonFileAssociationType;
+  source_comparison_id?: string | null;
+  source_comparison_name?: string | null;
+  is_active: boolean;
+  added_by: string;
+  added_by_employee_id?: string | null;
+  added_at: string;
+  removed_at?: string | null;
+  removed_by?: string | null;
+}
+
+export interface HistoricalFileReuseCandidate {
+  file: SorFileRecord;
+  source_comparison_id: string | null;
+  source_comparison_name: string | null;
+  source_comparison_status?: ComparisonStatus | null;
+  association_type?: ComparisonFileAssociationType;
+  added_at?: string;
+}
+
 export interface SorFileRecord {
   id: string;
   filename: string;
@@ -47,6 +92,19 @@ export interface SorFileRecord {
   skipped_rows_count: number;
   status: FileStatus;
   created_at: string;
+  // Computed provenance & lifecycle metadata (derived from DB columns without DDL changes)
+  file_origin?: 'sample' | 'uploaded';
+  archive_state?: 'active' | 'superseded_version' | 'archived';
+  active_items_count?: number;
+  group_membership_count?: number;
+  // Comparison-local association provenance
+  comparison_id?: string;
+  association_type?: ComparisonFileAssociationType;
+  source_comparison_id?: string | null;
+  source_comparison_name?: string | null;
+  added_by?: string | null;
+  added_at?: string | null;
+  comparison_is_active?: boolean;
 }
 
 export interface SorItemRecord {
@@ -126,6 +184,30 @@ export interface ParsedItemAttributes {
   toolingOrMethod?: string | null;
   stagingOrFormworkDetails?: string | null;
   roadWorkType?: string | null;
+  // Generalized engineering technical specification attributes (Phase 4.3.9.38)
+  carriageMaterial?: string | null;
+  concreteType?: 'RCC' | 'PCC' | null;
+  pipeDiaRangeMm?: string | null;
+  dimensionsMm?: string | null;
+  thicknessMm?: number | null;
+  spanRangeMm?: string | null;
+  lengthRangeM?: string | null;
+  aggregateSizeMm?: number | null;
+  screeningOrGradingType?: string | null;
+  electricalVoltageKv?: string | null;
+  electricalCapacityKva?: string | null;
+  cableAreaSqmm?: number | null;
+  mechanicalRatingKn?: number | null;
+  conductorOrWireGauge?: string | null;
+  stayDiaMm?: number | null;
+  voltageClass?: 'HT' | 'LT' | null;
+  insulatorType?: 'Disc' | 'Pin' | null;
+  spacingOrCentre?: string | null;
+  volumePerUnitCmt?: number | null;
+  paintType?: string | null;
+  vehicleModelOrGvw?: string | null;
+  electricalComponentType?: string | null;
+  structuralLocation?: string | null;
   [key: string]: unknown;
 }
 
@@ -148,6 +230,7 @@ export type ReviewStatus = 'pending' | 'approved' | 'rejected' | 'promoted_stron
 
 export interface SorItemGroupRecord {
   id: string;
+  comparison_id?: string;
   canonical_name: string;
   category: string;
   canonical_unit: string;
@@ -161,6 +244,7 @@ export interface SorItemGroupRecord {
 
 export interface SorItemGroupMemberRecord {
   id?: string;
+  comparison_id?: string;
   group_id: string;
   item_id: string;
   file_id: string;
@@ -180,11 +264,13 @@ export interface SorItemGroupMemberRecord {
   selected_rate_ex_gst?: number | null;
   source_rows?: number[];
   source_files?: string[];
+  source_file_ids?: string[];
   description_variants?: string[];
 }
 
 export interface SorMatchAuditRecord {
   id?: string;
+  comparison_id?: string;
   match_id?: string | null;
   group_id?: string | null;
   member_id?: string | null;
@@ -260,18 +346,26 @@ export interface PaginationParams {
   conflictsOnly?: boolean;
   statusFilter?: string;
   search?: string;
+  originFilter?: 'all' | 'uploaded' | 'sample' | 'archived';
+  comparisonId?: string;
 }
 
 export interface DashboardMetricSummary {
+  comparison_id?: string;
   totalItems: number;
   totalGroups: number;
   totalStates: number;
   statesList: string[];
   totalFiles: number;
+  activeFilesCount?: number;
+  sampleFilesCount?: number;
+  archivedFilesCount?: number;
   tier1Count: number;
   tier2Count: number;
   conflictCount: number;
   pendingReviewCount: number;
+  approvedReviewCount?: number;
+  rejectedReviewCount?: number;
   stateCounts: Record<string, number>;
   categoryDistribution: { category: string; count: number; percentage: number }[];
 }
