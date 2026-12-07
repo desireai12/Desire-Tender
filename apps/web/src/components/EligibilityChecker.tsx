@@ -412,6 +412,67 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [otherConditionsOpen, setOtherConditionsOpen] = useState<boolean>(false);
   const [processingProgress, setProcessingProgress] = useState<TenderProcessingProgressSnapshot | null>(null);
+  const [resumableJob, setResumableJob] = useState<{
+    job_id: string;
+    storage_path: string;
+    filename: string;
+    tender_title?: string;
+    project_category?: string;
+    jv_mode?: EvaluationJvMode;
+    jv_partner_id?: string;
+    status: string;
+    pause_reason?: string | null;
+    quota_state?: string;
+    total_pages?: number;
+    pages_processed?: number;
+    completed_batches?: number;
+    total_batches?: number;
+  } | null>(null);
+
+  const RESUMABLE_JOB_STORAGE_KEY = 'desire_active_eligibility_job';
+  const MAX_TENDER_PDF_BYTES_UI = 35 * 1024 * 1024; // 35 MB D4 maximum
+
+  const persistResumableJob = (job: typeof resumableJob) => {
+    setResumableJob(job);
+    try {
+      if (typeof localStorage !== 'undefined') {
+        if (job) {
+          localStorage.setItem(RESUMABLE_JOB_STORAGE_KEY, JSON.stringify(job));
+        } else {
+          localStorage.removeItem(RESUMABLE_JOB_STORAGE_KEY);
+        }
+      }
+    } catch {}
+  };
+
+  // Restore any paused/in-progress assessment checkpoint on browser refresh (Phase D4)
+  useEffect(() => {
+    const restorePausedJob = async () => {
+      try {
+        if (typeof localStorage === 'undefined') return;
+        const raw = localStorage.getItem(RESUMABLE_JOB_STORAGE_KEY);
+        if (!raw) return;
+        const saved = JSON.parse(raw);
+        if (!saved?.job_id) return;
+        setResumableJob(saved);
+        const token = localStorage.getItem('desire_session_token') || localStorage.getItem('token') || '';
+        const resp = await fetch(`${API_BASE_URL}/tender/job-status?job_id=${encodeURIComponent(saved.job_id)}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (resp.ok) {
+          const payload = await resp.json().catch(() => null);
+          if (payload?.job) {
+            if (payload.job.status === 'COMPLETED') {
+              persistResumableJob(null);
+            } else {
+              persistResumableJob(payload.job);
+            }
+          }
+        }
+      } catch {}
+    };
+    restorePausedJob();
+  }, []);
 
   // Consume initialTender if passed from Tracker / Dashboard
   useEffect(() => {
@@ -440,12 +501,20 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     fetchCompanies();
   }, []);
 
-  // Run Dynamic AI Tender Analysis
-  const handleRunAnalysis = async (e?: React.FormEvent) => {
+  // Run Dynamic AI Tender Analysis (or Resume a Durable Checkpoint — Phase D4)
+  const handleRunAnalysis = async (e?: React.FormEvent, resumeTarget?: NonNullable<typeof resumableJob>) => {
     if (e) e.preventDefault();
-    const jvValidation = validateEligibilitySubmissionJvConfig(jvMode, selectedJvPartnerId);
+    const effectiveJvMode = resumeTarget?.jv_mode || jvMode;
+    const effectiveJvPartnerId = resumeTarget?.jv_partner_id ?? selectedJvPartnerId;
+    const jvValidation = validateEligibilitySubmissionJvConfig(effectiveJvMode, effectiveJvPartnerId);
     if (!jvValidation.valid) {
       setAnalysisError(jvValidation.error || 'Please select a JV Partner before running With JV analysis.');
+      return;
+    }
+
+    if (!resumeTarget && tenderFile && tenderFile.size > MAX_TENDER_PDF_BYTES_UI) {
+      const sizeMb = (tenderFile.size / (1024 * 1024)).toFixed(1);
+      setAnalysisError(`[FILE_TOO_LARGE] ${tenderFile.name} (${sizeMb} MB) exceeds the 35.0 MB maximum tender PDF limit.`);
       return;
     }
 
@@ -454,20 +523,28 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     setAnalysisError(null);
     setIsStoredReport(false);
 
-    const activeFilename = tenderFile ? tenderFile.name : (tenderTitleInput || 'uploaded_document.pdf');
+    const activeFilename = resumeTarget?.filename || (tenderFile ? tenderFile.name : (tenderTitleInput || 'uploaded_document.pdf'));
     const clientTracker = new ProcessingProgressTracker(activeFilename);
-    clientTracker.startStage('PDF_VALIDATION_AND_COUNTING', 'Sending tender PDF to Gemini Vision pipeline for validation & page counting');
+    clientTracker.startStage(
+      'PDF_VALIDATION_AND_COUNTING',
+      resumeTarget
+        ? `Resuming saved checkpoint (${resumeTarget.pages_processed ?? 0}/${resumeTarget.total_pages ?? '?'} pages already completed)...`
+        : 'Uploading PDF directly to private storage (0.0 / 35.0 MB)...'
+    );
     setProcessingProgress(clientTracker.getSnapshot());
 
     try {
-      let storagePath: string | null = null;
+      let storagePath: string | null = resumeTarget?.storage_path || null;
+      let activeJobId: string | undefined = resumeTarget?.job_id;
       const sessionToken = typeof localStorage !== 'undefined'
         ? (localStorage.getItem('desire_session_token') || localStorage.getItem('token') || '')
         : '';
 
       let directFormData: FormData | null = null;
-      if (tenderFile) {
+      const VERCEL_DIRECT_UPLOAD_SAFE_LIMIT_BYTES = 4 * 1024 * 1024; // 4 MB (Vercel Serverless body limit is 4.5 MB)
+      if (!resumeTarget && tenderFile) {
         let signedUploadSucceeded = false;
+        let signedUploadErrorDetail = '';
         try {
           const urlRes = await fetch(`${API_BASE_URL}/tender/upload-url`, {
             method: 'POST',
@@ -475,31 +552,80 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
               'Content-Type': 'application/json',
               ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {})
             },
-            body: JSON.stringify({ filename: tenderFile.name })
+            body: JSON.stringify({
+              filename: tenderFile.name,
+              fileSize: tenderFile.size,
+              contentType: tenderFile.type || 'application/pdf',
+            })
           });
 
           if (urlRes.ok) {
             const urlData = await urlRes.json().catch(() => null);
             if (urlData?.signed_url && urlData?.storage_path) {
-              const putRes = await fetch(urlData.signed_url, {
-                method: 'PUT',
-                headers: {
-                  'Content-Type': tenderFile.type || 'application/pdf'
-                },
-                body: tenderFile
-              });
-              if (putRes.ok) {
-                storagePath = urlData.storage_path;
-                signedUploadSucceeded = true;
+              const MAX_UPLOAD_ATTEMPTS = 3;
+              for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt++) {
+                try {
+                  const uploadResult = await new Promise<{ ok: boolean; status: number }>((resolve, reject) => {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('PUT', urlData.signed_url, true);
+                    xhr.setRequestHeader('Content-Type', tenderFile.type || 'application/pdf');
+                    xhr.upload.onprogress = (ev) => {
+                      if (ev.lengthComputable && ev.total > 0) {
+                        const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+                        const loadedMb = (ev.loaded / (1024 * 1024)).toFixed(1);
+                        const totalMb = (ev.total / (1024 * 1024)).toFixed(1);
+                        clientTracker.startStage(
+                          'PDF_VALIDATION_AND_COUNTING',
+                          `Uploading PDF: ${loadedMb} MB / ${totalMb} MB (limit 35.0 MB) — ${pct}%${attempt > 1 ? ` (retry ${attempt}/${MAX_UPLOAD_ATTEMPTS})` : ''}`
+                        );
+                        setProcessingProgress(clientTracker.getSnapshot());
+                      }
+                    };
+                    xhr.onload = () => resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status });
+                    xhr.onerror = () => reject(new Error('Network error during direct private storage upload.'));
+                    xhr.ontimeout = () => reject(new Error('Direct private storage upload timed out.'));
+                    xhr.send(tenderFile);
+                  });
+                  if (uploadResult.ok) {
+                    storagePath = urlData.storage_path;
+                    signedUploadSucceeded = true;
+                    clientTracker.startStage(
+                      'PDF_VALIDATION_AND_COUNTING',
+                      'PDF uploaded to private storage; starting server validation & Gemini Vision pipeline'
+                    );
+                    setProcessingProgress(clientTracker.getSnapshot());
+                    break;
+                  } else {
+                    signedUploadErrorDetail = `Direct storage upload failed (HTTP ${uploadResult.status}).`;
+                    if (uploadResult.status < 500 && uploadResult.status !== 429) break;
+                  }
+                } catch (putErr: any) {
+                  signedUploadErrorDetail = putErr?.message || 'Direct storage upload interrupted.';
+                  if (attempt < MAX_UPLOAD_ATTEMPTS) {
+                    await new Promise((r) => setTimeout(r, 1000 * attempt));
+                  }
+                }
               }
             }
+          } else {
+            const errPayload = await urlRes.json().catch(() => null);
+            signedUploadErrorDetail = errPayload?.message || `Upload authorization failed (HTTP ${urlRes.status}).`;
           }
-        } catch (uploadUrlErr) {
+        } catch (uploadUrlErr: any) {
+          signedUploadErrorDetail = uploadUrlErr?.message || 'Upload authorization request failed.';
           console.warn('[UPLOAD_URL_FALLBACK]', uploadUrlErr);
         }
 
         if (!signedUploadSucceeded) {
-          // Direct multipart fallback: sends file buffer directly to analysis endpoint
+          if (tenderFile.size > VERCEL_DIRECT_UPLOAD_SAFE_LIMIT_BYTES) {
+            const sizeMb = (tenderFile.size / (1024 * 1024)).toFixed(1);
+            const msg = `[FILE_UPLOAD_FAILED] ${tenderFile.name} (${sizeMb} MB) exceeds Vercel's 4.5 MB direct request limit and requires direct-to-Storage upload. ${signedUploadErrorDetail || 'Private Supabase Storage is unavailable.'}`;
+            setAnalysisError(msg);
+            setProcessingProgress(clientTracker.failStage('PDF_VALIDATION_AND_COUNTING', msg, 'FAILED'));
+            setAnalyzing(false);
+            return;
+          }
+          // Direct multipart fallback only for small PDFs <= 4 MB
           directFormData = new FormData();
           directFormData.append('file', tenderFile);
           directFormData.append('filename', tenderFile.name);
@@ -510,133 +636,181 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
         }
       }
 
-      // Inactivity-aware AbortController: resets whenever live NDJSON progress arrives
-      // so multi-batch 175+ page Vision PDFs never abort at 120s while actively streaming.
-      const streamAbortController = new AbortController();
-      const INACTIVITY_TIMEOUT_MS = 180000;
-      let inactivityTimer = setTimeout(() => streamAbortController.abort(), INACTIVITY_TIMEOUT_MS);
-      const resetInactivityTimer = () => {
-        clearTimeout(inactivityTimer);
-        inactivityTimer = setTimeout(() => streamAbortController.abort(), INACTIVITY_TIMEOUT_MS);
-      };
+      // Loop across timeout-safe serverless batch slices when server returns PAUSED_CONTINUE (Phase D4)
+      let sliceCounter = 0;
+      const MAX_AUTO_SLICES = 250; // Supports >1,000 pages across chunked Vercel invocations
+      while (sliceCounter < MAX_AUTO_SLICES) {
+        sliceCounter++;
+        const streamAbortController = new AbortController();
+        const INACTIVITY_TIMEOUT_MS = 180000;
+        let inactivityTimer = setTimeout(() => streamAbortController.abort(), INACTIVITY_TIMEOUT_MS);
+        const resetInactivityTimer = () => {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = setTimeout(() => streamAbortController.abort(), INACTIVITY_TIMEOUT_MS);
+        };
 
-      let res: Response;
-      try {
-        res = await fetch(`${API_BASE_URL}/tender/analyze`, {
-          method: 'POST',
-          headers: {
-            'Accept': 'application/x-ndjson, application/json',
-            ...(directFormData ? {} : { 'Content-Type': 'application/json' }),
-            ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {})
-          },
-          body: directFormData || JSON.stringify({
-            storage_path: storagePath,
-            filename: tenderFile ? tenderFile.name : 'uploaded_document.pdf',
-            project_category: selectedCategory,
-            tender_title: tenderTitleInput,
-            jv_mode: jvValidation.jvMode,
-            jv_partner_id: jvValidation.effectiveJvPartnerId
-          }),
-          signal: streamAbortController.signal
-        });
-      } catch (fetchErr) {
-        clearTimeout(inactivityTimer);
-        throw fetchErr;
-      }
+        let res: Response;
+        try {
+          res = await fetch(`${API_BASE_URL}/tender/analyze`, {
+            method: 'POST',
+            headers: {
+              'Accept': 'application/x-ndjson, application/json',
+              ...(directFormData ? {} : { 'Content-Type': 'application/json' }),
+              ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {})
+            },
+            body: directFormData || JSON.stringify({
+              job_id: activeJobId,
+              storage_path: storagePath,
+              filename: activeFilename,
+              project_category: resumeTarget?.project_category || selectedCategory,
+              tender_title: resumeTarget?.tender_title || tenderTitleInput,
+              jv_mode: jvValidation.jvMode,
+              jv_partner_id: jvValidation.effectiveJvPartnerId
+            }),
+            signal: streamAbortController.signal
+          });
+        } catch (fetchErr) {
+          clearTimeout(inactivityTimer);
+          throw fetchErr;
+        }
 
-      const contentType = res.headers.get('content-type') || '';
-      let data: any = null;
-      let streamedError: { error_type?: string; message?: string } | null = null;
-      let lastStreamProgress: TenderProcessingProgressSnapshot | null = null;
+        const contentType = res.headers.get('content-type') || '';
+        let data: any = null;
+        let pausedPayload: any = null;
+        let streamedError: { error_type?: string; message?: string } | null = null;
+        let lastStreamProgress: TenderProcessingProgressSnapshot | null = null;
 
-      try {
-        if (res.ok && contentType.includes('application/x-ndjson') && res.body) {
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            resetInactivityTimer();
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-            for (const rawLine of lines) {
-              const trimmed = rawLine.trim();
-              if (!trimmed) continue;
+        try {
+          if (res.ok && contentType.includes('application/x-ndjson') && res.body) {
+            const reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              resetInactivityTimer();
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split('\n');
+              buffer = lines.pop() || '';
+              for (const rawLine of lines) {
+                const trimmed = rawLine.trim();
+                if (!trimmed) continue;
+                try {
+                  const evt = JSON.parse(trimmed);
+                  if (evt.type === 'progress' && evt.progress) {
+                    lastStreamProgress = evt.progress;
+                    setProcessingProgress(evt.progress);
+                  } else if (evt.type === 'paused' && evt.payload) {
+                    pausedPayload = evt.payload;
+                    if (evt.payload.processing_progress) {
+                      lastStreamProgress = evt.payload.processing_progress;
+                      setProcessingProgress(evt.payload.processing_progress);
+                    }
+                  } else if (evt.type === 'result' && evt.payload) {
+                    data = evt.payload;
+                  } else if (evt.type === 'error') {
+                    if (evt.progress) {
+                      lastStreamProgress = evt.progress;
+                      setProcessingProgress(evt.progress);
+                    }
+                    streamedError = { error_type: evt.error_type, message: evt.message };
+                  }
+                } catch { }
+              }
+            }
+            if (buffer.trim()) {
               try {
-                const evt = JSON.parse(trimmed);
+                const evt = JSON.parse(buffer.trim());
                 if (evt.type === 'progress' && evt.progress) {
                   lastStreamProgress = evt.progress;
                   setProcessingProgress(evt.progress);
+                } else if (evt.type === 'paused' && evt.payload) {
+                  pausedPayload = evt.payload;
                 } else if (evt.type === 'result' && evt.payload) {
                   data = evt.payload;
                 } else if (evt.type === 'error') {
-                  if (evt.progress) {
-                    lastStreamProgress = evt.progress;
-                    setProcessingProgress(evt.progress);
-                  }
                   streamedError = { error_type: evt.error_type, message: evt.message };
                 }
               } catch { }
             }
+          } else {
+            data = await res.json().catch(() => null);
           }
-          if (buffer.trim()) {
-            try {
-              const evt = JSON.parse(buffer.trim());
-              if (evt.type === 'progress' && evt.progress) {
-                lastStreamProgress = evt.progress;
-                setProcessingProgress(evt.progress);
-              } else if (evt.type === 'result' && evt.payload) {
-                data = evt.payload;
-              } else if (evt.type === 'error') {
-                streamedError = { error_type: evt.error_type, message: evt.message };
-              }
-            } catch { }
-          }
-        } else {
-          data = await res.json().catch(() => null);
+        } finally {
+          clearTimeout(inactivityTimer);
         }
-      } finally {
-        clearTimeout(inactivityTimer);
-      }
 
-      if (streamedError) {
-        const errType = streamedError.error_type || 'SERVER_ERROR';
-        const errMsg = streamedError.message || 'Tender analysis paused or failed during Vision processing.';
-        setAnalysisError(`[${errType}] ${errMsg}`);
-        if (!lastStreamProgress) {
-          setProcessingProgress(clientTracker.failStage('GEMINI_VISION_READING', errMsg, 'FAILED'));
+        if (pausedPayload && pausedPayload.resumable) {
+          const updatedJob = {
+            job_id: pausedPayload.job_id,
+            storage_path: pausedPayload.storage_path || storagePath || '',
+            filename: activeFilename,
+            tender_title: resumeTarget?.tender_title || tenderTitleInput,
+            project_category: resumeTarget?.project_category || selectedCategory,
+            jv_mode: jvValidation.jvMode,
+            jv_partner_id: jvValidation.effectiveJvPartnerId,
+            status: pausedPayload.status,
+            pause_reason: pausedPayload.pause_reason,
+            quota_state: pausedPayload.quota_state,
+            total_pages: pausedPayload.total_pages,
+            pages_processed: pausedPayload.pages_processed,
+            completed_batches: pausedPayload.completed_batches,
+            total_batches: pausedPayload.total_batches,
+          };
+          persistResumableJob(updatedJob);
+          activeJobId = updatedJob.job_id;
+          storagePath = updatedJob.storage_path;
+          directFormData = null;
+
+          if (pausedPayload.status === 'PAUSED_CONTINUE') {
+            continue; // Seamless auto-continuation across serverless timeout boundary
+          }
+          // Quota or retry pause — stop auto-looping and let user resume safely
+          setAnalysisError(null);
+          break;
         }
-      } else if (res.ok && data && data.status !== 'error') {
-        const rep = data.evaluation_report || data.report;
-        if (rep) {
-          if (data.pipeline) rep.pipeline = data.pipeline;
-          if (data.top_card) rep.top_card = data.top_card;
-          if (data.sections) rep.sections = data.sections;
-          if (data.rendered_text) rep.rendered_text = data.rendered_text;
-          if (data.verdict) rep.verdict = data.verdict;
-          if (rep.processing_progress) {
-            setProcessingProgress(rep.processing_progress);
-          } else if (!lastStreamProgress) {
-            // Never fabricate 9 completed Vision stages or 0/0 pages = 100% for non-Vision / Legacy JSON responses
-            setProcessingProgress(null);
+
+        if (streamedError) {
+          const errType = streamedError.error_type || 'SERVER_ERROR';
+          const errMsg = streamedError.message || 'Tender analysis paused or failed during Vision processing.';
+          setAnalysisError(`[${errType}] ${errMsg}`);
+          if (!lastStreamProgress) {
+            setProcessingProgress(clientTracker.failStage('GEMINI_VISION_READING', errMsg, 'FAILED'));
           }
-          if (!selectedJvPartnerId || rep?.jv_evaluation?.poolingPermitted === false) {
-            setActiveAnalysisOption('desire');
+          break;
+        } else if (res.ok && data && data.status !== 'error') {
+          const rep = data.evaluation_report || data.report;
+          if (rep) {
+            if (data.pipeline) rep.pipeline = data.pipeline;
+            if (data.top_card) rep.top_card = data.top_card;
+            if (data.sections) rep.sections = data.sections;
+            if (data.rendered_text) rep.rendered_text = data.rendered_text;
+            if (data.verdict) rep.verdict = data.verdict;
+            if (rep.processing_progress) {
+              setProcessingProgress(rep.processing_progress);
+            } else if (!lastStreamProgress) {
+              // Never fabricate 9 completed Vision stages or 0/0 pages = 100% for non-Vision / Legacy JSON responses
+              setProcessingProgress(null);
+            }
+            if (!selectedJvPartnerId || rep?.jv_evaluation?.poolingPermitted === false) {
+              setActiveAnalysisOption('desire');
+            }
+            persistResumableJob(null);
+            setReport(rep);
+            setIsStoredReport(false);
+          } else {
+            const msg = '[AI_RESPONSE_INVALID] Tender analysis service returned an empty report.';
+            setAnalysisError(msg);
+            setProcessingProgress(clientTracker.failStage('FINAL_REPORT_GENERATION', msg, 'FAILED'));
           }
-          setReport(rep);
-          setIsStoredReport(false);
+          break;
         } else {
-          const msg = '[AI_RESPONSE_INVALID] Tender analysis service returned an empty report.';
-          setAnalysisError(msg);
-          setProcessingProgress(clientTracker.failStage('FINAL_REPORT_GENERATION', msg, 'FAILED'));
+          const errorType = data?.error_type || 'SERVER_ERROR';
+          const errorMsg = data?.message || data?.detail || `Server returned HTTP ${res.status}.`;
+          setAnalysisError(`[${errorType}] ${errorMsg}`);
+          setProcessingProgress(clientTracker.failStage('GEMINI_VISION_READING', errorMsg, 'FAILED'));
+          break;
         }
-      } else {
-        const errorType = data?.error_type || 'SERVER_ERROR';
-        const errorMsg = data?.message || data?.detail || `Server returned HTTP ${res.status}.`;
-        setAnalysisError(`[${errorType}] ${errorMsg}`);
-        setProcessingProgress(clientTracker.failStage('GEMINI_VISION_READING', errorMsg, 'FAILED'));
       }
     } catch (e: any) {
       console.error('Tender analysis error:', e);
@@ -1102,6 +1276,44 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
 
       {/* Genuine Event-Driven PDF Processing Progress Panel */}
       <ProcessingProgressPanel progress={processingProgress} />
+
+      {/* Durable Checkpoint Pause / Resume Banner (Phase D4) */}
+      {resumableJob && !analyzing && (
+        <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/70 border-2 border-amber-400 dark:border-amber-600 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-amber-950 dark:text-amber-100 shadow-sm">
+          <div className="space-y-1">
+            <div className="flex items-center space-x-2">
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold uppercase bg-amber-200 dark:bg-amber-900 text-amber-900 dark:text-amber-200">
+                {resumableJob.status === 'PAUSED_QUOTA'
+                  ? 'Paused — API Quota'
+                  : resumableJob.status === 'PAUSED_RETRY'
+                    ? 'Paused — Retry Required'
+                    : 'Resumable Checkpoint Saved'}
+              </span>
+              <span className="text-xs font-semibold">{resumableJob.filename}</span>
+            </div>
+            <p className="text-xs text-amber-800 dark:text-amber-200">
+              Progress saved: <strong>{resumableJob.pages_processed ?? 0} / {resumableJob.total_pages ?? '?'} pages</strong> ({resumableJob.completed_batches ?? 0}/{resumableJob.total_batches ?? '?'} batches).{' '}
+              {resumableJob.pause_reason || 'Resume from the last completed batch without losing extracted criteria or re-reading finished pages.'}
+            </p>
+          </div>
+          <div className="flex items-center space-x-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleRunAnalysis(undefined, resumableJob)}
+              className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs shadow cursor-pointer"
+            >
+              Resume Assessment
+            </button>
+            <button
+              type="button"
+              onClick={() => persistResumableJob(null)}
+              className="px-3 py-2 rounded-xl bg-white/80 dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold text-xs cursor-pointer"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Non-Tender Document Rejection Alert */}
       {report && report.is_rejected_non_tender && (

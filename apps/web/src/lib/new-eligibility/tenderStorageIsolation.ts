@@ -1,0 +1,402 @@
+/**
+ * DESIRE TENDER — PRIVATE STORAGE ISOLATION & DURABLE CHECKPOINT STORE (Phase D4)
+ *
+ * Enforces strict two-environment (Vercel Preview & Vercel Production) private Storage
+ * isolation on the existing Supabase project (`udwjptggvaavoemuvjbm`) WITHOUT weakening
+ * or modifying `databaseEnvironmentGuard.ts` or exposing Postgres DB access in Preview.
+ *
+ * Prefix Separation (Enforced Server-Side):
+ *  - Vercel Production (`VERCEL_ENV === 'production'`): `uploads/<safeUserId>/...`
+ *  - Vercel Preview / Local (`VERCEL_ENV !== 'production'`): `preview-uploads/<safeUserId>/...`
+ *
+ * RESIDUAL SECURITY RISK NOTE (Mandatory Audit Documentation):
+ *  - Because Desire Tender uses custom session tokens (`desire_session_token`) rather than
+ *    Supabase Auth JWTs, server-side signed upload URL creation, PDF download, and private
+ *    checkpoint JSON persistence use `SUPABASE_SERVICE_ROLE_KEY` exclusively on the server.
+ *  - Service-role credentials bypass Supabase Storage RLS. To mitigate this risk:
+ *      1. The raw Supabase client is NEVER exported from this module.
+ *      2. Only constrained `tender-documents` bucket operations are exposed (zero SQL `.from()` / `.rpc()`).
+ *      3. Every operation requires an authenticated server session (`safeUserId`) and strictly
+ *         validates both the environment prefix (`uploads/` vs `preview-uploads/`) AND user prefix
+ *         (`<envPrefix>/<safeUserId>/`), rejecting cross-environment, cross-user, and `..` paths with 403.
+ *      4. Service-role credentials are never returned to or accessible from browser bundles.
+ */
+
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import type {
+  ExtractionCheckpointState,
+  ExtractionCheckpointStore,
+} from './extractionCheckpoint';
+
+export const TENDER_STORAGE_BUCKET = 'tender-documents';
+export const MAX_TENDER_PDF_BYTES_D4 = 35 * 1024 * 1024; // 35 MB hard ceiling
+export const MAX_TENDER_PDF_PAGES_D4 = 1000; // 1,000-page hard ceiling
+
+export type TenderStorageEnvironment = 'production' | 'preview';
+
+export function resolveTenderStorageEnvironment(vercelEnvOverride?: string): TenderStorageEnvironment {
+  const raw = String(
+    vercelEnvOverride ??
+      (typeof process !== 'undefined' && process.env ? process.env.VERCEL_ENV || '' : '')
+  )
+    .trim()
+    .toLowerCase();
+  return raw === 'production' ? 'production' : 'preview';
+}
+
+export function getStoragePrefixForEnvironment(env: TenderStorageEnvironment): 'uploads' | 'preview-uploads' {
+  return env === 'production' ? 'uploads' : 'preview-uploads';
+}
+
+export function sanitizeStorageSegment(raw: string, fallback = 'user'): string {
+  const cleaned = String(raw || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.+/g, '.').trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
+export function buildScopedUploadPath(params: {
+  userId: string;
+  filename: string;
+  vercelEnv?: string;
+  timestampMs?: number;
+  nonce?: string;
+}): string {
+  const env = resolveTenderStorageEnvironment(params.vercelEnv);
+  const envPrefix = getStoragePrefixForEnvironment(env);
+  const safeUserId = sanitizeStorageSegment(params.userId, 'user');
+  const cleanFileName = sanitizeStorageSegment(params.filename || 'uploaded_document.pdf', 'uploaded_document.pdf');
+  const ts = params.timestampMs ?? Date.now();
+  const nonce = params.nonce ?? Math.random().toString(36).slice(2, 10);
+  return `${envPrefix}/${safeUserId}/${ts}_${nonce}_${cleanFileName}`;
+}
+
+export function buildScopedCheckpointPath(params: {
+  userId: string;
+  jobId: string;
+  vercelEnv?: string;
+}): string {
+  const env = resolveTenderStorageEnvironment(params.vercelEnv);
+  const envPrefix = getStoragePrefixForEnvironment(env);
+  const safeUserId = sanitizeStorageSegment(params.userId, 'user');
+  const safeJobId = sanitizeStorageSegment(params.jobId, 'job');
+  return `${envPrefix}/${safeUserId}/checkpoints/${safeJobId}.json`;
+}
+
+export interface StoragePathValidationResult {
+  ok: boolean;
+  status: number;
+  cleanPath: string;
+  reason?: string;
+}
+
+/**
+ * Strictly validates that a requested storage path:
+ *  1. Has an authenticated user (`userId`).
+ *  2. Contains no path traversal (`..`, `\`, control chars).
+ *  3. Belongs to the active deployment environment (`uploads/` in Production, `preview-uploads/` in Preview).
+ *  4. Belongs exclusively to the authenticated user (`<envPrefix>/<safeUserId>/...`).
+ */
+export function validateScopedStoragePath(params: {
+  userId: string | null | undefined;
+  rawPath: string;
+  vercelEnv?: string;
+}): StoragePathValidationResult {
+  if (!params.userId || !String(params.userId).trim()) {
+    return { ok: false, status: 401, cleanPath: '', reason: 'Authentication required to access tender storage.' };
+  }
+
+  let cleanPath = String(params.rawPath || '').trim();
+  if (cleanPath.includes(`/${TENDER_STORAGE_BUCKET}/`)) {
+    cleanPath = cleanPath.split(`/${TENDER_STORAGE_BUCKET}/`)[1];
+  }
+  cleanPath = cleanPath.split('?')[0].replace(/^\/+/, '');
+
+  if (!cleanPath || cleanPath.includes('..') || cleanPath.includes('\\') || /[\x00-\x1f]/.test(cleanPath)) {
+    return { ok: false, status: 403, cleanPath: '', reason: 'Invalid storage path.' };
+  }
+
+  const env = resolveTenderStorageEnvironment(params.vercelEnv);
+  const requiredEnvPrefix = getStoragePrefixForEnvironment(env);
+  const forbiddenEnvPrefix = env === 'production' ? 'preview-uploads' : 'uploads';
+
+  if (cleanPath.startsWith(`${forbiddenEnvPrefix}/`)) {
+    return {
+      ok: false,
+      status: 403,
+      cleanPath: '',
+      reason: `Cross-environment storage access denied: ${env} cannot access ${forbiddenEnvPrefix}/ objects.`,
+    };
+  }
+
+  const safeUserId = sanitizeStorageSegment(params.userId, '');
+  const requiredPrefix = `${requiredEnvPrefix}/${safeUserId}/`;
+  if (!safeUserId || !cleanPath.startsWith(requiredPrefix)) {
+    return {
+      ok: false,
+      status: 403,
+      cleanPath: '',
+      reason: 'Cross-user or out-of-scope storage access denied.',
+    };
+  }
+
+  return { ok: true, status: 200, cleanPath };
+}
+
+export interface ScopedTenderStorageService {
+  readonly environment: TenderStorageEnvironment;
+  readonly envPrefix: 'uploads' | 'preview-uploads';
+  createSignedUploadUrl(userId: string, filename: string): Promise<{
+    signedUrl: string;
+    token: string;
+    storagePath: string;
+  }>;
+  downloadUserObject(userId: string, rawPath: string): Promise<{
+    buffer: Buffer;
+    cleanPath: string;
+  }>;
+  removeUserObject(userId: string, rawPath: string): Promise<void>;
+  uploadCheckpoint(userId: string, jobId: string, payload: Record<string, unknown>): Promise<string>;
+  downloadCheckpoint<T = Record<string, unknown>>(userId: string, jobId: string): Promise<T | null>;
+  removeCheckpoint(userId: string, jobId: string): Promise<void>;
+}
+
+/**
+ * Creates a strictly Storage-only service bound to the `tender-documents` bucket.
+ * Never exports the underlying SupabaseClient and never exposes SQL table access.
+ */
+export function createScopedTenderStorageService(options?: {
+  vercelEnv?: string;
+  supabaseUrl?: string;
+  serviceRoleKey?: string;
+  clientOverride?: SupabaseClient;
+}): ScopedTenderStorageService | null {
+  const env = resolveTenderStorageEnvironment(options?.vercelEnv);
+  const envPrefix = getStoragePrefixForEnvironment(env);
+
+  const rawUrl = (
+    options?.supabaseUrl ??
+    process.env.SUPABASE_URL ??
+    process.env.NEXT_PUBLIC_SUPABASE_URL ??
+    ''
+  ).trim();
+  const rawKey = (
+    options?.serviceRoleKey ??
+    process.env.SUPABASE_SERVICE_ROLE_KEY ??
+    process.env.SUPABASE_KEY ??
+    ''
+  )
+    .replace(/[\r\n\t\s]/g, '')
+    .trim();
+
+  const client: SupabaseClient | null =
+    options?.clientOverride ?? (rawUrl && rawKey ? createClient(rawUrl, rawKey) : null);
+
+  if (!client) return null;
+
+  const bucket = () => client.storage.from(TENDER_STORAGE_BUCKET);
+
+  return {
+    environment: env,
+    envPrefix,
+
+    async createSignedUploadUrl(userId: string, filename: string) {
+      const storagePath = buildScopedUploadPath({ userId, filename, vercelEnv: env });
+      const check = validateScopedStoragePath({ userId, rawPath: storagePath, vercelEnv: env });
+      if (!check.ok) throw new Error(check.reason || 'Forbidden storage path.');
+
+      const { data, error } = await bucket().createSignedUploadUrl(check.cleanPath);
+      if (error || !data?.signedUrl) {
+        throw new Error(error?.message || 'Failed to create signed upload URL.');
+      }
+      return {
+        signedUrl: data.signedUrl,
+        token: data.token,
+        storagePath: check.cleanPath,
+      };
+    },
+
+    async downloadUserObject(userId: string, rawPath: string) {
+      const check = validateScopedStoragePath({ userId, rawPath, vercelEnv: env });
+      if (!check.ok) {
+        const err: any = new Error(check.reason || 'Forbidden storage path.');
+        err.httpStatus = check.status;
+        throw err;
+      }
+      const { data, error } = await bucket().download(check.cleanPath);
+      if (error || !data) {
+        throw new Error(error?.message || `Failed to download ${check.cleanPath} from private storage.`);
+      }
+      const buffer = Buffer.from(await data.arrayBuffer());
+      return { buffer, cleanPath: check.cleanPath };
+    },
+
+    async removeUserObject(userId: string, rawPath: string) {
+      const check = validateScopedStoragePath({ userId, rawPath, vercelEnv: env });
+      if (!check.ok) return;
+      await bucket().remove([check.cleanPath]);
+    },
+
+    async uploadCheckpoint(userId: string, jobId: string, payload: Record<string, unknown>) {
+      const checkpointPath = buildScopedCheckpointPath({ userId, jobId, vercelEnv: env });
+      const check = validateScopedStoragePath({ userId, rawPath: checkpointPath, vercelEnv: env });
+      if (!check.ok) throw new Error(check.reason || 'Forbidden checkpoint path.');
+
+      const bytes = Buffer.from(JSON.stringify(payload), 'utf8');
+      const { error } = await bucket().upload(check.cleanPath, bytes, {
+        contentType: 'application/json',
+        upsert: true,
+      });
+      if (error) {
+        throw new Error(`Failed to persist checkpoint ${jobId}: ${error.message}`);
+      }
+      return check.cleanPath;
+    },
+
+    async downloadCheckpoint<T = Record<string, unknown>>(userId: string, jobId: string): Promise<T | null> {
+      const checkpointPath = buildScopedCheckpointPath({ userId, jobId, vercelEnv: env });
+      const check = validateScopedStoragePath({ userId, rawPath: checkpointPath, vercelEnv: env });
+      if (!check.ok) return null;
+
+      const { data, error } = await bucket().download(check.cleanPath);
+      if (error || !data) return null;
+      try {
+        const text = await data.text();
+        return JSON.parse(text) as T;
+      } catch {
+        return null;
+      }
+    },
+
+    async removeCheckpoint(userId: string, jobId: string) {
+      const checkpointPath = buildScopedCheckpointPath({ userId, jobId, vercelEnv: env });
+      const check = validateScopedStoragePath({ userId, rawPath: checkpointPath, vercelEnv: env });
+      if (!check.ok) return;
+      await bucket().remove([check.cleanPath]);
+    },
+  };
+}
+
+export interface DurableJobCheckpointEnvelope {
+  jobId: string;
+  userId: string;
+  environment: TenderStorageEnvironment;
+  storagePath: string;
+  filename: string;
+  tenderTitle: string;
+  projectCategory: string;
+  jvMode: 'desire_alone' | 'with_jv';
+  jvPartnerId?: string;
+  status:
+    | 'QUEUED'
+    | 'READING'
+    | 'ASSESSING'
+    | 'PAUSED_CONTINUE'
+    | 'PAUSED_QUOTA'
+    | 'PAUSED_RETRY'
+    | 'COMPLETED'
+    | 'FAILED';
+  pauseReason: string | null;
+  quotaState: 'OK' | 'RATE_LIMITED' | 'QUOTA_EXHAUSTED' | 'BILLING_BLOCKED';
+  checkpointState: ExtractionCheckpointState;
+  updatedAt: string;
+}
+
+/**
+ * Durable ExtractionCheckpointStore backed by private Supabase Storage JSON objects.
+ * Survives Vercel serverless timeouts, cold starts, browser refreshes, and multi-day
+ * Free Tier quota windows without requiring database schema migrations or paid queues.
+ */
+export class SupabaseStorageCheckpointStore implements ExtractionCheckpointStore {
+  private readonly storage: ScopedTenderStorageService;
+  private readonly userId: string;
+  private readonly meta: {
+    storagePath: string;
+    filename: string;
+    tenderTitle: string;
+    projectCategory: string;
+    jvMode: 'desire_alone' | 'with_jv';
+    jvPartnerId?: string;
+  };
+  private cachedEnvelope: DurableJobCheckpointEnvelope | null = null;
+  private hashToJobId = new Map<string, string>();
+
+  constructor(
+    storage: ScopedTenderStorageService,
+    userId: string,
+    meta: {
+      storagePath: string;
+      filename: string;
+      tenderTitle: string;
+      projectCategory: string;
+      jvMode: 'desire_alone' | 'with_jv';
+      jvPartnerId?: string;
+    },
+    preloadedEnvelope?: DurableJobCheckpointEnvelope | null
+  ) {
+    this.storage = storage;
+    this.userId = userId;
+    this.meta = meta;
+    if (preloadedEnvelope) {
+      this.cachedEnvelope = preloadedEnvelope;
+      if (preloadedEnvelope.checkpointState?.documentSha256) {
+        this.hashToJobId.set(preloadedEnvelope.checkpointState.documentSha256, preloadedEnvelope.jobId);
+      }
+    }
+  }
+
+  public getLastEnvelope(): DurableJobCheckpointEnvelope | null {
+    return this.cachedEnvelope;
+  }
+
+  public async saveEnvelopeStatus(
+    state: ExtractionCheckpointState,
+    status: DurableJobCheckpointEnvelope['status'],
+    pauseReason: string | null,
+    quotaState: DurableJobCheckpointEnvelope['quotaState'] = 'OK'
+  ): Promise<DurableJobCheckpointEnvelope> {
+    const envelope: DurableJobCheckpointEnvelope = {
+      jobId: state.jobId,
+      userId: this.userId,
+      environment: this.storage.environment,
+      storagePath: this.meta.storagePath,
+      filename: this.meta.filename,
+      tenderTitle: this.meta.tenderTitle,
+      projectCategory: this.meta.projectCategory,
+      jvMode: this.meta.jvMode,
+      jvPartnerId: this.meta.jvPartnerId,
+      status,
+      pauseReason,
+      quotaState,
+      checkpointState: state,
+      updatedAt: new Date().toISOString(),
+    };
+    await this.storage.uploadCheckpoint(this.userId, state.jobId, envelope as unknown as Record<string, unknown>);
+    this.cachedEnvelope = envelope;
+    if (state.documentSha256) {
+      this.hashToJobId.set(state.documentSha256, state.jobId);
+    }
+    return envelope;
+  }
+
+  async load(jobId: string): Promise<ExtractionCheckpointState | null> {
+    if (this.cachedEnvelope && this.cachedEnvelope.jobId === jobId) {
+      return JSON.parse(JSON.stringify(this.cachedEnvelope.checkpointState));
+    }
+    const env = await this.storage.downloadCheckpoint<DurableJobCheckpointEnvelope>(this.userId, jobId);
+    if (!env || !env.checkpointState) return null;
+    this.cachedEnvelope = env;
+    if (env.checkpointState.documentSha256) {
+      this.hashToJobId.set(env.checkpointState.documentSha256, env.jobId);
+    }
+    return JSON.parse(JSON.stringify(env.checkpointState));
+  }
+
+  async save(state: ExtractionCheckpointState): Promise<void> {
+    await this.saveEnvelopeStatus(state, 'READING', null, 'OK');
+  }
+
+  async findByDocumentHash(documentSha256: string): Promise<ExtractionCheckpointState | null> {
+    const jobId = this.hashToJobId.get(documentSha256);
+    if (!jobId) return null;
+    return this.load(jobId);
+  }
+}

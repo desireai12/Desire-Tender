@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'crypto';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured, isPreviewDatabaseBlocked, previewBlockReason } from '@/lib/supabase';
 import { STATE_PORTALS, KEYWORD_CATEGORIES, crawlStateGePNICPortal } from '@/lib/gepnic-crawler';
 import { crawlTelanganaPortal } from '@/lib/telangana-crawler';
 import { crawlGujaratNProcurePortal } from '@/lib/nprocure-crawler';
@@ -15,6 +15,15 @@ import {
   evaluateLegacyGeminiBillingGate,
 } from '@/lib/new-eligibility';
 import { selectQualificationAndNitPages } from '@/lib/new-eligibility/pdfTextSelector';
+import {
+  createScopedTenderStorageService,
+  SupabaseStorageCheckpointStore,
+  validateScopedStoragePath,
+  MAX_TENDER_PDF_BYTES_D4,
+  MAX_TENDER_PDF_PAGES_D4,
+  type DurableJobCheckpointEnvelope,
+} from '@/lib/new-eligibility/tenderStorageIsolation';
+import { PDFDocument } from 'pdf-lib';
 import { ELIGIBILITY_CONFIG } from '@/lib/eligibility.config';
 import { handleCostingRun } from '@/lib/costing/api/costingRoute';
 import { handleSorComparisonRoute } from '@/lib/boq-sor-comparison/api/route';
@@ -164,7 +173,7 @@ async function extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
         console.log(`[PDF_EXTRACT] Stream regex fallback extracted ${cleanedPure.length} characters`);
         return cleanedPure;
       }
-    } catch (pureErr) {}
+    } catch (pureErr) { }
 
     throw new Error('PDF contains less than 20 characters of extractable text.');
   } catch (err: any) {
@@ -303,7 +312,7 @@ async function callGeminiAI(prompt: string, apiKey: string): Promise<GeminiCallR
         lastErrorDetail = errText || `Model ${m} high demand / unavailable (HTTP ${res.status})`;
         console.warn(`Gemini model ${m} temporary 503/unavailable. Retrying once after 1.5s delay...`);
         await new Promise(r => setTimeout(r, 1500));
-        
+
         try {
           const retryController = new AbortController();
           const retryTimer = setTimeout(() => retryController.abort(), 40000);
@@ -670,8 +679,8 @@ RULES:
 
 
 // ─── CLAUSE CATEGORIZATION HELPER (THREE GROUPS) ───────────────────────
-function categorizeClause(c: any): { 
-  is_eligibility_criterion: boolean; 
+function categorizeClause(c: any): {
+  is_eligibility_criterion: boolean;
   clause_group: 'qualification_criterion' | 'mandatory_submission' | 'contract_term';
   clause_category: 'qualification' | 'submission' | 'contract';
   group: 'Financial' | 'Technical' | 'Others';
@@ -697,7 +706,7 @@ function categorizeClause(c: any): {
 
   // (a1) PRIMARY QUALIFICATION CRITERIA: Technical experience, Registration Class, Financial thresholds
   // These MUST NEVER be misclassified as submissions even if they mention "undertaking" or "certificate"
-  const isTechnicalQualification = 
+  const isTechnicalQualification =
     /\b(?:similar\s*work|experience|o&m|technical\s*qualification|eligible\s*technical|technical\s*experience)\b/i.test(title) ||
     (/\b(?:eligible\s*technical\s*experience|experience\s*of\s*works\s*executed)\b/i.test(reqText) && !title.includes('checklist'));
 
@@ -707,15 +716,15 @@ function categorizeClause(c: any): {
 
   const isFinancialQualification =
     (/\b(?:turnover|net\s*worth|solvency|bid\s*capacity|credit\s*facility|line\s*of\s*credit)\b/i.test(title) ||
-     /\b(?:annual\s*financial\s*turnover|minimum\s*annual\s*turnover|audited\s*turnover|net\s*worth\s*as\s*on|bank\s*solvency)\b/i.test(reqText)) &&
+      /\b(?:annual\s*financial\s*turnover|minimum\s*annual\s*turnover|audited\s*turnover|net\s*worth\s*as\s*on|bank\s*solvency)\b/i.test(reqText)) &&
     !/\binsolvency\b/i.test(title) && !/\binsolvency\b/i.test(reqText) && !title.includes('bankruptcy');
 
   if (isTechnicalQualification || isRegistrationQualification || isFinancialQualification) {
-    return { 
-      is_eligibility_criterion: true, 
-      clause_group: 'qualification_criterion', 
-      clause_category: 'qualification', 
-      group: isFinancialQualification ? 'Financial' : 'Technical' 
+    return {
+      is_eligibility_criterion: true,
+      clause_group: 'qualification_criterion',
+      clause_category: 'qualification',
+      group: isFinancialQualification ? 'Financial' : 'Technical'
     };
   }
 
@@ -724,7 +733,7 @@ function categorizeClause(c: any): {
   const isGovtUndertakingOnly = /\b(?:government|govt|state|central|board|corporation|psu)\s+undertakings?\b/i.test(reqText) && !/\b(?:affidavit|stamp\s*paper|notari[zs]ed|furnish\s+an\s+undertaking|submit\s+an\s+undertaking)\b/i.test(reqText);
   const isSubmissionUndertaking = (/\bundertaking\b/i.test(title) || /\bundertaking\b/i.test(reqText)) && !isGovtUndertakingOnly;
 
-  const isSubmission = 
+  const isSubmission =
     title.includes('emd') || reqText.includes('earnest money') || title.includes('earnest money') || (reqText.includes('emd') && !reqText.includes('scheme')) ||
     title.includes('fee') || reqText.includes('tender fee') || reqText.includes('document fee') || reqText.includes('cost of tender') ||
     title.includes('stamp') || reqText.includes('stamp duty') || reqText.includes('stamp paper') ||
@@ -783,7 +792,7 @@ function categorizeClause(c: any): {
     reqText.includes('machinery upkeep') || reqText.includes('maintenance of equipment') || reqText.includes('equipment maintenance') ||
     // Contract & DLP
     title.includes('dlp') || reqText.includes('defect liability') || title.includes('defect liability') ||
-    (title.includes('o&m') && !title.includes('experience') && !reqText.includes('experience') && !title.includes('similar work') && !reqText.includes('similar work')) || 
+    (title.includes('o&m') && !title.includes('experience') && !reqText.includes('experience') && !title.includes('similar work') && !reqText.includes('similar work')) ||
     title.includes('escalation') || reqText.includes('price variation') || title.includes('arbitration') || reqText.includes('dispute resolution') ||
     // Subletting / assignment prohibitions (post-award conduct rule)
     /\b(?:sublet|sub-let|subletting|sub-contract(?:ing)?|subcontract(?:ing)?|assignment\s*of\s*(?:the\s*)?contract)\b/i.test(title + ' ' + reqText) ||
@@ -1901,9 +1910,9 @@ function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selected
       const isScenario1Or2 = reqText.includes('scenario 1') || reqText.includes('scenario 2') || reqText.includes('scenario 1 or') || title.includes('scenario');
       const mentionsWaterOrPumping = /water\s*supply|pumping|pumps?|wtp|treatment\s*plant|pipeline|tubewell|submersible|civil\s*or\s*electromechanical/i.test(title + ' ' + reqText);
       const isExclusivelySewer = (title.includes('sewer') || title.includes('sewage') || title.includes('stp') || title.includes('drainage') ||
-                                  reqText.includes('sewer') || reqText.includes('sewage') || reqText.includes('stp') || reqText.includes('drainage')) && !mentionsWaterOrPumping;
+        reqText.includes('sewer') || reqText.includes('sewage') || reqText.includes('stp') || reqText.includes('drainage')) && !mentionsWaterOrPumping;
       const isOM = title.includes('o&m') || title.includes('operation & maintenance') || title.includes('operation and maintenance') ||
-                   reqText.includes('o&m') || reqText.includes('operation & maintenance') || reqText.includes('operation and maintenance');
+        reqText.includes('o&m') || reqText.includes('operation & maintenance') || reqText.includes('operation and maintenance');
       const isSolar = title.includes('solar') || reqText.includes('solar') || reqText.includes('kusum') || reqText.includes('photovoltaic');
       const isEsco = title.includes('esco') || reqText.includes('esco') || title.includes('scada') || reqText.includes('scada') || title.includes('energy efficient') || reqText.includes('energy-efficient');
       const isPipelineWater = title.includes('pipeline') || reqText.includes('pipeline') || reqText.includes('submersible') || reqText.includes('water supply');
@@ -2005,11 +2014,11 @@ function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selected
 
       if (isElectrical) {
         const dHasElec = dLicences.some((l: any) => /electrical/i.test(l.title || l.category || '')) ||
-                         dRegs.some((r: any) => /electrical/i.test(r.category || r.class || '')) ||
-                         (desireComp.certifications || []).some((c: string) => /electrical/i.test(c));
+          dRegs.some((r: any) => /electrical/i.test(r.category || r.class || '')) ||
+          (desireComp.certifications || []).some((c: string) => /electrical/i.test(c));
         const jHasElec = jLicences.some((l: any) => /electrical/i.test(l.title || l.category || '')) ||
-                         jRegs.some((r: any) => /electrical/i.test(r.category || r.class || '')) ||
-                         (partner.certifications || []).some((c: string) => /electrical/i.test(c));
+          jRegs.some((r: any) => /electrical/i.test(r.category || r.class || '')) ||
+          (partner.certifications || []).some((c: string) => /electrical/i.test(c));
 
         if (dHasElec) {
           dPct = 100; dStatus = 'MATCH';
@@ -2029,11 +2038,11 @@ function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selected
         gapNotes = dStatus === 'MATCH' ? 'Desire satisfies electrical license standalone.' : (jStatus === 'MATCH' ? `Bridged by ${partner.name}.` : 'Pending certificate upload in Master DB.');
       } else {
         const dHasClassAOrAA = dRegs.some((r: any) => (r.class || '').includes('AA') || (r.class || '').includes('Class-A Special') || (r.class || '').includes('Class-A') || (r.class || '').includes('Class A')) ||
-                               (desireComp.registration_class || '').includes('Class A') ||
-                               (desireComp.certifications || []).some((c: string) => /Class[- ]?A/i.test(c));
+          (desireComp.registration_class || '').includes('Class A') ||
+          (desireComp.certifications || []).some((c: string) => /Class[- ]?A/i.test(c));
         const jHasClassAOrAA = jRegs.some((r: any) => (r.class || '').includes('AA') || (r.class || '').includes('Class-A') || (r.class || '').includes('Class A')) ||
-                               (partner.registration_class || '').includes('Class A') ||
-                               (partner.certifications || []).some((c: string) => /Class[- ]?A/i.test(c));
+          (partner.registration_class || '').includes('Class A') ||
+          (partner.certifications || []).some((c: string) => /Class[- ]?A/i.test(c));
 
         if (dHasClassAOrAA) {
           dPct = 100; dStatus = 'MATCH';
@@ -2395,16 +2404,16 @@ function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selected
   const desireVerdict = (selectedEval?.desireEligible && hasMinFinAndTech)
     ? 'Eligible Standalone'
     : (selectedEval?.desireEligible && !hasMinFinAndTech)
-    ? 'Incomplete extraction'
-    : (desireUncheckedList.length > 0 && realDataFailures.length === 0)
-    ? `Cannot determine: ${desireUncheckedList.length} criteria need data`
-    : 'Ineligible Standalone';
+      ? 'Incomplete extraction'
+      : (desireUncheckedList.length > 0 && realDataFailures.length === 0)
+        ? `Cannot determine: ${desireUncheckedList.length} criteria need data`
+        : 'Ineligible Standalone';
 
   const combinedVerdict = selectedEval?.combinedEligible
     ? 'Fully Qualified Consortium'
     : (combinedUncheckedList.length > 0 && combinedCheckedList.filter((c: any) => c.status !== 'MATCH').length === 0)
-    ? `Cannot determine: ${combinedUncheckedList.length} criteria need data`
-    : 'Partially Qualified Consortium';
+      ? `Cannot determine: ${combinedUncheckedList.length} criteria need data`
+      : 'Partially Qualified Consortium';
 
   return {
     desireStandaloneScore,
@@ -2520,7 +2529,7 @@ async function recordLoginAudit(empId: string, clientIp: string, isSuccess: bool
       details: detailMsg,
       timestamp: new Date().toISOString()
     }]);
-  } catch (e) {}
+  } catch (e) { }
 }
 
 function hashPasswordScrypt(plain: string, saltInput?: string): string {
@@ -2642,7 +2651,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
   const method = req.method;
 
   // ═══ AUTHENTICATION & AUTHORIZATION GUARD ═════════════════════════════════
-  const isPublicAllowlist = 
+  const isPublicAllowlist =
     (subPath === '' || subPath === 'health') ||
     subPath.startsWith('auth/') ||
     subPath === 'tender/analyze' ||
@@ -2661,7 +2670,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
       );
     }
 
-    const isAdminRoute = 
+    const isAdminRoute =
       (subPath.startsWith('admin') || subPath === 'credentials' || subPath === 'users') &&
       subPath !== 'users/assignees';
 
@@ -2744,13 +2753,13 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           formJvPartnerId = (fd.get('jv_partner_id') as string) || '';
           formJvMode = (fd.get('jv_mode') as string) || '';
           const docUrlParam = (fd.get('document_url') as string) || (fd.get('file_url') as string) || (fd.get('storage_path') as string) || '';
-          if (fileObj) { try { formFileBuffer = Buffer.from(await fileObj.arrayBuffer()); } catch (e) {} }
+          if (fileObj) { try { formFileBuffer = Buffer.from(await fileObj.arrayBuffer()); } catch (e) { } }
           if (!formFileBuffer && docUrlParam) {
             if (docUrlParam.startsWith('http://') || docUrlParam.startsWith('https://')) {
               try {
                 const fetchRes = await fetch(docUrlParam);
                 if (fetchRes.ok) formFileBuffer = Buffer.from(await fetchRes.arrayBuffer());
-              } catch (e) {}
+              } catch (e) { }
             }
             if (!formFileBuffer && supabase) {
               try {
@@ -2759,7 +2768,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                 cleanPath = cleanPath.split('?')[0];
                 const { data, error } = await supabase.storage.from('tender-documents').download(cleanPath);
                 if (!error && data) formFileBuffer = Buffer.from(await data.arrayBuffer());
-              } catch (e) {}
+              } catch (e) { }
             }
           }
         } else {
@@ -2774,7 +2783,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
               try {
                 const fetchRes = await fetch(docUrlParam);
                 if (fetchRes.ok) formFileBuffer = Buffer.from(await fetchRes.arrayBuffer());
-              } catch (e) {}
+              } catch (e) { }
             }
             if (!formFileBuffer && supabase) {
               try {
@@ -2783,7 +2792,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                 cleanPath = cleanPath.split('?')[0];
                 const { data, error } = await supabase.storage.from('tender-documents').download(cleanPath);
                 if (!error && data) formFileBuffer = Buffer.from(await data.arrayBuffer());
-              } catch (e) {}
+              } catch (e) { }
             }
           }
         }
@@ -2823,7 +2832,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
               }
             }
           }
-        } catch (e) {}
+        } catch (e) { }
       }
 
       if (!matchedUser) {
@@ -2901,7 +2910,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
               }
             }
           }
-        } catch (e) {}
+        } catch (e) { }
       }
 
       if (!matchedAdmin) {
@@ -2990,7 +2999,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           if (dbUsers && dbUsers.length > 0) {
             assignees = dbUsers;
           }
-        } catch (e) {}
+        } catch (e) { }
       }
 
       return NextResponse.json({ status: 'success', data: assignees });
@@ -3102,7 +3111,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           if (typeof count === 'number' && count > 0) {
             storedChunks = Math.max(storedChunks, count);
           }
-        } catch (e) {}
+        } catch (e) { }
       }
 
       const effectiveTotal = totalChunks > 0 ? totalChunks : (queryExpected > 0 ? queryExpected : 0);
@@ -3172,7 +3181,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
       });
     }
 
-    // ═══ TENDER UPLOAD URL (AUTHENTICATED SIGNED URL CREATOR) ═════════════════
+    // ═══ TENDER UPLOAD URL (AUTHENTICATED SIGNED URL CREATOR — PHASE D4) ═════
     if (subPath === 'tender/upload-url' && method === 'POST') {
       if (!session) {
         return NextResponse.json(
@@ -3181,35 +3190,61 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
         );
       }
 
-      const filename = (body?.filename || 'uploaded_document.pdf').trim();
-      const cleanFileName = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const storagePath = `uploads/${Date.now()}_${cleanFileName}`;
+      const MAX_TENDER_PDF_BYTES = MAX_TENDER_PDF_BYTES_D4; // 35 MB strict D4 limit
+      const filename = String(body?.filename || 'uploaded_document.pdf').trim();
+      const fileSize = Number(body?.fileSize ?? body?.file_size ?? 0);
+      const contentType = String(body?.contentType ?? body?.content_type ?? 'application/pdf').trim().toLowerCase();
 
-      if (!supabase) {
+      if (!/\.pdf$/i.test(filename)) {
         return NextResponse.json(
-          { status: 'error', error_type: 'UPLOAD_FAILED', message: 'Supabase storage service is not configured on server.' },
-          { status: 500 }
+          { status: 'error', error_type: 'INVALID_FILE_TYPE', message: 'Only PDF (.pdf) tender documents are supported.' },
+          { status: 400 }
+        );
+      }
+      if (contentType && contentType !== 'application/pdf' && contentType !== 'application/x-pdf') {
+        return NextResponse.json(
+          { status: 'error', error_type: 'INVALID_FILE_TYPE', message: `Unsupported MIME type '${contentType}'. Only application/pdf is allowed.` },
+          { status: 400 }
+        );
+      }
+      if (!Number.isFinite(fileSize) || fileSize <= 0) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'INVALID_FILE_SIZE', message: 'PDF file size must be greater than 0 bytes.' },
+          { status: 400 }
+        );
+      }
+      if (fileSize > MAX_TENDER_PDF_BYTES) {
+        const limitMb = Math.round(MAX_TENDER_PDF_BYTES / (1024 * 1024));
+        return NextResponse.json(
+          { status: 'error', error_type: 'FILE_TOO_LARGE', message: `File exceeds maximum allowed tender PDF size of ${limitMb} MB.` },
+          { status: 413 }
         );
       }
 
+      const storageService = createScopedTenderStorageService();
+      if (!storageService) {
+        return NextResponse.json(
+          {
+            status: 'error',
+            error_type: 'STORAGE_UNAVAILABLE',
+            message: 'Private Supabase Storage service is not configured on the server.',
+          },
+          { status: 503 }
+        );
+      }
+
+      const userId = String((session as any).userId || (session as any).sub || (session as any).email || 'user');
       try {
-        const { data, error } = await supabase.storage
-          .from('tender-documents')
-          .createSignedUploadUrl(storagePath);
-
-        if (error || !data?.signedUrl) {
-          console.error('[UPLOAD_URL_ERROR]', error);
-          return NextResponse.json(
-            { status: 'error', error_type: 'UPLOAD_FAILED', message: `Failed to create signed upload URL: ${error?.message || 'Unknown storage error'}` },
-            { status: 500 }
-          );
-        }
-
+        const signed = await storageService.createSignedUploadUrl(userId, filename);
         return NextResponse.json({
           status: 'success',
-          signed_url: data.signedUrl,
-          storage_path: storagePath,
-          token: data.token
+          signed_url: signed.signedUrl,
+          storage_path: signed.storagePath,
+          token: signed.token,
+          max_bytes: MAX_TENDER_PDF_BYTES,
+          max_pages: MAX_TENDER_PDF_PAGES_D4,
+          storage_environment: storageService.environment,
+          storage_prefix: storageService.envPrefix,
         });
       } catch (err: any) {
         console.error('[UPLOAD_URL_EXCEPTION]', err);
@@ -3218,6 +3253,70 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           { status: 500 }
         );
       }
+    }
+
+    // ═══ RESUMABLE JOB STATUS (DURABLE CHECKPOINT INSPECTOR — PHASE D4) ══════
+    if (subPath === 'tender/job-status' && method === 'GET') {
+      if (!session) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'UNAUTHORIZED', message: 'Authentication required to inspect assessment status.' },
+          { status: 401 }
+        );
+      }
+      const searchParams = req.nextUrl?.searchParams || (req.url ? new URL(req.url, 'http://localhost:3000').searchParams : new URLSearchParams());
+      const jobId = String(searchParams.get('job_id') || '').trim();
+      if (!jobId) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'INVALID_INPUT', message: 'Missing job_id query parameter.' },
+          { status: 400 }
+        );
+      }
+      const storageService = createScopedTenderStorageService();
+      if (!storageService) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'STORAGE_UNAVAILABLE', message: 'Private checkpoint storage is unavailable.' },
+          { status: 503 }
+        );
+      }
+      const userId = String((session as any).userId || (session as any).sub || (session as any).email || 'user');
+      const env = await storageService.downloadCheckpoint<DurableJobCheckpointEnvelope>(userId, jobId);
+      if (!env) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'NOT_FOUND', message: `No durable checkpoint found for job ${jobId}.` },
+          { status: 404 }
+        );
+      }
+      const batches = env.checkpointState?.batches || [];
+      const completedBatches = batches.filter((b) => b.status === 'COMPLETED').length;
+      const failedBatches = batches.filter((b) => b.status === 'FAILED').length;
+      const completedPages = new Set<number>();
+      for (const b of batches) {
+        if (b.status === 'COMPLETED') {
+          for (const p of b.pageNumbers || []) completedPages.add(p);
+        }
+      }
+      return NextResponse.json({
+        status: 'success',
+        job: {
+          job_id: env.jobId,
+          storage_path: env.storagePath,
+          filename: env.filename,
+          tender_title: env.tenderTitle,
+          project_category: env.projectCategory,
+          jv_mode: env.jvMode,
+          jv_partner_id: env.jvPartnerId || '',
+          status: env.status,
+          pause_reason: env.pauseReason,
+          quota_state: env.quotaState,
+          total_pages: env.checkpointState?.totalPages || 0,
+          pages_processed: completedPages.size,
+          total_batches: batches.length,
+          completed_batches: completedBatches,
+          failed_batches: failedBatches,
+          resumable: env.status === 'PAUSED_CONTINUE' || env.status === 'PAUSED_QUOTA' || env.status === 'PAUSED_RETRY' || env.status === 'READING',
+          updated_at: env.updatedAt,
+        },
+      });
     }
 
     // ═══ TENDER ANALYZE ═══════════════════════════════════════════════════════
@@ -3242,34 +3341,118 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
       const currentTenderId = inputTenderId || `tender-${Date.now()}`;
       const isFullMode = subPath === 'tender/analyze-full' || body.mode === 'full' || formCategory === 'full';
 
-      // Storage Download Fallback if File Buffer is empty (Direct-to-Storage Flow)
+      // Storage Download Fallback if File Buffer is empty (Direct-to-Storage Flow — Phase D4)
+      const MAX_TENDER_PDF_BYTES = MAX_TENDER_PDF_BYTES_D4; // 35 MB strict D4 ceiling
+      const storageService = createScopedTenderStorageService();
+      const sessionUserId = session ? String((session as any).userId || (session as any).sub || (session as any).email || 'user') : '';
+      const requestedJobId = String(body.job_id || '').trim();
       const docPathOrUrl = body.storage_path || body.document_url || body.file_url || '';
-      if ((!formFileBuffer || formFileBuffer.length === 0) && docPathOrUrl) {
-        let cleanPath = docPathOrUrl;
-        if (cleanPath.includes('/tender-documents/')) cleanPath = cleanPath.split('/tender-documents/')[1];
-        cleanPath = cleanPath.split('?')[0];
+      let downloadedStoragePath: string | null = null;
+      let preloadedCheckpointEnvelope: DurableJobCheckpointEnvelope | null = null;
 
-        if (supabase) {
+      if (requestedJobId && storageService && sessionUserId) {
+        preloadedCheckpointEnvelope = await storageService.downloadCheckpoint<DurableJobCheckpointEnvelope>(
+          sessionUserId,
+          requestedJobId
+        );
+      }
+
+      const effectiveStoragePath = docPathOrUrl || preloadedCheckpointEnvelope?.storagePath || '';
+      if ((!formFileBuffer || formFileBuffer.length === 0) && effectiveStoragePath) {
+        if (!session) {
+          return NextResponse.json(
+            { status: 'error', error_type: 'UNAUTHORIZED', message: 'Authentication required to analyze a cloud-stored tender PDF.' },
+            { status: 401 }
+          );
+        }
+
+        const pathCheck = validateScopedStoragePath({
+          userId: sessionUserId,
+          rawPath: String(effectiveStoragePath),
+        });
+        if (!pathCheck.ok) {
+          return buildErrorResponse('FILE_UPLOAD_FAILED', pathCheck.reason || 'Unauthorized or invalid storage path.', undefined, pathCheck.status);
+        }
+
+        if (storageService) {
           try {
-            const { data, error } = await supabase.storage.from('tender-documents').download(cleanPath);
-            if (!error && data) {
-              formFileBuffer = Buffer.from(await data.arrayBuffer());
-              console.log(`[STORAGE_DOWNLOAD] Successfully downloaded ${formFileBuffer.length} bytes from path: ${cleanPath}`);
-            } else if (error) {
-              console.error(`[STORAGE_DOWNLOAD_ERROR] Download failed for ${cleanPath}:`, error.message);
-            }
+            const downloaded = await storageService.downloadUserObject(sessionUserId, pathCheck.cleanPath);
+            formFileBuffer = downloaded.buffer;
+            downloadedStoragePath = downloaded.cleanPath;
+            console.log(`[STORAGE_DOWNLOAD] Successfully downloaded ${formFileBuffer.length} bytes from path: ${downloaded.cleanPath}`);
           } catch (dErr: any) {
-            console.error(`[STORAGE_DOWNLOAD_EXCEPTION] Download exception for ${cleanPath}:`, dErr?.message || dErr);
+            console.error(`[STORAGE_DOWNLOAD_EXCEPTION] Download exception for ${pathCheck.cleanPath}:`, dErr?.message || dErr);
           }
         }
       }
 
+      const retentionPolicy = (process.env.TENDER_UPLOAD_RETENTION_POLICY || 'delete_after_analysis').trim().toLowerCase();
+      let preserveStorageForResume = false;
+      const cleanupUploadedStorageFile = async (forceDelete = false, completedJobId?: string) => {
+        if (!storageService || !sessionUserId) return;
+        if (!forceDelete && (preserveStorageForResume || retentionPolicy === 'keep')) return;
+        if (downloadedStoragePath) {
+          const targetPath = downloadedStoragePath;
+          downloadedStoragePath = null;
+          try {
+            await storageService.removeUserObject(sessionUserId, targetPath);
+            console.log(`[STORAGE_CLEANUP] Removed temporary uploaded PDF: ${targetPath}`);
+          } catch (cleanupErr: any) {
+            console.warn(`[STORAGE_CLEANUP_WARN] Could not remove temporary PDF ${targetPath}:`, cleanupErr?.message || cleanupErr);
+          }
+        }
+        if (completedJobId) {
+          try {
+            await storageService.removeCheckpoint(sessionUserId, completedJobId);
+          } catch { }
+        }
+      };
+
       if (!formFileBuffer || formFileBuffer.length === 0) {
         return buildErrorResponse('FILE_UPLOAD_FAILED', 'Uploaded file buffer is empty or could not be downloaded from cloud storage.');
+      }
+      if (formFileBuffer.length > MAX_TENDER_PDF_BYTES) {
+        await cleanupUploadedStorageFile(true);
+        return buildErrorResponse('FILE_UPLOAD_FAILED', `Uploaded PDF exceeds maximum allowed size (${Math.round(MAX_TENDER_PDF_BYTES / (1024 * 1024))} MB).`, undefined, 413);
+      }
+      if (formFileBuffer.length < 5 || formFileBuffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+        await cleanupUploadedStorageFile(true);
+        return buildErrorResponse('FILE_UPLOAD_FAILED', 'Uploaded file is not a valid PDF document (missing %PDF- header).', undefined, 400);
+      }
+      const tailSlice = formFileBuffer.subarray(Math.max(0, formFileBuffer.length - 4096)).toString('latin1');
+      if (!tailSlice.includes('%%EOF')) {
+        await cleanupUploadedStorageFile(true);
+        return buildErrorResponse('FILE_UPLOAD_FAILED', 'Uploaded PDF appears truncated or corrupted (missing %%EOF marker).', undefined, 400);
+      }
+      try {
+        const parsedPdf = await PDFDocument.load(formFileBuffer, { ignoreEncryption: true });
+        const actualPageCount = parsedPdf.getPageCount();
+        if (actualPageCount <= 0) {
+          await cleanupUploadedStorageFile(true);
+          return buildErrorResponse('FILE_UPLOAD_FAILED', 'Uploaded PDF contains 0 pages.', undefined, 400);
+        }
+        if (actualPageCount > MAX_TENDER_PDF_PAGES_D4) {
+          await cleanupUploadedStorageFile(true);
+          return buildErrorResponse(
+            'FILE_UPLOAD_FAILED',
+            `Uploaded PDF has ${actualPageCount} pages, exceeding the maximum supported limit of ${MAX_TENDER_PDF_PAGES_D4} pages.`,
+            undefined,
+            400
+          );
+        }
+      } catch (pdfParseErr: any) {
+        await cleanupUploadedStorageFile(true);
+        return buildErrorResponse(
+          'FILE_UPLOAD_FAILED',
+          `Uploaded PDF is corrupted or unreadable: ${pdfParseErr?.message || 'PDF structure error'}`,
+          undefined,
+          400
+        );
       }
 
       const geminiKey = process.env.GEMINI_API_KEY || '';
       if (!geminiKey) {
+        await cleanupUploadedStorageFile(true);
         return buildErrorResponse('AI_AUTH_FAILED', 'GEMINI_API_KEY environment variable is not configured.');
       }
       const cleanGeminiKey = geminiKey.replace(/^["']|["']$/g, '').trim();
@@ -3298,6 +3481,31 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           developerApiProjectTier === 'FREE' &&
           process.env.ENABLE_LIVE_GEMINI_SEMANTIC_CHECK !== 'false';
 
+        // Durable checkpoint store (private Supabase Storage) + timeout-safe batch slicing (Phase D4)
+        const durableCheckpointStore =
+          storageService && sessionUserId && downloadedStoragePath
+            ? new SupabaseStorageCheckpointStore(
+              storageService,
+              sessionUserId,
+              {
+                storagePath: downloadedStoragePath,
+                filename,
+                tenderTitle: titleInput || filename,
+                projectCategory: formCategory || body.project_category || 'EPC',
+                jvMode: requestedJvMode,
+                jvPartnerId: visionPartnerId,
+              },
+              preloadedCheckpointEnvelope
+            )
+            : undefined;
+        const configuredMaxBatches = Number(process.env.VISION_MAX_BATCHES_PER_INVOCATION);
+        // Default 2 batches/invocation (~25-30s incl. 4.5s Free-Tier pacing) stays safely inside Vercel Hobby (60s) & Pro (300s)
+        const maxBatchesPerInvocation = durableCheckpointStore
+          ? Number.isFinite(configuredMaxBatches) && configuredMaxBatches > 0
+            ? configuredMaxBatches
+            : 2
+          : undefined;
+
         if (wantsNdjsonStream) {
           const encoder = new TextEncoder();
           const stream = new ReadableStream({
@@ -3305,8 +3513,9 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
               const sendLine = (obj: Record<string, unknown>) => {
                 try {
                   controller.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
-                } catch {}
+                } catch { }
               };
+              let completedJobIdForCleanup: string | undefined;
               try {
                 if (!formFileBuffer) {
                   sendLine({
@@ -3324,12 +3533,69 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                   developerApiProjectTier,
                   enableLiveGeminiSemanticCheck,
                   jvPartnerId: visionPartnerId,
+                  checkpointStore: durableCheckpointStore,
+                  maxBatchesPerInvocation,
                   onProgress: (progress) => sendLine({ type: 'progress', progress }),
                 });
+
+                const coverage = pipelineRes.extractionResult?.coverage;
+                const checkpointState = pipelineRes.extractionResult?.checkpointState;
                 const batches = pipelineRes.extractionResult?.extraction?.batches || [];
                 const firstBillingOrQuotaFailure = batches.find(
                   (b) => b.status === 'BILLING_ERROR' || b.status === 'RATE_LIMITED'
                 );
+
+                // Resumable pause boundary (timeout-safe batch slice OR Free-Tier quota/retry pause)
+                if (durableCheckpointStore && checkpointState && coverage && !coverage.isComplete) {
+                  preserveStorageForResume = true;
+                  const hasQuotaOrBilling = Boolean(firstBillingOrQuotaFailure);
+                  const pauseStatus: DurableJobCheckpointEnvelope['status'] = hasQuotaOrBilling
+                    ? 'PAUSED_QUOTA'
+                    : coverage.pendingBatches.length > 0
+                      ? 'PAUSED_CONTINUE'
+                      : 'PAUSED_RETRY';
+                  const quotaState: DurableJobCheckpointEnvelope['quotaState'] = hasQuotaOrBilling
+                    ? firstBillingOrQuotaFailure?.status === 'BILLING_ERROR'
+                      ? 'BILLING_BLOCKED'
+                      : 'QUOTA_EXHAUSTED'
+                    : 'OK';
+                  const pauseReason = hasQuotaOrBilling
+                    ? (firstBillingOrQuotaFailure?.errorMessage || 'Gemini Free Tier quota reached. Progress saved — resume when quota resets.')
+                      .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_API_KEY]')
+                      .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]')
+                    : pauseStatus === 'PAUSED_CONTINUE'
+                      ? `Processed ${coverage.completedBatches}/${coverage.totalBatches} batches safely. Continuing next batch slice automatically...`
+                      : `Processed ${coverage.completedBatches}/${coverage.totalBatches} batches (${coverage.failedBatches.length} batch(es) require retry). Progress saved.`;
+
+                  await durableCheckpointStore.saveEnvelopeStatus(
+                    checkpointState,
+                    pauseStatus,
+                    pauseReason,
+                    quotaState
+                  );
+
+                  sendLine({
+                    type: 'paused',
+                    payload: {
+                      status: pauseStatus,
+                      resumable: true,
+                      job_id: checkpointState.jobId,
+                      storage_path: downloadedStoragePath,
+                      pause_reason: pauseReason,
+                      quota_state: quotaState,
+                      total_pages: coverage.totalPages,
+                      pages_processed: coverage.terminalPagesCount,
+                      completed_batches: coverage.completedBatches,
+                      total_batches: coverage.totalBatches,
+                      pending_batches: coverage.pendingBatches.length,
+                      failed_batches: coverage.failedBatches.length,
+                      processing_progress: pipelineRes.processingProgress,
+                    },
+                  });
+                  controller.close();
+                  return;
+                }
+
                 if (
                   firstBillingOrQuotaFailure &&
                   batches.length > 0 &&
@@ -3347,6 +3613,12 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                   controller.close();
                   return;
                 }
+
+                if (durableCheckpointStore && checkpointState) {
+                  await durableCheckpointStore.saveEnvelopeStatus(checkpointState, 'COMPLETED', null, 'OK');
+                  completedJobIdForCleanup = checkpointState.jobId;
+                }
+
                 const formatted = formatPipelineResponseForLegacyContract(pipelineRes, {
                   tenderId: currentTenderId,
                   filename,
@@ -3361,9 +3633,10 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                   message: `Vision eligibility pipeline error: ${visionErr?.message || visionErr}`,
                 });
               } finally {
+                await cleanupUploadedStorageFile(false, completedJobIdForCleanup);
                 try {
                   controller.close();
-                } catch {}
+                } catch { }
               }
             },
           });
@@ -3415,6 +3688,8 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
             'UNKNOWN_ERROR',
             `Vision eligibility pipeline error: ${visionErr?.message || visionErr}`
           );
+        } finally {
+          await cleanupUploadedStorageFile();
         }
       }
 
@@ -4137,9 +4412,9 @@ Return valid JSON only:
         try {
           const { data, error } = await supabase
             .from('overall_tenders')
-            .update({ 
-              status: canonicalStatus, 
-              updated_at: new Date().toISOString() 
+            .update({
+              status: canonicalStatus,
+              updated_at: new Date().toISOString()
             })
             .or(`id.eq.${tenderId},tender_id.eq.${tenderId}`)
             .select();
@@ -4158,8 +4433,8 @@ Return valid JSON only:
 
       return NextResponse.json({
         status: dbUpdated ? 'success' : (supabase ? 'error' : 'success'),
-        message: dbUpdated 
-          ? `Status for "${tenderId}" updated to "${canonicalStatus}" in Supabase` 
+        message: dbUpdated
+          ? `Status for "${tenderId}" updated to "${canonicalStatus}" in Supabase`
           : `Status updated locally to "${canonicalStatus}"`,
         tender_id: tenderId,
         new_status: canonicalStatus,
@@ -4220,12 +4495,12 @@ Return valid JSON only:
         const priorityList: any[] = [];
 
         const VALID_INDIAN_STATES = [
-          'Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chhattisgarh', 
-          'Goa', 'Gujarat', 'Haryana', 'Himachal Pradesh', 'Jharkhand', 'Karnataka', 
-          'Kerala', 'Madhya Pradesh', 'Maharashtra', 'Manipur', 'Meghalaya', 'Mizoram', 
-          'Nagaland', 'Odisha', 'Punjab', 'Rajasthan', 'Sikkim', 'Tamil Nadu', 
-          'Telangana', 'Tripura', 'Uttar Pradesh', 'Uttarakhand', 'West Bengal', 
-          'Delhi', 'Jammu and Kashmir', 'Ladakh', 'Chandigarh', 'Puducherry', 
+          'Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chhattisgarh',
+          'Goa', 'Gujarat', 'Haryana', 'Himachal Pradesh', 'Jharkhand', 'Karnataka',
+          'Kerala', 'Madhya Pradesh', 'Maharashtra', 'Manipur', 'Meghalaya', 'Mizoram',
+          'Nagaland', 'Odisha', 'Punjab', 'Rajasthan', 'Sikkim', 'Tamil Nadu',
+          'Telangana', 'Tripura', 'Uttar Pradesh', 'Uttarakhand', 'West Bengal',
+          'Delhi', 'Jammu and Kashmir', 'Ladakh', 'Chandigarh', 'Puducherry',
           'Dadra and Nagar Haveli', 'Daman and Diu', 'Central (All India)', 'Coal India (CIL)'
         ];
 
@@ -4330,7 +4605,7 @@ Return valid JSON only:
                 const diff = Math.ceil((parsedDate - Date.now()) / (1000 * 60 * 60 * 24));
                 daysLeft = diff > 0 ? diff : 0;
               }
-            } catch {}
+            } catch { }
           }
 
           const itemValCr = Math.round(valCr * 100) / 100;
@@ -4485,7 +4760,7 @@ Return valid JSON only:
             }
 
             // Strict 22s cap per individual portal (GePNIC or dedicated non-NIC)
-            const timeoutPromise = new Promise<any[]>((_, reject) => 
+            const timeoutPromise = new Promise<any[]>((_, reject) =>
               setTimeout(() => reject(new Error(`22s Timeout for ${state}`)), 22000)
             );
             const tenders = await Promise.race([crawlPromise, timeoutPromise]);
