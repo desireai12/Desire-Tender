@@ -116,8 +116,8 @@ export const LoginLanding: React.FC<LoginLandingProps> = ({ onLoginSuccess, onNa
         return;
       } else {
         const data = await res.json().catch(() => ({}));
-        if (res.status === 401) {
-          setErrorMsg(data.detail || 'Access Denied: Invalid Employee ID or Password.');
+        if (res.status === 401 || res.status === 403 || res.status === 429 || res.status === 503 || res.status === 500) {
+          setErrorMsg(data.detail || data.message || `Authentication failed (HTTP ${res.status}).`);
           setIsSubmitting(false);
           return;
         }

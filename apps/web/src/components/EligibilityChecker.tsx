@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { API_BASE_URL } from '@/lib/api';
-import { getAuthHeaders } from '@/lib/store';
+import { getAuthHeaders, clearUserSession, clearAdminSession } from '@/lib/store';
 import {
   FileCheck2,
   Upload,
@@ -611,6 +611,11 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
           } else {
             const errPayload = await urlRes.json().catch(() => null);
             signedUploadErrorDetail = errPayload?.message || `Upload authorization failed (HTTP ${urlRes.status}).`;
+            if (urlRes.status === 401) {
+              // Stale or missing session token: clear client session so LoginLanding appears immediately
+              clearUserSession();
+              clearAdminSession();
+            }
           }
         } catch (uploadUrlErr: any) {
           signedUploadErrorDetail = uploadUrlErr?.message || 'Upload authorization request failed.';

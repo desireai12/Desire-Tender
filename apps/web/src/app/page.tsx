@@ -172,12 +172,13 @@ export default function Home() {
           console.warn('[AUTO_LOGIN] Could not fetch server session token automatically:', e);
         }
 
-        // Default admin fallback
-        saveUserSession(DEFAULT_ADMIN_USER);
-        setCurrentUser(DEFAULT_ADMIN_USER);
-        setActiveRole('Admin');
+        // Never fall back to a fake tokenless session: require real sign-in via LoginLanding
+        // so every API call (including 35 MB direct Storage upload) has a verified server session token.
+        clearUserSession();
+        setCurrentUser(null);
       } catch (e) {
-        setCurrentUser(DEFAULT_ADMIN_USER);
+        clearUserSession();
+        setCurrentUser(null);
       } finally {
         setIsInitializingSession(false);
       }

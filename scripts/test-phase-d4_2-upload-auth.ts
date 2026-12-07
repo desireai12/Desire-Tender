@@ -123,7 +123,7 @@ async function main() {
     'utf8'
   );
 
-  check('EligibilityChecker.tsx imports and uses getAuthHeaders() from @/lib/store', uiSrc.includes("import { getAuthHeaders } from '@/lib/store'") && uiSrc.includes('getAuthHeaders()'));
+  check('EligibilityChecker.tsx imports and uses getAuthHeaders() from @/lib/store', /import\s*\{[^}]*getAuthHeaders[^}]*\}\s*from\s*'@\/lib\/store'/.test(uiSrc) && uiSrc.includes('getAuthHeaders()'));
   check('EligibilityChecker.tsx sends credentials: include on upload-url, job-status & analyze', (uiSrc.match(/credentials:\s*'include'/g) || []).length >= 3);
   check('EligibilityChecker.tsx no longer reads nonexistent localStorage key desire_session_token', !uiSrc.includes("localStorage.getItem('desire_session_token')"));
   check('EligibilityChecker.tsx still blocks >4 MB FormData fallback', uiSrc.includes('VERCEL_DIRECT_UPLOAD_SAFE_LIMIT_BYTES = 4 * 1024 * 1024'));
