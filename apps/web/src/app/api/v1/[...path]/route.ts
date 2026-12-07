@@ -25,6 +25,7 @@ import {
   MAX_TENDER_PDF_PAGES_D4,
   type DurableJobCheckpointEnvelope,
 } from '@/lib/new-eligibility/tenderStorageIsolation';
+import { evaluatePreviewAdminLogin } from '@/lib/new-eligibility/previewAuthGuard';
 import { PDFDocument } from 'pdf-lib';
 import { ELIGIBILITY_CONFIG } from '@/lib/eligibility.config';
 import { handleCostingRun } from '@/lib/costing/api/costingRoute';
@@ -2751,7 +2752,18 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
     if (!session) {
       const authErrorType = sessionInspection.failureCode || 'UNAUTHORIZED';
       const authMessage = sessionInspection.failureMessage || 'Authentication required. Please log in with valid credentials.';
-      console.warn(`[AUTH_GUARD] Denied ${method} /api/v1/${subPath}: ${authErrorType}`);
+      const authHeaderPresent = Boolean(req.headers.get('authorization')?.startsWith('Bearer '));
+      const sessionHeaderPresent = Boolean(req.headers.get('x-session-token'));
+      const cookiePresent = Boolean((req.headers.get('cookie') || '').includes('desire_session_token='));
+      console.warn(
+        `[AUTH_GUARD] Denied ${method} /api/v1/${subPath}: ${JSON.stringify({
+          authHeaderPresent,
+          sessionHeaderPresent,
+          cookiePresent,
+          sessionValidationResult: authErrorType,
+          employeeIdPresent: false,
+        })}`
+      );
       return NextResponse.json(
         { status: 'error', error_type: authErrorType, message: authMessage },
         { status: 401 }
@@ -2921,6 +2933,26 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
             }
           }
         } catch (e) { }
+      } else {
+        const previewAuth = evaluatePreviewAdminLogin({
+          isPreviewDatabaseBlocked,
+          employeeId: empId,
+          password: pass,
+          allowAdminAlias: false,
+        });
+        if (previewAuth.active) {
+          if (!previewAuth.ok) {
+            if (previewAuth.httpStatus === 503) {
+              console.error(`[PREVIEW_AUTH_GUARD] ${previewAuth.errorType}`);
+              return NextResponse.json(
+                { status: 'error', error_type: previewAuth.errorType, detail: previewAuth.detail },
+                { status: 503 }
+              );
+            }
+          } else {
+            matchedUser = previewAuth.user;
+          }
+        }
       }
 
       if (!matchedUser) {
@@ -2999,6 +3031,26 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
             }
           }
         } catch (e) { }
+      } else {
+        const previewAuth = evaluatePreviewAdminLogin({
+          isPreviewDatabaseBlocked,
+          employeeId: adminIdClean,
+          password: passClean,
+          allowAdminAlias: true,
+        });
+        if (previewAuth.active) {
+          if (!previewAuth.ok) {
+            if (previewAuth.httpStatus === 503) {
+              console.error(`[PREVIEW_ADMIN_AUTH_GUARD] ${previewAuth.errorType}`);
+              return NextResponse.json(
+                { status: 'error', error_type: previewAuth.errorType, detail: previewAuth.detail },
+                { status: 503 }
+              );
+            }
+          } else {
+            matchedAdmin = previewAuth.user;
+          }
+        }
       }
 
       if (!matchedAdmin) {

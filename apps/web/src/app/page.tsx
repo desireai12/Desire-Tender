@@ -147,6 +147,7 @@ export default function Home() {
         try {
           const res = await fetch('/api/v1/auth/login', {
             method: 'POST',
+            credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ employee_id: 'EMP001', password: 'Desire@1234' })
           });

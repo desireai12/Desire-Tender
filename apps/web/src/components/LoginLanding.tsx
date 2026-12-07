@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import { API_BASE_URL } from '@/lib/api';
 import { UserProfile } from '@/lib/types';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { saveUserSession } from '@/lib/store';
 import { 
   Building2, 
   Lock, 
@@ -81,6 +82,7 @@ export const LoginLanding: React.FC<LoginLandingProps> = ({ onLoginSuccess, onNa
     try {
       const res = await fetch(`${API_BASE_URL}/auth/login`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ employee_id: targetEmp, password: targetPass })
       });
@@ -106,6 +108,9 @@ export const LoginLanding: React.FC<LoginLandingProps> = ({ onLoginSuccess, onNa
           setSuccessNotice(data.notice);
         }
         saveUser(authenticatedUser);
+        if (data.session_token) {
+          saveUserSession(authenticatedUser, data.session_token);
+        }
         onLoginSuccess(authenticatedUser);
         setIsSubmitting(false);
         return;

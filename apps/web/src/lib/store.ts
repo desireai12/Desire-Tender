@@ -303,15 +303,28 @@ function isJwtExpired(token?: string): boolean {
 export function saveUserSession(user: UserProfile, token?: string): void {
   if (typeof window === 'undefined') return;
   try {
+    let effectiveToken = token;
+    if (!effectiveToken) {
+      // Preserve an existing valid non-expired token when updating user profile metadata
+      const prevRaw = localStorage.getItem('DESIRE_ACTIVE_USER_SESSION');
+      if (prevRaw) {
+        try {
+          const prevParsed = JSON.parse(prevRaw);
+          if (prevParsed?.token && !isJwtExpired(prevParsed.token)) {
+            effectiveToken = prevParsed.token;
+          }
+        } catch {}
+      }
+    }
     const sessionData = {
       user,
-      token,
+      token: effectiveToken,
       login_time: new Date().toISOString(),
       expires_at: new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString() // 12 hours
     };
     localStorage.setItem('DESIRE_ACTIVE_USER_SESSION', JSON.stringify(sessionData));
-    if (token) {
-      document.cookie = `desire_session_token=${encodeURIComponent(token)}; path=/; max-age=43200; SameSite=Lax`;
+    if (effectiveToken) {
+      document.cookie = `desire_session_token=${encodeURIComponent(effectiveToken)}; path=/; max-age=43200; SameSite=Lax`;
     }
   } catch (e) {}
 }
@@ -347,15 +360,27 @@ export function clearUserSession(): void {
 export function saveAdminSession(adminData: any, token?: string): void {
   if (typeof window === 'undefined') return;
   try {
+    let effectiveToken = token;
+    if (!effectiveToken) {
+      const prevRaw = localStorage.getItem('DESIRE_ACTIVE_ADMIN_SESSION');
+      if (prevRaw) {
+        try {
+          const prevParsed = JSON.parse(prevRaw);
+          if (prevParsed?.token && !isJwtExpired(prevParsed.token)) {
+            effectiveToken = prevParsed.token;
+          }
+        } catch {}
+      }
+    }
     const sessionData = {
       admin: adminData,
-      token,
+      token: effectiveToken,
       login_time: new Date().toISOString(),
       expires_at: new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString() // 12 hours
     };
     localStorage.setItem('DESIRE_ACTIVE_ADMIN_SESSION', JSON.stringify(sessionData));
-    if (token) {
-      document.cookie = `desire_session_token=${encodeURIComponent(token)}; path=/; max-age=43200; SameSite=Lax`;
+    if (effectiveToken) {
+      document.cookie = `desire_session_token=${encodeURIComponent(effectiveToken)}; path=/; max-age=43200; SameSite=Lax`;
     }
   } catch (e) {}
 }
@@ -388,21 +413,79 @@ export function clearAdminSession(): void {
   } catch (e) {}
 }
 
+function readSessionCookieToken(): string | null {
+  if (typeof document === 'undefined' || !document.cookie) return null;
+  try {
+    for (const part of document.cookie.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx === -1) continue;
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      if (k === 'desire_session_token' && v) {
+        const decoded = decodeURIComponent(v);
+        if (decoded && !isJwtExpired(decoded)) return decoded;
+      }
+    }
+  } catch {}
+  return null;
+}
+
 export function getSessionToken(): string | null {
   if (typeof window === 'undefined') return null;
   try {
     const adminRaw = localStorage.getItem('DESIRE_ACTIVE_ADMIN_SESSION');
     if (adminRaw) {
       const parsed = JSON.parse(adminRaw);
-      if (parsed?.token && !isJwtExpired(parsed.token)) return parsed.token;
+      const notExpiredByTs = !parsed?.expires_at || new Date(parsed.expires_at) >= new Date();
+      if (parsed?.token && notExpiredByTs && !isJwtExpired(parsed.token)) return parsed.token;
     }
     const userRaw = localStorage.getItem('DESIRE_ACTIVE_USER_SESSION');
     if (userRaw) {
       const parsed = JSON.parse(userRaw);
-      if (parsed?.token && !isJwtExpired(parsed.token)) return parsed.token;
+      const notExpiredByTs = !parsed?.expires_at || new Date(parsed.expires_at) >= new Date();
+      if (parsed?.token && notExpiredByTs && !isJwtExpired(parsed.token)) return parsed.token;
     }
+    const cookieToken = readSessionCookieToken();
+    if (cookieToken) return cookieToken;
   } catch (e) {}
   return null;
+}
+
+export function getSessionAuthDiagnostics(): {
+  hasAdminSession: boolean;
+  hasUserSession: boolean;
+  hasValidToken: boolean;
+  sessionSource: 'admin_session' | 'user_session' | 'cookie' | 'none';
+} {
+  if (typeof window === 'undefined') {
+    return { hasAdminSession: false, hasUserSession: false, hasValidToken: false, sessionSource: 'none' };
+  }
+  let hasAdminSession = false;
+  let hasUserSession = false;
+  try {
+    const adminRaw = localStorage.getItem('DESIRE_ACTIVE_ADMIN_SESSION');
+    if (adminRaw) {
+      const parsed = JSON.parse(adminRaw);
+      hasAdminSession = Boolean(parsed?.admin);
+      const notExpired = !parsed?.expires_at || new Date(parsed.expires_at) >= new Date();
+      if (parsed?.token && notExpired && !isJwtExpired(parsed.token)) {
+        return { hasAdminSession, hasUserSession: Boolean(localStorage.getItem('DESIRE_ACTIVE_USER_SESSION')), hasValidToken: true, sessionSource: 'admin_session' };
+      }
+    }
+    const userRaw = localStorage.getItem('DESIRE_ACTIVE_USER_SESSION');
+    if (userRaw) {
+      const parsed = JSON.parse(userRaw);
+      hasUserSession = Boolean(parsed?.user);
+      const notExpired = !parsed?.expires_at || new Date(parsed.expires_at) >= new Date();
+      if (parsed?.token && notExpired && !isJwtExpired(parsed.token)) {
+        return { hasAdminSession, hasUserSession, hasValidToken: true, sessionSource: 'user_session' };
+      }
+    }
+    if (readSessionCookieToken()) {
+      return { hasAdminSession, hasUserSession, hasValidToken: true, sessionSource: 'cookie' };
+    }
+  } catch {}
+  return { hasAdminSession, hasUserSession, hasValidToken: false, sessionSource: 'none' };
 }
 
 export function getAuthHeaders(): Record<string, string> {

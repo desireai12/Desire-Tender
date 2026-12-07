@@ -218,6 +218,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onBackToUserPortal }) 
     try {
       const res = await fetch(`${API_BASE_URL}/auth/admin-login`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ admin_id: aId, password: aPass })
       });
@@ -225,7 +226,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onBackToUserPortal }) 
       if (res.ok) {
         const data = await res.json();
         setIsAdminAuthenticated(true);
-        saveAdminSession({ admin_id: aId, role: 'Admin' });
+        saveAdminSession({ admin_id: aId, role: 'Admin' }, data.session_token);
         if (data.must_change_password) {
           setMustChangePassword(true);
         }
