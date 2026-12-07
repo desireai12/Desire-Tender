@@ -15,7 +15,7 @@ import * as path from 'path';
 import type { PageDisposition } from './dbTypes';
 import type { AdaptiveBatchSpec } from './pdfPageTriage';
 
-export type CheckpointBatchStatus = 'PENDING' | 'COMPLETED' | 'FAILED' | 'NEEDS_BISECTION';
+export type CheckpointBatchStatus = 'PENDING' | 'RETRY_PENDING' | 'COMPLETED' | 'FAILED' | 'NEEDS_BISECTION';
 
 export interface CheckpointBatchRecord {
   batchIndex: number;
@@ -304,6 +304,54 @@ export function recordBatchSuccess(
 }
 
 /**
+ * Records a recoverable transient pause (e.g., Gemini 503 overload or 429 RPM/TPM rate limit)
+ * WITHOUT permanently marking pages or the batch as FAILED.
+ * The batch stays resumable (`RETRY_PENDING`) and its pages stay `PROCESSING_RETRY`.
+ */
+export function recordBatchTransientPause(
+  state: ExtractionCheckpointState,
+  batchIndex: number,
+  errorMessage: string
+): ExtractionCheckpointState {
+  const target = state.batches.find(b => b.batchIndex === batchIndex);
+  if (!target) {
+    throw new Error(`[CHECKPOINT] Unknown batchIndex ${batchIndex}`);
+  }
+  if (target.status === 'COMPLETED') {
+    return state;
+  }
+
+  const nextDispositions: Record<number, PageDisposition> = { ...state.pageDispositions };
+  for (const pg of target.pageNumbers) {
+    if (
+      nextDispositions[pg] === 'PENDING' ||
+      nextDispositions[pg] === 'PROCESSING' ||
+      nextDispositions[pg] === 'FAILED'
+    ) {
+      nextDispositions[pg] = 'PROCESSING_RETRY';
+    }
+  }
+
+  const nextBatches = state.batches.map(b =>
+    b.batchIndex === batchIndex
+      ? {
+          ...b,
+          status: 'RETRY_PENDING' as CheckpointBatchStatus,
+          attemptCount: b.attemptCount + 1,
+          lastError: errorMessage,
+        }
+      : b
+  );
+
+  return {
+    ...state,
+    pageDispositions: nextDispositions,
+    batches: nextBatches,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
  * Records a batch failure or MAX_TOKENS truncation requiring bisection.
  */
 export function recordBatchFailure(
@@ -457,7 +505,7 @@ export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): Ch
 
   const completedBatches = state.batches.filter(b => b.status === 'COMPLETED').length;
   const pendingBatches = state.batches
-    .filter(b => b.status === 'PENDING' || b.status === 'NEEDS_BISECTION')
+    .filter(b => b.status === 'PENDING' || b.status === 'RETRY_PENDING' || b.status === 'NEEDS_BISECTION')
     .map(b => b.batchIndex);
   const failedBatches = state.batches
     .filter(b => b.status === 'FAILED')

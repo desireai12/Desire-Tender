@@ -27,7 +27,10 @@ import {
   PERMISSIBLE_FREE_MODELS,
   assertGoogleGeminiOnlyEndpoint,
   redactApiKeyFromMessage,
-  classifyGeminiQuotaError
+  classifyGeminiQuotaError,
+  parseGeminiRetryAfterMs,
+  computeBackoffWithJitterMs,
+  type GeminiErrorKind
 } from './billingSafeguards';
 import { ELIGIBILITY_CONFIG } from '../eligibility.config';
 import {
@@ -40,6 +43,7 @@ import {
   createInitialCheckpointState,
   recordBatchSuccess,
   recordBatchFailure,
+  recordBatchTransientPause,
   bisectBatchInCheckpoint,
   getResumableBatches,
   evaluateCheckpointCoverage,
@@ -306,6 +310,9 @@ export interface VisionBatchResult {
   | 'TRUNCATED_NEEDS_BISECTION';
   ocrFallbackPages: number[];
   errorMessage?: string | null;
+  quotaKind?: GeminiErrorKind | null;
+  recommendedPauseStatus?: 'PAUSED_RETRY' | 'PAUSED_QUOTA' | 'FAILED' | null;
+  recommendedRetryAfterMs?: number | null;
 }
 
 export interface TableQualitySummary {
@@ -1040,6 +1047,9 @@ export async function extractBatchWithGeminiVision(
   const prompt = buildVisionExtractionPrompt(pageNumbers);
 
   let lastError: any = null;
+  let lastQuotaKind: GeminiErrorKind | null = null;
+  let lastRecommendedPauseStatus: 'PAUSED_RETRY' | 'PAUSED_QUOTA' | 'FAILED' | null = null;
+  let lastRetryAfterMs: number | null = null;
   let hardQuotaOrBillingHalt = false;
   const attempts: BatchAttemptRecord[] = [];
 
@@ -1093,8 +1103,14 @@ export async function extractBatchWithGeminiVision(
           const errBody = await response.json().catch(() => null);
           const rawErrMsg = errBody?.error?.message || `HTTP ${response.status}`;
           const errMsg = redactApiKeyFromMessage(rawErrMsg);
-          const quotaClass = classifyGeminiQuotaError(response.status, errMsg);
+          const retryAfterHeader =
+            typeof response.headers?.get === 'function' ? response.headers.get('retry-after') : null;
+          const retryAfterMs = parseGeminiRetryAfterMs(retryAfterHeader, errBody);
+          const quotaClass = classifyGeminiQuotaError(response.status, errMsg, retryAfterMs);
           lastError = new Error(`[${model}] ${quotaClass.userMessage}`);
+          lastQuotaKind = quotaClass.kind;
+          lastRecommendedPauseStatus = quotaClass.recommendedPauseStatus;
+          lastRetryAfterMs = retryAfterMs;
 
           if (quotaClass.kind === 'BILLING_REQUIRED') {
             throw new Error(
@@ -1122,11 +1138,16 @@ export async function extractBatchWithGeminiVision(
             status:
               quotaClass.kind === 'MODEL_UNAVAILABLE_ON_FREE_TIER'
                 ? 'BILLING_ERROR'
-                : response.status === 429
-                  ? 'RATE_LIMITED'
-                  : response.status === 503
-                    ? 'UNAVAILABLE'
-                    : 'FAILED',
+                : quotaClass.kind === 'MODEL_OVERLOADED'
+                  ? 'UNAVAILABLE'
+                  : response.status === 429 ||
+                      quotaClass.kind === 'RPM_RATE_LIMIT' ||
+                      quotaClass.kind === 'TPM_RATE_LIMIT' ||
+                      quotaClass.kind === 'HARD_QUOTA_EXHAUSTED'
+                    ? 'RATE_LIMITED'
+                    : response.status === 503
+                      ? 'UNAVAILABLE'
+                      : 'FAILED',
             promptTokens: failPromptTokens,
             candidatesTokens: failCandidatesTokens,
             thinkingTokens: failThinkingTokens,
@@ -1138,17 +1159,31 @@ export async function extractBatchWithGeminiVision(
             error: quotaClass.userMessage
           });
 
+          // Never retry permanent auth/permission, free-tier limit:0, or daily RPD quota errors;
+          // also halt fallback so we do not trigger pointless duplicate 429/401 requests.
           if (
             quotaClass.kind === 'MODEL_UNAVAILABLE_ON_FREE_TIER' ||
-            quotaClass.kind === 'HARD_QUOTA_EXHAUSTED'
+            quotaClass.kind === 'HARD_QUOTA_EXHAUSTED' ||
+            quotaClass.kind === 'AUTH_OR_PERMISSION_ERROR'
           ) {
             hardQuotaOrBillingHalt = true;
             break;
           }
 
           if (quotaClass.retryable) {
+            // If Gemini explicitly asks to wait longer than 15s, pause cleanly instead of burning serverless time
+            const MAX_IN_INVOCATION_WAIT_MS = 15000;
+            if (typeof retryAfterMs === 'number' && retryAfterMs > MAX_IN_INVOCATION_WAIT_MS) {
+              hardQuotaOrBillingHalt = true;
+              break;
+            }
             if (attempt <= maxRetries) {
-              const backoffMs = Math.min(12000, 2000 * Math.pow(2, attempt - 1)) + Math.random() * 500;
+              const backoffMs = computeBackoffWithJitterMs(attempt, {
+                baseMs: 2500,
+                maxMs: MAX_IN_INVOCATION_WAIT_MS,
+                retryAfterMs,
+                jitterMs: 750
+              });
               await new Promise(r => setTimeout(r, backoffMs));
               continue;
             }
@@ -1307,10 +1342,10 @@ export async function extractBatchWithGeminiVision(
 
   const finalStatus = attempts.some(a => a.status === 'BILLING_ERROR')
     ? 'BILLING_ERROR'
-    : attempts.some(a => a.status === 'RATE_LIMITED')
+    : attempts.some(a => a.status === 'RATE_LIMITED' || a.status === 'UNAVAILABLE')
       ? 'RATE_LIMITED'
       : 'FAILED';
-  return buildEmptyFailedBatch(
+  const failedBatch = buildEmptyFailedBatch(
     range,
     pageNumbers,
     attempts[attempts.length - 1]?.model || 'NONE',
@@ -1318,6 +1353,10 @@ export async function extractBatchWithGeminiVision(
     attempts,
     redactApiKeyFromMessage(lastError?.message || 'All Gemini vision models failed for batch.')
   );
+  failedBatch.quotaKind = lastQuotaKind;
+  failedBatch.recommendedPauseStatus = lastRecommendedPauseStatus;
+  failedBatch.recommendedRetryAfterMs = lastRetryAfterMs;
+  return failedBatch;
 }
 
 // ─── DEDUPLICATION & OVERLAP RECONCILIATION ─────────────────────────────────
@@ -1719,12 +1758,20 @@ export async function extractResumableMultiBatchDocument(
       batchResult.status === 'BILLING_ERROR'
     ) {
       const errMsg = batchResult.errorMessage || `Batch failed with status ${batchResult.status}`;
-      state = recordBatchFailure(
-        state,
-        batchSpec.batchIndex,
-        errMsg,
-        false
-      );
+      const isRecoverableTransientPause =
+        batchResult.status === 'RATE_LIMITED' &&
+        (batchResult.recommendedPauseStatus === 'PAUSED_RETRY' ||
+          batchResult.quotaKind === 'MODEL_OVERLOADED' ||
+          batchResult.quotaKind === 'RPM_RATE_LIMIT' ||
+          batchResult.quotaKind === 'TPM_RATE_LIMIT' ||
+          batchResult.quotaKind === 'TRANSIENT_RATE_LIMIT' ||
+          batchResult.quotaKind === 'HARD_QUOTA_EXHAUSTED');
+
+      // Transient overload / rate limit / daily quota pause must NEVER permanently mark pages as FAILED
+      state = isRecoverableTransientPause
+        ? recordBatchTransientPause(state, batchSpec.batchIndex, errMsg)
+        : recordBatchFailure(state, batchSpec.batchIndex, errMsg, false);
+
       tracker?.recordBatchFailure(
         batchSpec.batchIndex,
         batchSpec.pageNumbers,

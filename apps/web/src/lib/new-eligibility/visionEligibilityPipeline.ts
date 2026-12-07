@@ -204,15 +204,23 @@ export async function runVisionEligibilityPipeline(
     );
   }
 
-  // Stage 5: Table reconstruction status
-  tracker.startStage('TABLE_RECONSTRUCTION', 'Validating reconstructed multi-page tables & arithmetic checks');
-  tracker.completeStage(
-    'TABLE_RECONSTRUCTION',
-    `Reconstructed ${extractionResult.reconstructedTables.length} table(s) without row truncation`
-  );
+  const hasExtractedContent =
+    extractionResult.extraction.all_clauses.length > 0 ||
+    extractionResult.reconstructedTables.length > 0 ||
+    tracker.getSnapshot().pagesProcessed > 0;
+  const extractionHaltedWithZeroContent = !extractionResult.coverage.isComplete && !hasExtractedContent;
 
-  // Stage 6: Tender criteria extraction, conflict detection & quote verification
-  tracker.startStage('CRITERIA_EXTRACTION', 'Extracting tender criteria, conflicts, and verifying verbatim quotes');
+  // Stage 5: Table reconstruction status — NEVER mark completed when extraction failed with zero content
+  if (!extractionHaltedWithZeroContent) {
+    tracker.startStage('TABLE_RECONSTRUCTION', 'Validating reconstructed multi-page tables & arithmetic checks');
+    tracker.completeStage(
+      'TABLE_RECONSTRUCTION',
+      `Reconstructed ${extractionResult.reconstructedTables.length} table(s) without row truncation`
+    );
+
+    // Stage 6: Tender criteria extraction, conflict detection & quote verification
+    tracker.startStage('CRITERIA_EXTRACTION', 'Extracting tender criteria, conflicts, and verifying verbatim quotes');
+  }
 
   // Build lookup maps for verification
   const pageTextMap = new Map<number, VisionPipelinePageTextInput>();
@@ -388,13 +396,15 @@ export async function runVisionEligibilityPipeline(
       checkpointCoverage: extractionResult.coverage,
     }
   );
-  tracker.completeStage(
-    'CRITERIA_EXTRACTION',
-    `Extracted ${extractionResult.extraction.all_clauses.length} clause(s); verified ${verificationResults.filter((v) => v.verification.status === 'VERIFIED').length}, conflicts=${conflictReport.unresolvedConflicts.length}`
-  );
+  if (!extractionHaltedWithZeroContent) {
+    tracker.completeStage(
+      'CRITERIA_EXTRACTION',
+      `Extracted ${extractionResult.extraction.all_clauses.length} clause(s); verified ${verificationResults.filter((v) => v.verification.status === 'VERIFIED').length}, conflicts=${conflictReport.unresolvedConflicts.length}`
+    );
 
-  // Stage 7: Verified Company Knowledge Retrieval (Desire Alone unless partner explicitly supplied)
-  tracker.startStage('COMPANY_EVIDENCE_RETRIEVAL', 'Retrieving verified company credentials, projects, financials & certificates');
+    // Stage 7: Verified Company Knowledge Retrieval (Desire Alone unless partner explicitly supplied)
+    tracker.startStage('COMPANY_EVIDENCE_RETRIEVAL', 'Retrieving verified company credentials, projects, financials & certificates');
+  }
   const adapter = options.knowledgeAdapter ?? defaultCompanyKnowledgeAdapter;
   const leadKnowledge = adapter.retrieveVerifiedKnowledge(
     options.leadCompanyId || 'comp-desire-01',
@@ -434,13 +444,15 @@ export async function runVisionEligibilityPipeline(
         limit: 5,
       }
     ).referenceHints;
-  tracker.completeStage(
-    'COMPANY_EVIDENCE_RETRIEVAL',
-    `Loaded verified evidence for ${leadKnowledge.companyName}${partnerKnowledge ? ` + JV partner ${partnerKnowledge.companyName}` : ''}`
-  );
+  if (!extractionHaltedWithZeroContent) {
+    tracker.completeStage(
+      'COMPANY_EVIDENCE_RETRIEVAL',
+      `Loaded verified evidence for ${leadKnowledge.companyName}${partnerKnowledge ? ` + JV partner ${partnerKnowledge.companyName}` : ''}`
+    );
 
-  // Stage 8: Authoritative Rule Evaluation + Autonomous AI Evidence Verification
-  tracker.startStage('AI_ELIGIBILITY_VERIFICATION', 'Comparing tender criteria with verified company evidence & applying authoritative rules');
+    // Stage 8: Authoritative Rule Evaluation + Autonomous AI Evidence Verification
+    tracker.startStage('AI_ELIGIBILITY_VERIFICATION', 'Comparing tender criteria with verified company evidence & applying authoritative rules');
+  }
   const tenderSpec =
     options.explicitTenderSpec ??
     buildGenericTenderSpecFromVerifiedExtraction({
@@ -472,12 +484,14 @@ export async function runVisionEligibilityPipeline(
       extractedClauses: extractionResult.extraction.all_clauses,
     }
   );
-  tracker.completeStage(
-    'AI_ELIGIBILITY_VERIFICATION',
-    aiAudit.liveGeminiUsed
-      ? `Verified ${Object.keys(aiAudit.verifications).length} criteria with Gemini (${aiAudit.modelUsed}) + authoritative rules`
-      : `Audited ${Object.keys(aiAudit.verifications).length} criteria deterministically against verified company records (0 live Gemini calls)`
-  );
+  if (!extractionHaltedWithZeroContent) {
+    tracker.completeStage(
+      'AI_ELIGIBILITY_VERIFICATION',
+      aiAudit.liveGeminiUsed
+        ? `Verified ${Object.keys(aiAudit.verifications).length} criteria with Gemini (${aiAudit.modelUsed}) + authoritative rules`
+        : `Audited ${Object.keys(aiAudit.verifications).length} criteria deterministically against verified company records (0 live Gemini calls)`
+    );
+  }
 
   // Preserve non-discarded evidence verification & extraction telemetry warnings
   const addAuditWarning = (msg: string) => {
@@ -528,11 +542,20 @@ export async function runVisionEligibilityPipeline(
     referenceHintsCount: referenceHints.length,
   };
 
-  tracker.startStage('FINAL_REPORT_GENERATION', 'Assembling dual eligibility evaluation and final report');
-  const processingProgress = tracker.finalize({
-    extractionComplete: Boolean(completenessReport.isComplete && extractionResult.coverage.isComplete),
-    verificationComplete: true,
-  });
+  let processingProgress: TenderProcessingProgressSnapshot;
+  if (extractionHaltedWithZeroContent) {
+    // Keep Stages 5-9 PENDING and overallStatus PAUSED/INCOMPLETE — never show 56% or completed stages with 0 pages read
+    processingProgress = tracker.finalize({
+      extractionComplete: false,
+      verificationComplete: false,
+    });
+  } else {
+    tracker.startStage('FINAL_REPORT_GENERATION', 'Assembling dual eligibility evaluation and final report');
+    processingProgress = tracker.finalize({
+      extractionComplete: Boolean(completenessReport.isComplete && extractionResult.coverage.isComplete),
+      verificationComplete: Boolean(completenessReport.isComplete && extractionResult.coverage.isComplete),
+    });
+  }
 
   return {
     triage,

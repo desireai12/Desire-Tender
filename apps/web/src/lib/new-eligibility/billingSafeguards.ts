@@ -100,22 +100,91 @@ export const PAID_ONLY_OR_BLOCKED_MODELS = new Set([
   'azure-document-intelligence',
 ]);
 
+export type GeminiErrorKind =
+  | 'BILLING_REQUIRED'
+  | 'MODEL_UNAVAILABLE_ON_FREE_TIER'
+  | 'HARD_QUOTA_EXHAUSTED'
+  | 'MODEL_OVERLOADED'
+  | 'RPM_RATE_LIMIT'
+  | 'TPM_RATE_LIMIT'
+  | 'TRANSIENT_RATE_LIMIT'
+  | 'AUTH_OR_PERMISSION_ERROR'
+  | 'OTHER';
+
 export interface GeminiQuotaClassification {
-  kind:
-    | 'BILLING_REQUIRED'
-    | 'MODEL_UNAVAILABLE_ON_FREE_TIER'
-    | 'HARD_QUOTA_EXHAUSTED'
-    | 'TRANSIENT_RATE_LIMIT'
-    | 'OTHER';
+  kind: GeminiErrorKind;
   userMessage: string;
   retryable: boolean;
+  recommendedPauseStatus: 'PAUSED_RETRY' | 'PAUSED_QUOTA' | 'FAILED';
+  recommendedRetryAfterMs?: number | null;
 }
 
 /**
- * Classifies Gemini API HTTP errors cleanly so quota exhaustion or free-tier restrictions
- * stop safely without infinite retries or paid fallback.
+ * Extracts a retry delay (in ms) from HTTP `Retry-After` header or Google RPC `error.details[].retryDelay`.
+ * Returns null if no explicit delay was provided.
  */
-export function classifyGeminiQuotaError(httpStatus: number, errorMessage: string): GeminiQuotaClassification {
+export function parseGeminiRetryAfterMs(
+  retryAfterHeader?: string | null,
+  errorBody?: any
+): number | null {
+  if (retryAfterHeader) {
+    const trimmed = String(retryAfterHeader).trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const secs = Number(trimmed);
+      if (Number.isFinite(secs) && secs >= 0) return Math.round(secs * 1000);
+    } else {
+      const parsedDate = Date.parse(trimmed);
+      if (Number.isFinite(parsedDate)) {
+        const diff = parsedDate - Date.now();
+        if (diff > 0) return diff;
+      }
+    }
+  }
+
+  const details = errorBody?.error?.details;
+  if (Array.isArray(details)) {
+    for (const d of details) {
+      if (typeof d?.retryDelay === 'string') {
+        const m = d.retryDelay.trim().match(/^(\d+(?:\.\d+)?)s$/i);
+        if (m) {
+          const secs = Number(m[1]);
+          if (Number.isFinite(secs) && secs >= 0) return Math.round(secs * 1000);
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Computes conservative exponential backoff with jitter, honoring explicit Retry-After when larger.
+ */
+export function computeBackoffWithJitterMs(
+  attempt: number,
+  options?: { baseMs?: number; maxMs?: number; retryAfterMs?: number | null; jitterMs?: number }
+): number {
+  const baseMs = options?.baseMs ?? 2500;
+  const maxMs = options?.maxMs ?? 15000;
+  const jitterCap = options?.jitterMs ?? 750;
+  const expMs = Math.min(maxMs, baseMs * Math.pow(2, Math.max(0, attempt - 1)));
+  const jitter = Math.round(Math.random() * jitterCap);
+  const candidate = expMs + jitter;
+  if (typeof options?.retryAfterMs === 'number' && options.retryAfterMs > 0) {
+    return Math.min(maxMs, Math.max(candidate, options.retryAfterMs));
+  }
+  return Math.min(maxMs, candidate);
+}
+
+/**
+ * Classifies Gemini API HTTP errors cleanly so model overload, RPM/TPM limits, daily RPD exhaustion,
+ * and auth/billing errors are handled distinctly without infinite retries or paid fallback.
+ */
+export function classifyGeminiQuotaError(
+  httpStatus: number,
+  errorMessage: string,
+  retryAfterMs?: number | null
+): GeminiQuotaClassification {
   const cleanMsg = redactApiKeyFromMessage(errorMessage || `HTTP ${httpStatus}`);
   const lower = cleanMsg.toLowerCase();
 
@@ -129,6 +198,26 @@ export function classifyGeminiQuotaError(httpStatus: number, errorMessage: strin
       kind: 'BILLING_REQUIRED',
       userMessage: `Gemini API call blocked: billing/payment is required (${cleanMsg}). Paid API usage is strictly disabled.`,
       retryable: false,
+      recommendedPauseStatus: 'PAUSED_QUOTA',
+      recommendedRetryAfterMs: retryAfterMs ?? null,
+    };
+  }
+
+  if (
+    httpStatus === 401 ||
+    (httpStatus === 403 &&
+      (lower.includes('api key') ||
+        lower.includes('permission') ||
+        lower.includes('unauthenticated') ||
+        lower.includes('forbidden'))) ||
+    (httpStatus === 400 && lower.includes('api key not valid'))
+  ) {
+    return {
+      kind: 'AUTH_OR_PERMISSION_ERROR',
+      userMessage: `Gemini API authentication or permission error (${cleanMsg}). Verify server GEMINI_API_KEY configuration.`,
+      retryable: false,
+      recommendedPauseStatus: 'FAILED',
+      recommendedRetryAfterMs: null,
     };
   }
 
@@ -142,6 +231,8 @@ export function classifyGeminiQuotaError(httpStatus: number, errorMessage: strin
       kind: 'MODEL_UNAVAILABLE_ON_FREE_TIER',
       userMessage: `Selected Gemini model is unavailable on this project's Developer API Free Tier (quota limit: 0). Verify free-tier model availability in Google AI Studio without enabling paid billing. Detail: ${cleanMsg}`,
       retryable: false,
+      recommendedPauseStatus: 'PAUSED_QUOTA',
+      recommendedRetryAfterMs: null,
     };
   }
 
@@ -152,16 +243,63 @@ export function classifyGeminiQuotaError(httpStatus: number, errorMessage: strin
   ) {
     return {
       kind: 'HARD_QUOTA_EXHAUSTED',
-      userMessage: `Gemini Free Tier daily quota is exhausted (${cleanMsg}). Execution stopped safely with zero paid fallback.`,
+      userMessage: `Gemini Free Tier daily quota is exhausted (${cleanMsg}). Execution paused safely with zero paid fallback.`,
       retryable: false,
+      recommendedPauseStatus: 'PAUSED_QUOTA',
+      recommendedRetryAfterMs: retryAfterMs ?? null,
     };
   }
 
-  if (httpStatus === 429 || httpStatus === 503) {
+  if (
+    httpStatus === 503 ||
+    lower.includes('high demand') ||
+    lower.includes('spikes in demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('service unavailable')
+  ) {
+    return {
+      kind: 'MODEL_OVERLOADED',
+      userMessage: `Gemini model temporarily overloaded due to high demand (${cleanMsg}). Checkpoint preserved for safe retry.`,
+      retryable: true,
+      recommendedPauseStatus: 'PAUSED_RETRY',
+      recommendedRetryAfterMs: retryAfterMs ?? null,
+    };
+  }
+
+  if (
+    httpStatus === 429 &&
+    (/tokens?\s*per\s*minute|tokensperminute|\btpm\b|input_token_count/i.test(cleanMsg))
+  ) {
+    return {
+      kind: 'TPM_RATE_LIMIT',
+      userMessage: `Gemini Free Tier tokens-per-minute (TPM) limit reached (${cleanMsg}). Checkpoint preserved for safe retry.`,
+      retryable: true,
+      recommendedPauseStatus: 'PAUSED_RETRY',
+      recommendedRetryAfterMs: retryAfterMs ?? null,
+    };
+  }
+
+  if (
+    httpStatus === 429 &&
+    (/requests?\s*per\s*minute|requestsperminute|\brpm\b/i.test(cleanMsg))
+  ) {
+    return {
+      kind: 'RPM_RATE_LIMIT',
+      userMessage: `Gemini Free Tier requests-per-minute (RPM) limit reached (${cleanMsg}). Checkpoint preserved for safe retry.`,
+      retryable: true,
+      recommendedPauseStatus: 'PAUSED_RETRY',
+      recommendedRetryAfterMs: retryAfterMs ?? null,
+    };
+  }
+
+  if (httpStatus === 429) {
     return {
       kind: 'TRANSIENT_RATE_LIMIT',
-      userMessage: `Gemini Free Tier transient rate limit (${cleanMsg}).`,
+      userMessage: `Gemini Free Tier transient rate limit (${cleanMsg}). Checkpoint preserved for safe retry.`,
       retryable: true,
+      recommendedPauseStatus: 'PAUSED_RETRY',
+      recommendedRetryAfterMs: retryAfterMs ?? null,
     };
   }
 
@@ -169,6 +307,8 @@ export function classifyGeminiQuotaError(httpStatus: number, errorMessage: strin
     kind: 'OTHER',
     userMessage: cleanMsg,
     retryable: false,
+    recommendedPauseStatus: 'FAILED',
+    recommendedRetryAfterMs: null,
   };
 }
 

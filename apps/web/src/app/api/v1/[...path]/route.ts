@@ -3652,22 +3652,48 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                   (b) => b.status === 'BILLING_ERROR' || b.status === 'RATE_LIMITED'
                 );
 
-                // Resumable pause boundary (timeout-safe batch slice OR Free-Tier quota/retry pause)
+                // Resumable pause boundary (timeout-safe batch slice OR Free-Tier transient overload / quota pause)
                 if (durableCheckpointStore && checkpointState && coverage && !coverage.isComplete) {
                   preserveStorageForResume = true;
-                  const hasQuotaOrBilling = Boolean(firstBillingOrQuotaFailure);
-                  const pauseStatus: DurableJobCheckpointEnvelope['status'] = hasQuotaOrBilling
+                  const failedOrPausedBatch = firstBillingOrQuotaFailure;
+                  const qKind = failedOrPausedBatch?.quotaKind || null;
+                  const isHardQuotaOrBilling =
+                    failedOrPausedBatch?.status === 'BILLING_ERROR' ||
+                    qKind === 'HARD_QUOTA_EXHAUSTED' ||
+                    qKind === 'BILLING_REQUIRED' ||
+                    qKind === 'MODEL_UNAVAILABLE_ON_FREE_TIER';
+                  const isTransientRetryable =
+                    !isHardQuotaOrBilling &&
+                    (Boolean(failedOrPausedBatch) ||
+                      qKind === 'MODEL_OVERLOADED' ||
+                      qKind === 'RPM_RATE_LIMIT' ||
+                      qKind === 'TPM_RATE_LIMIT' ||
+                      qKind === 'TRANSIENT_RATE_LIMIT');
+
+                  const pauseStatus: DurableJobCheckpointEnvelope['status'] = isHardQuotaOrBilling
                     ? 'PAUSED_QUOTA'
-                    : coverage.pendingBatches.length > 0
-                      ? 'PAUSED_CONTINUE'
-                      : 'PAUSED_RETRY';
-                  const quotaState: DurableJobCheckpointEnvelope['quotaState'] = hasQuotaOrBilling
-                    ? firstBillingOrQuotaFailure?.status === 'BILLING_ERROR'
+                    : isTransientRetryable
+                      ? 'PAUSED_RETRY'
+                      : coverage.pendingBatches.length > 0
+                        ? 'PAUSED_CONTINUE'
+                        : 'PAUSED_RETRY';
+
+                  const quotaState: DurableJobCheckpointEnvelope['quotaState'] = isHardQuotaOrBilling
+                    ? failedOrPausedBatch?.status === 'BILLING_ERROR' || qKind === 'BILLING_REQUIRED'
                       ? 'BILLING_BLOCKED'
                       : 'QUOTA_EXHAUSTED'
-                    : 'OK';
-                  const pauseReason = hasQuotaOrBilling
-                    ? (firstBillingOrQuotaFailure?.errorMessage || 'Gemini Free Tier quota reached. Progress saved — resume when quota resets.')
+                    : isTransientRetryable
+                      ? 'RATE_LIMITED'
+                      : 'OK';
+
+                  const retryAfterSeconds =
+                    typeof failedOrPausedBatch?.recommendedRetryAfterMs === 'number' &&
+                    failedOrPausedBatch.recommendedRetryAfterMs > 0
+                      ? Math.ceil(failedOrPausedBatch.recommendedRetryAfterMs / 1000)
+                      : null;
+
+                  const pauseReason = failedOrPausedBatch
+                    ? (failedOrPausedBatch.errorMessage || 'Gemini Vision temporarily unavailable. Checkpoint saved for safe retry.')
                       .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_API_KEY]')
                       .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]')
                     : pauseStatus === 'PAUSED_CONTINUE'
@@ -3690,6 +3716,8 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                       storage_path: downloadedStoragePath,
                       pause_reason: pauseReason,
                       quota_state: quotaState,
+                      quota_kind: qKind,
+                      retry_after_seconds: retryAfterSeconds,
                       total_pages: coverage.totalPages,
                       pages_processed: coverage.terminalPagesCount,
                       completed_batches: coverage.completedBatches,
