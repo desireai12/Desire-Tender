@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { API_BASE_URL } from '@/lib/api';
+import { getAuthHeaders } from '@/lib/store';
 import {
   FileCheck2,
   Upload,
@@ -455,9 +456,10 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
         const saved = JSON.parse(raw);
         if (!saved?.job_id) return;
         setResumableJob(saved);
-        const token = localStorage.getItem('desire_session_token') || localStorage.getItem('token') || '';
+        const authHeaders = getAuthHeaders();
         const resp = await fetch(`${API_BASE_URL}/tender/job-status?job_id=${encodeURIComponent(saved.job_id)}`, {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          credentials: 'include',
+          headers: authHeaders,
         });
         if (resp.ok) {
           const payload = await resp.json().catch(() => null);
@@ -536,9 +538,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     try {
       let storagePath: string | null = resumeTarget?.storage_path || null;
       let activeJobId: string | undefined = resumeTarget?.job_id;
-      const sessionToken = typeof localStorage !== 'undefined'
-        ? (localStorage.getItem('desire_session_token') || localStorage.getItem('token') || '')
-        : '';
+      const authHeaders = getAuthHeaders();
 
       let directFormData: FormData | null = null;
       const VERCEL_DIRECT_UPLOAD_SAFE_LIMIT_BYTES = 4 * 1024 * 1024; // 4 MB (Vercel Serverless body limit is 4.5 MB)
@@ -548,9 +548,10 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
         try {
           const urlRes = await fetch(`${API_BASE_URL}/tender/upload-url`, {
             method: 'POST',
+            credentials: 'include',
             headers: {
               'Content-Type': 'application/json',
-              ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {})
+              ...authHeaders
             },
             body: JSON.stringify({
               filename: tenderFile.name,
@@ -653,10 +654,11 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
         try {
           res = await fetch(`${API_BASE_URL}/tender/analyze`, {
             method: 'POST',
+            credentials: 'include',
             headers: {
               'Accept': 'application/x-ndjson, application/json',
               ...(directFormData ? {} : { 'Content-Type': 'application/json' }),
-              ...(sessionToken ? { 'Authorization': `Bearer ${sessionToken}` } : {})
+              ...authHeaders
             },
             body: directFormData || JSON.stringify({
               job_id: activeJobId,

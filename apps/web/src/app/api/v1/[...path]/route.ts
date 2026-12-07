@@ -17,6 +17,8 @@ import {
 import { selectQualificationAndNitPages } from '@/lib/new-eligibility/pdfTextSelector';
 import {
   createScopedTenderStorageService,
+  diagnoseTenderStorageConfig,
+  classifyStorageError,
   SupabaseStorageCheckpointStore,
   validateScopedStoragePath,
   MAX_TENDER_PDF_BYTES_D4,
@@ -2598,7 +2600,53 @@ function verifySessionToken(token: string): SessionTokenPayload | null {
   }
 }
 
-async function getSessionFromRequest(req: NextRequest): Promise<SessionTokenPayload | null> {
+type SessionAuthFailureCode =
+  | 'AUTH_TOKEN_MISSING'
+  | 'AUTH_SESSION_EXPIRED'
+  | 'AUTH_SESSION_INVALID'
+  | 'AUTH_USER_INACTIVE';
+
+interface SessionInspectionResult {
+  session: SessionTokenPayload | null;
+  failureCode: SessionAuthFailureCode | null;
+  failureMessage: string | null;
+}
+
+function inspectSessionTokenSignature(token: string): {
+  payload: SessionTokenPayload | null;
+  failureCode: SessionAuthFailureCode | null;
+  failureMessage: string | null;
+} {
+  if (!token || !token.includes('.')) {
+    return { payload: null, failureCode: 'AUTH_SESSION_INVALID', failureMessage: 'Invalid authentication session token. Please log in again.' };
+  }
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    return { payload: null, failureCode: 'AUTH_SESSION_INVALID', failureMessage: 'Invalid authentication session token. Please log in again.' };
+  }
+  const [payloadBase64, signature] = parts;
+  let secret: string;
+  try {
+    secret = getSessionSecret();
+  } catch {
+    return { payload: null, failureCode: 'AUTH_SESSION_INVALID', failureMessage: 'Server session verification is unavailable.' };
+  }
+  const expectedSig = crypto.createHmac('sha256', secret).update(payloadBase64).digest('base64url');
+  if (signature !== expectedSig) {
+    return { payload: null, failureCode: 'AUTH_SESSION_INVALID', failureMessage: 'Invalid authentication session token. Please log in again.' };
+  }
+  try {
+    const payload: SessionTokenPayload = JSON.parse(Buffer.from(payloadBase64, 'base64url').toString('utf8'));
+    if (payload.exp < Math.floor(Date.now() / 1000)) {
+      return { payload: null, failureCode: 'AUTH_SESSION_EXPIRED', failureMessage: 'Your Desire session has expired. Please log in again.' };
+    }
+    return { payload, failureCode: null, failureMessage: null };
+  } catch {
+    return { payload: null, failureCode: 'AUTH_SESSION_INVALID', failureMessage: 'Invalid authentication session token. Please log in again.' };
+  }
+}
+
+async function inspectSessionFromRequest(req: NextRequest): Promise<SessionInspectionResult> {
   let rawToken = '';
   const authHeader = req.headers.get('authorization') || '';
   if (authHeader.startsWith('Bearer ')) {
@@ -2615,12 +2663,26 @@ async function getSessionFromRequest(req: NextRequest): Promise<SessionTokenPayl
     });
   }
 
-  if (!rawToken) return null;
+  if (!rawToken) {
+    return {
+      session: null,
+      failureCode: 'AUTH_TOKEN_MISSING',
+      failureMessage: 'Authentication required: missing session token. Please log in with valid credentials.',
+    };
+  }
 
-  const verified = verifySessionToken(rawToken);
-  if (!verified) return null;
+  const sigCheck = inspectSessionTokenSignature(rawToken);
+  if (!sigCheck.payload) {
+    return {
+      session: null,
+      failureCode: sigCheck.failureCode || 'AUTH_SESSION_INVALID',
+      failureMessage: sigCheck.failureMessage || 'Invalid authentication session token. Please log in again.',
+    };
+  }
 
-  // Re-check user status & role from Supabase DB on each request
+  const verified = sigCheck.payload;
+
+  // Re-check user status & role from Supabase DB on each request (skipped in Preview when DB is isolated)
   if (supabase && verified.employee_id) {
     try {
       const { data: dbUser } = await supabase
@@ -2630,20 +2692,42 @@ async function getSessionFromRequest(req: NextRequest): Promise<SessionTokenPayl
         .maybeSingle();
 
       if (!dbUser || dbUser.status !== 'Active') {
-        return null; // Reject session if user does not exist or is not Active
+        return {
+          session: null,
+          failureCode: 'AUTH_USER_INACTIVE',
+          failureMessage: 'Your Desire account is inactive or unauthorized. Please contact administrator.',
+        };
       }
 
       return {
-        ...verified,
-        role: dbUser.role || verified.role,
-        full_name: dbUser.full_name || verified.full_name
+        session: {
+          ...verified,
+          role: dbUser.role || verified.role,
+          full_name: dbUser.full_name || verified.full_name,
+        },
+        failureCode: null,
+        failureMessage: null,
       };
-    } catch (e) {
-      return verified;
+    } catch {
+      return { session: verified, failureCode: null, failureMessage: null };
     }
   }
 
-  return verified;
+  return { session: verified, failureCode: null, failureMessage: null };
+}
+
+function extractAuthenticatedUserId(session: SessionTokenPayload | null): string {
+  if (!session || typeof session.employee_id !== 'string') return '';
+  const empId = session.employee_id.trim();
+  if (!empId || empId === '.' || empId === '..' || !/^[A-Za-z0-9._-]{1,64}$/.test(empId)) {
+    return '';
+  }
+  return empId;
+}
+
+async function getSessionFromRequest(req: NextRequest): Promise<SessionTokenPayload | null> {
+  const inspected = await inspectSessionFromRequest(req);
+  return inspected.session;
 }
 
 async function handleRequest(req: NextRequest, params: { path: string[] }) {
@@ -2660,12 +2744,16 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
     subPath === 'tender/ingestion-status' ||
     subPath === 'scraper/config';
 
-  const session = await getSessionFromRequest(req);
+  const sessionInspection = await inspectSessionFromRequest(req);
+  const session = sessionInspection.session;
 
   if (!isPublicAllowlist) {
     if (!session) {
+      const authErrorType = sessionInspection.failureCode || 'UNAUTHORIZED';
+      const authMessage = sessionInspection.failureMessage || 'Authentication required. Please log in with valid credentials.';
+      console.warn(`[AUTH_GUARD] Denied ${method} /api/v1/${subPath}: ${authErrorType}`);
       return NextResponse.json(
-        { status: 'error', error_type: 'UNAUTHORIZED', message: 'Authentication required. Please log in with valid credentials.' },
+        { status: 'error', error_type: authErrorType, message: authMessage },
         { status: 401 }
       );
     }
@@ -3221,19 +3309,27 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
         );
       }
 
-      const storageService = createScopedTenderStorageService();
+      const storageDiag = diagnoseTenderStorageConfig();
+      const storageService = storageDiag.configured ? createScopedTenderStorageService() : null;
       if (!storageService) {
+        console.error(`[UPLOAD_URL_CONFIG_MISSING] env=${storageDiag.environment} missing=${storageDiag.missingVars.join(',')}`);
         return NextResponse.json(
           {
             status: 'error',
-            error_type: 'STORAGE_UNAVAILABLE',
-            message: 'Private Supabase Storage service is not configured on the server.',
+            error_type: 'STORAGE_CONFIG_MISSING',
+            message: `Private Supabase Storage is not configured on this server (missing: ${storageDiag.missingVars.join(', ')}).`,
           },
           { status: 503 }
         );
       }
 
-      const userId = String((session as any).userId || (session as any).sub || (session as any).email || 'user');
+      const userId = extractAuthenticatedUserId(session);
+      if (!userId) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'AUTH_SESSION_INVALID', message: 'Authenticated session is missing employee identity. Please log in again.' },
+          { status: 401 }
+        );
+      }
       try {
         const signed = await storageService.createSignedUploadUrl(userId, filename);
         return NextResponse.json({
@@ -3247,10 +3343,11 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           storage_prefix: storageService.envPrefix,
         });
       } catch (err: any) {
-        console.error('[UPLOAD_URL_EXCEPTION]', err);
+        const classified = classifyStorageError(err);
+        console.error(`[UPLOAD_URL_FAILURE] type=${classified.errorType} env=${storageService.environment}`);
         return NextResponse.json(
-          { status: 'error', error_type: 'UPLOAD_FAILED', message: `Server error creating signed upload URL: ${err?.message || err}` },
-          { status: 500 }
+          { status: 'error', error_type: classified.errorType, message: classified.safeMessage },
+          { status: classified.httpStatus }
         );
       }
     }
@@ -3278,7 +3375,13 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           { status: 503 }
         );
       }
-      const userId = String((session as any).userId || (session as any).sub || (session as any).email || 'user');
+      const userId = extractAuthenticatedUserId(session);
+      if (!userId) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'AUTH_SESSION_INVALID', message: 'Authenticated session is missing employee identity.' },
+          { status: 401 }
+        );
+      }
       const env = await storageService.downloadCheckpoint<DurableJobCheckpointEnvelope>(userId, jobId);
       if (!env) {
         return NextResponse.json(
@@ -3344,7 +3447,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
       // Storage Download Fallback if File Buffer is empty (Direct-to-Storage Flow — Phase D4)
       const MAX_TENDER_PDF_BYTES = MAX_TENDER_PDF_BYTES_D4; // 35 MB strict D4 ceiling
       const storageService = createScopedTenderStorageService();
-      const sessionUserId = session ? String((session as any).userId || (session as any).sub || (session as any).email || 'user') : '';
+      const sessionUserId = extractAuthenticatedUserId(session);
       const requestedJobId = String(body.job_id || '').trim();
       const docPathOrUrl = body.storage_path || body.document_url || body.file_url || '';
       let downloadedStoragePath: string | null = null;
@@ -3359,9 +3462,13 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
 
       const effectiveStoragePath = docPathOrUrl || preloadedCheckpointEnvelope?.storagePath || '';
       if ((!formFileBuffer || formFileBuffer.length === 0) && effectiveStoragePath) {
-        if (!session) {
+        if (!session || !sessionUserId) {
           return NextResponse.json(
-            { status: 'error', error_type: 'UNAUTHORIZED', message: 'Authentication required to analyze a cloud-stored tender PDF.' },
+            {
+              status: 'error',
+              error_type: sessionInspection.failureCode || 'AUTH_TOKEN_MISSING',
+              message: sessionInspection.failureMessage || 'Authentication required to analyze a cloud-stored tender PDF.',
+            },
             { status: 401 }
           );
         }

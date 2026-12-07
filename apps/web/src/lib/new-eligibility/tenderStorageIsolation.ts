@@ -48,9 +48,10 @@ export function getStoragePrefixForEnvironment(env: TenderStorageEnvironment): '
   return env === 'production' ? 'uploads' : 'preview-uploads';
 }
 
-export function sanitizeStorageSegment(raw: string, fallback = 'user'): string {
+export function sanitizeStorageSegment(raw: string, fallback = ''): string {
   const cleaned = String(raw || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.+/g, '.').trim();
-  return cleaned.length > 0 ? cleaned : fallback;
+  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
+  return cleaned;
 }
 
 export function buildScopedUploadPath(params: {
@@ -62,7 +63,10 @@ export function buildScopedUploadPath(params: {
 }): string {
   const env = resolveTenderStorageEnvironment(params.vercelEnv);
   const envPrefix = getStoragePrefixForEnvironment(env);
-  const safeUserId = sanitizeStorageSegment(params.userId, 'user');
+  const safeUserId = sanitizeStorageSegment(params.userId, '');
+  if (!safeUserId) {
+    throw new Error('Authenticated employee_id is required to build a user-scoped upload path.');
+  }
   const cleanFileName = sanitizeStorageSegment(params.filename || 'uploaded_document.pdf', 'uploaded_document.pdf');
   const ts = params.timestampMs ?? Date.now();
   const nonce = params.nonce ?? Math.random().toString(36).slice(2, 10);
@@ -76,7 +80,10 @@ export function buildScopedCheckpointPath(params: {
 }): string {
   const env = resolveTenderStorageEnvironment(params.vercelEnv);
   const envPrefix = getStoragePrefixForEnvironment(env);
-  const safeUserId = sanitizeStorageSegment(params.userId, 'user');
+  const safeUserId = sanitizeStorageSegment(params.userId, '');
+  if (!safeUserId) {
+    throw new Error('Authenticated employee_id is required to build a user-scoped checkpoint path.');
+  }
   const safeJobId = sanitizeStorageSegment(params.jobId, 'job');
   return `${envPrefix}/${safeUserId}/checkpoints/${safeJobId}.json`;
 }
@@ -157,6 +164,81 @@ export interface ScopedTenderStorageService {
   uploadCheckpoint(userId: string, jobId: string, payload: Record<string, unknown>): Promise<string>;
   downloadCheckpoint<T = Record<string, unknown>>(userId: string, jobId: string): Promise<T | null>;
   removeCheckpoint(userId: string, jobId: string): Promise<void>;
+}
+
+export interface TenderStorageConfigDiagnostic {
+  configured: boolean;
+  environment: TenderStorageEnvironment;
+  missingVars: string[];
+}
+
+/**
+ * Secret-free server-side check of required Supabase Storage environment variables.
+ * Never returns or logs actual credential values.
+ */
+export function diagnoseTenderStorageConfig(overrides?: {
+  vercelEnv?: string;
+  supabaseUrl?: string;
+  serviceRoleKey?: string;
+}): TenderStorageConfigDiagnostic {
+  const environment = resolveTenderStorageEnvironment(overrides?.vercelEnv);
+  const rawUrl = (
+    overrides?.supabaseUrl ??
+    process.env.SUPABASE_URL ??
+    process.env.NEXT_PUBLIC_SUPABASE_URL ??
+    ''
+  ).trim();
+  const rawKey = (
+    overrides?.serviceRoleKey ??
+    process.env.SUPABASE_SERVICE_ROLE_KEY ??
+    process.env.SUPABASE_KEY ??
+    ''
+  )
+    .replace(/[\r\n\t\s]/g, '')
+    .trim();
+
+  const missingVars: string[] = [];
+  if (!rawUrl) missingVars.push('SUPABASE_URL');
+  if (!rawKey) missingVars.push('SUPABASE_SERVICE_ROLE_KEY');
+
+  return {
+    configured: missingVars.length === 0,
+    environment,
+    missingVars,
+  };
+}
+
+/**
+ * Classifies Supabase Storage errors into safe, specific diagnostic categories
+ * without leaking credentials or internal tokens.
+ */
+export function classifyStorageError(err: unknown): {
+  errorType: 'STORAGE_PERMISSION_DENIED' | 'STORAGE_SIGNED_URL_FAILED';
+  httpStatus: number;
+  safeMessage: string;
+} {
+  const raw = String((err as any)?.message || err || 'Unknown storage error');
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('row-level security') ||
+    lower.includes('permission') ||
+    lower.includes('unauthorized') ||
+    lower.includes('forbidden') ||
+    lower.includes('not authorized') ||
+    lower.includes('jwt') ||
+    lower.includes('403')
+  ) {
+    return {
+      errorType: 'STORAGE_PERMISSION_DENIED',
+      httpStatus: 403,
+      safeMessage: 'Storage permission failure while issuing private upload URL. Verify server Storage credentials and bucket permissions.',
+    };
+  }
+  return {
+    errorType: 'STORAGE_SIGNED_URL_FAILED',
+    httpStatus: 500,
+    safeMessage: `Failed to create private Storage signed upload URL (${raw.slice(0, 160)}).`,
+  };
 }
 
 /**
