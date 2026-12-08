@@ -459,10 +459,21 @@ export default function Home() {
       <LoginLanding 
         onLoginSuccess={handleLoginSuccess}
         onNavigateAdmin={() => {
-          setCurrentUser(DEFAULT_ADMIN_USER);
-          setActiveRole('Admin');
-          saveUserSession(DEFAULT_ADMIN_USER);
-          setActiveTab('dashboard');
+          // Never create a tokenless DEFAULT_ADMIN_USER / ADMIN001 session:
+          // Admin Portal access requires an existing server-issued signed session token.
+          const existingToken = getSessionToken();
+          const existingAdmin = getActiveAdminSession();
+          if (existingToken && existingAdmin) {
+            setCurrentUser({
+              ...DEFAULT_ADMIN_USER,
+              employee_id: existingAdmin.employee_id || existingAdmin.admin_id || 'EMP001',
+            });
+            setActiveRole('Admin');
+            setActiveTab('admin');
+          } else {
+            clearUserSession();
+            setCurrentUser(null);
+          }
         }}
       />
     );

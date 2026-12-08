@@ -360,7 +360,12 @@ export const LoginLanding: React.FC<LoginLandingProps> = ({ onLoginSuccess, onNa
 
         {/* Dedicated /admin Portal Link */}
         <button
-          onClick={onNavigateAdmin}
+          onClick={() => {
+            setActiveMode('signin');
+            setEmployeeId('EMP001');
+            setErrorMsg('Please sign in with valid Admin credentials (EMP001) to access the Admin Portal.');
+            onNavigateAdmin();
+          }}
           className="flex items-center space-x-2 px-4 py-2 rounded-xl bg-purple-50 border border-purple-200 text-purple-800 text-xs font-mono hover:bg-purple-500/20 transition cursor-pointer"
         >
           <ShieldCheck className="w-4 h-4 text-purple-700" />

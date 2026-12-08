@@ -112,9 +112,20 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
         </div>
         <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60">
           <span className="text-[10px] font-mono text-indigo-700 dark:text-indigo-300 uppercase font-bold block">Assessment Progress</span>
-          <span data-testid="progress-overall-pct" className="text-base font-mono font-bold text-indigo-900 dark:text-indigo-200">
-            {progress.overallAssessmentPercent}%
-          </span>
+          {progress.pagesPending > 0 || progress.totalPages === 0 ? (
+            <>
+              <span data-testid="progress-overall-pct" className="text-sm font-mono font-bold text-amber-800 dark:text-amber-300 block">
+                Pending extraction
+              </span>
+              <span data-testid="progress-verdict-availability" className="text-[10px] font-mono text-slate-600 dark:text-slate-400 block">
+                Eligibility Verdict: Not available yet
+              </span>
+            </>
+          ) : (
+            <span data-testid="progress-overall-pct" className="text-base font-mono font-bold text-indigo-900 dark:text-indigo-200">
+              {progress.overallAssessmentPercent}%
+            </span>
+          )}
         </div>
       </div>
 
@@ -125,13 +136,19 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
             PDF Page Reading: {progress.pagesProcessed}/{progress.totalPages} pages ({progress.documentReadingPercent}%)
           </span>
           <span className="text-indigo-700 dark:text-indigo-300 font-semibold">
-            Full AI Eligibility Assessment: {progress.overallAssessmentPercent}%
+            {progress.pagesPending > 0 || progress.totalPages === 0
+              ? 'Assessment: Pending extraction (Verdict not available yet)'
+              : `Full AI Eligibility Assessment: ${progress.overallAssessmentPercent}%`}
           </span>
         </div>
         <div className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
           <div
             role="progressbar"
-            aria-valuenow={progress.overallAssessmentPercent}
+            aria-valuenow={
+              progress.pagesPending > 0 || progress.totalPages === 0
+                ? progress.documentReadingPercent
+                : progress.overallAssessmentPercent
+            }
             aria-valuemin={0}
             aria-valuemax={100}
             className={`h-full transition-all duration-300 ${
@@ -141,7 +158,17 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
                   ? 'bg-amber-500'
                   : 'bg-emerald-600'
             }`}
-            style={{ width: `${Math.min(100, Math.max(0, progress.overallAssessmentPercent))}%` }}
+            style={{
+              width: `${Math.min(
+                100,
+                Math.max(
+                  0,
+                  progress.pagesPending > 0 || progress.totalPages === 0
+                    ? progress.documentReadingPercent
+                    : progress.overallAssessmentPercent
+                )
+              )}%`,
+            }}
           />
         </div>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs">

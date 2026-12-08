@@ -15,6 +15,7 @@ import {
   evaluateLegacyGeminiBillingGate,
 } from '@/lib/new-eligibility';
 import { selectQualificationAndNitPages } from '@/lib/new-eligibility/pdfTextSelector';
+import { isExtractionCoverageComplete } from '@/lib/new-eligibility/visionEligibilityPipeline';
 import {
   createScopedTenderStorageService,
   diagnoseTenderStorageConfig,
@@ -3704,78 +3705,139 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                   (b) => b.status === 'BILLING_ERROR' || b.status === 'RATE_LIMITED'
                 );
 
-                // Resumable pause boundary (timeout-safe batch slice OR Free-Tier transient overload / quota pause)
-                if (durableCheckpointStore && checkpointState && coverage && !coverage.isComplete) {
-                  preserveStorageForResume = true;
-                  const failedOrPausedBatch = firstBillingOrQuotaFailure;
-                  const qKind = failedOrPausedBatch?.quotaKind || null;
-                  const isHardQuotaOrBilling =
-                    failedOrPausedBatch?.status === 'BILLING_ERROR' ||
-                    qKind === 'HARD_QUOTA_EXHAUSTED' ||
-                    qKind === 'BILLING_REQUIRED' ||
-                    qKind === 'MODEL_UNAVAILABLE_ON_FREE_TIER';
-                  const isTransientRetryable =
-                    !isHardQuotaOrBilling &&
-                    (Boolean(failedOrPausedBatch) ||
-                      qKind === 'MODEL_OVERLOADED' ||
-                      qKind === 'RPM_RATE_LIMIT' ||
-                      qKind === 'TPM_RATE_LIMIT' ||
-                      qKind === 'TRANSIENT_RATE_LIMIT');
+                // Resumable pause boundary (timeout-safe batch slice, Free-Tier transient overload / quota pause,
+                // OR missing/malformed/inconsistent coverage metadata — fail closed before final report generation).
+                const coverageComplete = isExtractionCoverageComplete(coverage, pipelineRes.triage?.totalPages);
+                if (!coverageComplete) {
+                  const safePendingBatches = Array.isArray(coverage?.pendingBatches) ? coverage.pendingBatches.length : 0;
+                  const safeFailedBatches = Array.isArray(coverage?.failedBatches) ? coverage.failedBatches.length : 0;
+                  const safeCompletedBatches = typeof coverage?.completedBatches === 'number' ? coverage.completedBatches : 0;
+                  const safeTotalBatches =
+                    typeof coverage?.totalBatches === 'number'
+                      ? coverage.totalBatches
+                      : checkpointState?.batches?.length ?? 0;
+                  const safeTotalPages =
+                    typeof coverage?.totalPages === 'number'
+                      ? coverage.totalPages
+                      : pipelineRes.triage?.totalPages ?? 0;
+                  const safePagesProcessed =
+                    typeof coverage?.terminalPagesCount === 'number'
+                      ? coverage.terminalPagesCount
+                      : pipelineRes.processingProgress.pagesProcessed;
 
-                  const pauseStatus: DurableJobCheckpointEnvelope['status'] = isHardQuotaOrBilling
-                    ? 'PAUSED_QUOTA'
-                    : isTransientRetryable
-                      ? 'PAUSED_RETRY'
-                      : coverage.pendingBatches.length > 0
-                        ? 'PAUSED_CONTINUE'
-                        : 'PAUSED_RETRY';
+                  if (durableCheckpointStore && checkpointState) {
+                    preserveStorageForResume = true;
+                    const failedOrPausedBatch = firstBillingOrQuotaFailure;
+                    const qKind = failedOrPausedBatch?.quotaKind || null;
+                    const isHardQuotaOrBilling =
+                      failedOrPausedBatch?.status === 'BILLING_ERROR' ||
+                      qKind === 'HARD_QUOTA_EXHAUSTED' ||
+                      qKind === 'BILLING_REQUIRED' ||
+                      qKind === 'MODEL_UNAVAILABLE_ON_FREE_TIER';
+                    const isTransientRetryable =
+                      !isHardQuotaOrBilling &&
+                      (Boolean(failedOrPausedBatch) ||
+                        qKind === 'MODEL_OVERLOADED' ||
+                        qKind === 'RPM_RATE_LIMIT' ||
+                        qKind === 'TPM_RATE_LIMIT' ||
+                        qKind === 'TRANSIENT_RATE_LIMIT');
 
-                  const quotaState: DurableJobCheckpointEnvelope['quotaState'] = isHardQuotaOrBilling
-                    ? failedOrPausedBatch?.status === 'BILLING_ERROR' || qKind === 'BILLING_REQUIRED'
-                      ? 'BILLING_BLOCKED'
-                      : 'QUOTA_EXHAUSTED'
-                    : isTransientRetryable
-                      ? 'RATE_LIMITED'
-                      : 'OK';
+                    const pauseStatus: DurableJobCheckpointEnvelope['status'] = isHardQuotaOrBilling
+                      ? 'PAUSED_QUOTA'
+                      : isTransientRetryable
+                        ? 'PAUSED_RETRY'
+                        : safePendingBatches > 0
+                          ? 'PAUSED_CONTINUE'
+                          : 'PAUSED_RETRY';
 
-                  const retryAfterSeconds =
-                    typeof failedOrPausedBatch?.recommendedRetryAfterMs === 'number' &&
-                    failedOrPausedBatch.recommendedRetryAfterMs > 0
-                      ? Math.ceil(failedOrPausedBatch.recommendedRetryAfterMs / 1000)
-                      : null;
+                    const quotaState: DurableJobCheckpointEnvelope['quotaState'] = isHardQuotaOrBilling
+                      ? failedOrPausedBatch?.status === 'BILLING_ERROR' || qKind === 'BILLING_REQUIRED'
+                        ? 'BILLING_BLOCKED'
+                        : 'QUOTA_EXHAUSTED'
+                      : isTransientRetryable
+                        ? 'RATE_LIMITED'
+                        : 'OK';
 
-                  const pauseReason = failedOrPausedBatch
-                    ? (failedOrPausedBatch.errorMessage || 'Gemini Vision temporarily unavailable. Checkpoint saved for safe retry.')
+                    const retryAfterSeconds =
+                      typeof failedOrPausedBatch?.recommendedRetryAfterMs === 'number' &&
+                      failedOrPausedBatch.recommendedRetryAfterMs > 0
+                        ? Math.ceil(failedOrPausedBatch.recommendedRetryAfterMs / 1000)
+                        : null;
+
+                    const pauseReason = failedOrPausedBatch
+                      ? (failedOrPausedBatch.errorMessage || 'Gemini Vision temporarily unavailable. Checkpoint saved for safe retry.')
+                        .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_API_KEY]')
+                        .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]')
+                      : pauseStatus === 'PAUSED_CONTINUE'
+                        ? `Processed ${safeCompletedBatches}/${safeTotalBatches} batches safely. Continuing next batch slice automatically...`
+                        : `Processed ${safeCompletedBatches}/${safeTotalBatches} batches (${safeFailedBatches} batch(es) require retry). Progress saved.`;
+
+                    await durableCheckpointStore.saveEnvelopeStatus(
+                      checkpointState,
+                      pauseStatus,
+                      pauseReason,
+                      quotaState
+                    );
+
+                    sendLine({
+                      type: 'paused',
+                      payload: {
+                        status: pauseStatus,
+                        resumable: true,
+                        job_id: checkpointState.jobId,
+                        storage_path: downloadedStoragePath,
+                        pause_reason: pauseReason,
+                        quota_state: quotaState,
+                        quota_kind: qKind,
+                        retry_after_seconds: retryAfterSeconds,
+                        total_pages: safeTotalPages,
+                        pages_processed: safePagesProcessed,
+                        completed_batches: safeCompletedBatches,
+                        total_batches: safeTotalBatches,
+                        pending_batches: safePendingBatches,
+                        failed_batches: safeFailedBatches,
+                        processing_progress: pipelineRes.processingProgress,
+                      },
+                    });
+                    controller.close();
+                    return;
+                  }
+
+                  if (
+                    firstBillingOrQuotaFailure &&
+                    batches.length > 0 &&
+                    batches.every((b) => b.status === 'BILLING_ERROR' || b.status === 'RATE_LIMITED')
+                  ) {
+                    const safeMsg = (firstBillingOrQuotaFailure.errorMessage || 'Gemini Vision request restricted by free-tier billing/quota safeguard.')
                       .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_API_KEY]')
-                      .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]')
-                    : pauseStatus === 'PAUSED_CONTINUE'
-                      ? `Processed ${coverage.completedBatches}/${coverage.totalBatches} batches safely. Continuing next batch slice automatically...`
-                      : `Processed ${coverage.completedBatches}/${coverage.totalBatches} batches (${coverage.failedBatches.length} batch(es) require retry). Progress saved.`;
-
-                  await durableCheckpointStore.saveEnvelopeStatus(
-                    checkpointState,
-                    pauseStatus,
-                    pauseReason,
-                    quotaState
-                  );
+                      .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]');
+                    sendLine({
+                      type: 'error',
+                      error_type: firstBillingOrQuotaFailure.status === 'RATE_LIMITED' ? 'AI_QUOTA_EXCEEDED' : 'AI_AUTH_FAILED',
+                      message: safeMsg,
+                      progress: pipelineRes.processingProgress,
+                    });
+                    controller.close();
+                    return;
+                  }
 
                   sendLine({
                     type: 'paused',
                     payload: {
-                      status: pauseStatus,
-                      resumable: true,
-                      job_id: checkpointState.jobId,
+                      status: 'PAUSED_RETRY',
+                      resumable: false,
+                      job_id: checkpointState?.jobId ?? null,
                       storage_path: downloadedStoragePath,
-                      pause_reason: pauseReason,
-                      quota_state: quotaState,
-                      quota_kind: qKind,
-                      retry_after_seconds: retryAfterSeconds,
-                      total_pages: coverage.totalPages,
-                      pages_processed: coverage.terminalPagesCount,
-                      completed_batches: coverage.completedBatches,
-                      total_batches: coverage.totalBatches,
-                      pending_batches: coverage.pendingBatches.length,
-                      failed_batches: coverage.failedBatches.length,
+                      pause_reason: `Document extraction incomplete (${safePagesProcessed}/${safeTotalPages} pages processed). Final eligibility assessment deferred.`,
+                      quota_state: 'OK',
+                      quota_kind: firstBillingOrQuotaFailure?.quotaKind || null,
+                      retry_after_seconds: null,
+                      total_pages: safeTotalPages,
+                      pages_processed: safePagesProcessed,
+                      completed_batches: safeCompletedBatches,
+                      total_batches: safeTotalBatches,
+                      pending_batches: safePendingBatches,
+                      failed_batches: safeFailedBatches,
                       processing_progress: pipelineRes.processingProgress,
                     },
                   });

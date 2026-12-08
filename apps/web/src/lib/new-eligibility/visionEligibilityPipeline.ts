@@ -95,6 +95,21 @@ export interface VisionPipelineStageTelemetry {
   referenceHintsCount: number;
 }
 
+export interface VisionPipelineDownstreamDeps {
+  detectCrossPageConflicts?: typeof detectCrossPageConflicts;
+  verifyCriterionEvidence?: typeof verifyCriterionEvidence;
+  auditExtractionCompleteness?: typeof auditExtractionCompleteness;
+  findHistoricalTenderReferences?: typeof findHistoricalTenderReferences;
+  buildGenericTenderSpecFromVerifiedExtraction?: typeof buildGenericTenderSpecFromVerifiedExtraction;
+  evaluateGenericTender?: typeof evaluateGenericTender;
+  verifyEvaluationReportWithAi?: typeof verifyEvaluationReportWithAi;
+}
+
+export type DeferredTenderEvaluationReport = Omit<GenericTenderEvaluationReport, 'overallVerdict'> & {
+  overallVerdict: 'INCOMPLETE_EXTRACTION';
+  evaluationDeferred: true;
+};
+
 export interface VisionEligibilityPipelineOptions
   extends Omit<ResumableExtractionOptions, 'precomputedTriage'> {
   tenderTitle: string;
@@ -121,26 +136,72 @@ export interface VisionEligibilityPipelineOptions
   disableHistoricalHints?: boolean;
   onProgress?: ProcessingProgressListener;
   enableLiveGeminiSemanticCheck?: boolean;
+  /** Optional dependency injection hooks for execution-level verification tests. */
+  pipelineDeps?: VisionPipelineDownstreamDeps;
 }
 
 export interface VisionEligibilityPipelineResult {
   triage: PdfTriageReport;
   extractionResult: ResumableExtractionResult;
+  /** True when extraction coverage was incomplete and downstream Stages 5-9 were skipped at runtime. */
+  evaluationDeferred: boolean;
   verificationResults: Array<{
     criterionId: string;
     verification: VerificationResult;
   }>;
   conflictReport: CrossPageConflictReport;
   completenessReport: CompletenessAuditReport;
-  leadKnowledge: VerifiedCompanyKnowledgeBundle;
+  leadKnowledge: VerifiedCompanyKnowledgeBundle | null;
   partnerKnowledge: VerifiedCompanyKnowledgeBundle | null;
   referenceHints: HistoricalReferenceHint[];
-  tenderSpec: GenericTenderSpec;
-  evaluationReport: GenericTenderEvaluationReport;
+  tenderSpec: GenericTenderSpec | null;
+  evaluationReport: GenericTenderEvaluationReport | DeferredTenderEvaluationReport;
   aiVerifications: Record<string, StructuredAiCriterionVerification>;
   aiVerificationGateNotice: string;
   processingProgress: TenderProcessingProgressSnapshot;
   stageTelemetry: VisionPipelineStageTelemetry;
+}
+
+/**
+ * Fail-closed completeness check for Vision extraction coverage (Phase D4.4.7 / D4.4.9).
+ * Returns true ONLY when valid, consistent coverage metadata proves every unique expected page
+ * and every batch completed with zero failures or pending work.
+ */
+export function isExtractionCoverageComplete(
+  coverage: VisionEligibilityPipelineResult['extractionResult']['coverage'] | null | undefined,
+  expectedTotalPages?: number
+): boolean {
+  if (!coverage || typeof coverage !== 'object') return false;
+  if (expectedTotalPages !== undefined) {
+    if (
+      typeof expectedTotalPages !== 'number' ||
+      !Number.isInteger(expectedTotalPages) ||
+      expectedTotalPages <= 0 ||
+      coverage.totalPages !== expectedTotalPages
+    ) {
+      return false;
+    }
+  }
+  return (
+    coverage.isComplete === true &&
+    coverage.verdictStatus === 'READY_FOR_EVALUATION' &&
+    typeof coverage.totalPages === 'number' &&
+    Number.isInteger(coverage.totalPages) &&
+    coverage.totalPages > 0 &&
+    typeof coverage.terminalPagesCount === 'number' &&
+    coverage.terminalPagesCount === coverage.totalPages &&
+    typeof coverage.totalBatches === 'number' &&
+    coverage.totalBatches > 0 &&
+    coverage.completedBatches === coverage.totalBatches &&
+    Array.isArray(coverage.unprocessedPages) &&
+    coverage.unprocessedPages.length === 0 &&
+    Array.isArray(coverage.failedOrUnreadablePages) &&
+    coverage.failedOrUnreadablePages.length === 0 &&
+    Array.isArray(coverage.pendingBatches) &&
+    coverage.pendingBatches.length === 0 &&
+    Array.isArray(coverage.failedBatches) &&
+    coverage.failedBatches.length === 0
+  );
 }
 
 export async function runVisionEligibilityPipeline(
@@ -192,35 +253,223 @@ export async function runVisionEligibilityPipeline(
     visionOpts
   );
 
-  if (extractionResult.coverage.isComplete) {
-    tracker.completeStage(
-      'GEMINI_VISION_READING',
-      `Document reading complete (${triage.totalPages}/${triage.totalPages} pages processed)`
-    );
-  } else if (tracker.getSnapshot().overallStatus === 'RUNNING') {
-    tracker.completeStage(
-      'GEMINI_VISION_READING',
-      `Document reading partial (${triage.totalPages - extractionResult.coverage.unprocessedPages.length}/${triage.totalPages} pages processed; ${extractionResult.coverage.unprocessedPages.length} pending)`
-    );
+  const extractionIsComplete = isExtractionCoverageComplete(extractionResult?.coverage, triage.totalPages);
+
+  // Phase D4.4.11: True runtime short-circuit when extraction coverage is incomplete.
+  // Preserve all extracted pages, tables, clauses, anchors, dispositions & checkpoint state,
+  // keep Stages 5-9 PENDING, and DO NOT invoke any downstream conflict/verification/evidence/
+  // reference-hint/evaluator/AI-audit/report-generation functions.
+  if (!extractionIsComplete) {
+    const cov = extractionResult?.coverage;
+    const unprocessedPages = Array.isArray(cov?.unprocessedPages) ? cov.unprocessedPages : [];
+    const failedOrUnreadablePages = Array.isArray(cov?.failedOrUnreadablePages)
+      ? cov.failedOrUnreadablePages
+      : [];
+    const pendingBatches = Array.isArray(cov?.pendingBatches) ? cov.pendingBatches : [];
+    const failedBatches = Array.isArray(cov?.failedBatches) ? cov.failedBatches : [];
+    const terminalPagesCount =
+      typeof cov?.terminalPagesCount === 'number' ? cov.terminalPagesCount : 0;
+    const missingOrFailedBatches = [...pendingBatches, ...failedBatches];
+    const deferralReason =
+      `Document extraction incomplete (${terminalPagesCount}/${triage.totalPages} pages complete; ` +
+      `pendingBatches=${pendingBatches.length}, failedBatches=${failedBatches.length}, ` +
+      `unprocessedPages=${unprocessedPages.length}, failedPages=${failedOrUnreadablePages.length}). ` +
+      'Eligibility assessment stages (5–9) are deferred until full document extraction completes.';
+
+    let processingProgress: TenderProcessingProgressSnapshot;
+    if (tracker.getSnapshot().overallStatus === 'RUNNING') {
+      const processedCount = tracker.getSnapshot().pagesProcessed;
+      const pendingCount = Math.max(0, triage.totalPages - processedCount);
+      tracker.failStage(
+        'GEMINI_VISION_READING',
+        `Document reading incomplete (${processedCount}/${triage.totalPages} pages processed, ${pendingCount} pending). Assessment stages 5–9 deferred until extraction completes.`,
+        'PAUSED'
+      );
+      processingProgress = {
+        ...tracker.finalize({ extractionComplete: false, verificationComplete: false }),
+        overallStatus: 'INCOMPLETE',
+      };
+    } else {
+      processingProgress = tracker.finalize({
+        extractionComplete: false,
+        verificationComplete: false,
+      });
+    }
+
+    const deferredConflictReport: CrossPageConflictReport = {
+      hasUnresolvedConflicts: false,
+      unresolvedConflicts: [],
+      corrigendumOverrides: [],
+      preservedAlternatives: [],
+      totalParametersChecked: 0,
+      auditNotes: [deferralReason],
+    };
+
+    const deferredCompletenessReport: CompletenessAuditReport = {
+      isComplete: false,
+      canProduceDefinitiveVerdict: false,
+      verdictOverrideReason: deferralReason,
+      canonicalVerdictOverride: 'INCOMPLETE EXTRACTION',
+      totalPages: triage.totalPages,
+      terminalPagesCount,
+      unreadablePagesCount: failedOrUnreadablePages.length,
+      failedPagesCount: failedOrUnreadablePages.length,
+      missingPages: unprocessedPages,
+      unreadablePageNumbers: failedOrUnreadablePages,
+      failedPageNumbers: failedOrUnreadablePages,
+      missingOrFailedBatches,
+      isDiscoveryComplete: false,
+      categoryStatuses: {
+        FINANCIAL: {
+          category: 'FINANCIAL',
+          status: 'NOT_DETECTED_WITH_INSUFFICIENT_DISCOVERY',
+          clauseCount: 0,
+          explanation: 'Deferred until full document extraction completes.',
+        },
+        TECHNICAL: {
+          category: 'TECHNICAL',
+          status: 'NOT_DETECTED_WITH_INSUFFICIENT_DISCOVERY',
+          clauseCount: 0,
+          explanation: 'Deferred until full document extraction completes.',
+        },
+        OTHERS: {
+          category: 'OTHERS',
+          status: 'NOT_DETECTED_WITH_INSUFFICIENT_DISCOVERY',
+          clauseCount: 0,
+          explanation: 'Deferred until full document extraction completes.',
+        },
+      },
+      unreviewedQualificationSections: [],
+      missingOrUnresolvedCategories: ['FINANCIAL', 'TECHNICAL', 'OTHERS'],
+      unreliableQualificationTables: [],
+      unresolvedConflicts: [],
+      detectedCorrigendaContradictions: [],
+      auditNotes: [deferralReason],
+    };
+
+    const evalDateIso =
+      options.evaluationDate instanceof Date
+        ? options.evaluationDate.toISOString().slice(0, 10)
+        : typeof options.evaluationDate === 'string' && options.evaluationDate.trim()
+          ? options.evaluationDate.trim()
+          : new Date().toISOString().slice(0, 10);
+    const cleanPartnerIdDeferred = (options.jvPartnerId || '').trim();
+
+    const deferredEvaluationReport: DeferredTenderEvaluationReport = {
+      tenderTitle: options.tenderTitle,
+      tenderReference: options.tenderReference,
+      evaluationDateIso: evalDateIso,
+      evaluationMode: cleanPartnerIdDeferred ? 'JOINT_VENTURE' : 'DESIRE_ALONE',
+      evaluatedEntities: {
+        leadCompanyId: options.leadCompanyId || 'comp-desire-01',
+        leadCompanyName: 'Deferred until extraction completes',
+        partnerCompanyId: cleanPartnerIdDeferred || null,
+        partnerCompanyName: null,
+      },
+      overallVerdict: 'INCOMPLETE_EXTRACTION',
+      evaluationDeferred: true,
+      legacyVerdictText: 'INCOMPLETE EXTRACTION',
+      corporateQualificationStatus: 'CANNOT_CHECK',
+      proposalReadinessStatus: 'CANNOT_CHECK',
+      completenessGatePassed: false,
+      conflictGatePassed: false,
+      jvEvaluation: {
+        policyStatus: 'NOT_SPECIFIED',
+        partnerRequested: Boolean(cleanPartnerIdDeferred),
+        poolingPermitted: false,
+        status: 'CANNOT_CHECK',
+        reason: 'JV policy evaluation deferred until full document extraction completes.',
+      },
+      sections: {
+        Financial: [],
+        Technical: [],
+        Others: [],
+      },
+      alternativeGroupResults: [],
+      nonEvaluativeReferenceHints: [],
+      auditWarnings: [deferralReason],
+      summary: {
+        totalCriteria: 0,
+        financialCount: 0,
+        technicalCount: 0,
+        othersCount: 0,
+        passCount: 0,
+        failCount: 0,
+        cannotCheckCount: 0,
+        infoCount: 0,
+      },
+    };
+
+    const deferredStageTelemetry: VisionPipelineStageTelemetry = {
+      triageTotalPages: triage.totalPages,
+      triageSkippedPages: triage.skippedPagesCount,
+      triageScannedPages: triage.scannedPageNumbers,
+      extractedClausesCount: extractionResult?.extraction?.all_clauses?.length ?? 0,
+      reconstructedTablesCount: extractionResult?.reconstructedTables?.length ?? 0,
+      tableQualitySummary: extractionResult?.extraction?.table_quality_summary,
+      verifiedClausesCount: 0,
+      needsReviewClausesCount: 0,
+      visionOnlyClausesCount: 0,
+      rejectedClausesCount: 0,
+      corrigendumOverridesCount: 0,
+      unresolvedConflictsCount: 0,
+      missingPages: unprocessedPages,
+      unreadablePages: failedOrUnreadablePages,
+      failedOrPendingBatches: missingOrFailedBatches,
+      referenceHintsCount: 0,
+    };
+
+    return {
+      triage,
+      extractionResult,
+      evaluationDeferred: true,
+      verificationResults: [],
+      conflictReport: deferredConflictReport,
+      completenessReport: deferredCompletenessReport,
+      leadKnowledge: null,
+      partnerKnowledge: null,
+      referenceHints: [],
+      tenderSpec: null,
+      evaluationReport: deferredEvaluationReport,
+      aiVerifications: {},
+      aiVerificationGateNotice:
+        'Eligibility assessment stages (5–9) are deferred until full document extraction completes.',
+      processingProgress,
+      stageTelemetry: deferredStageTelemetry,
+    };
   }
 
-  const hasExtractedContent =
-    extractionResult.extraction.all_clauses.length > 0 ||
-    extractionResult.reconstructedTables.length > 0 ||
-    tracker.getSnapshot().pagesProcessed > 0;
-  const extractionHaltedWithZeroContent = !extractionResult.coverage.isComplete && !hasExtractedContent;
+  // Extraction coverage is 100% complete — proceed with downstream Stages 5–9 exactly once.
+  const runDetectCrossPageConflicts =
+    options.pipelineDeps?.detectCrossPageConflicts ?? detectCrossPageConflicts;
+  const runVerifyCriterionEvidence =
+    options.pipelineDeps?.verifyCriterionEvidence ?? verifyCriterionEvidence;
+  const runAuditExtractionCompleteness =
+    options.pipelineDeps?.auditExtractionCompleteness ?? auditExtractionCompleteness;
+  const runFindHistoricalTenderReferences =
+    options.pipelineDeps?.findHistoricalTenderReferences ?? findHistoricalTenderReferences;
+  const runBuildGenericTenderSpec =
+    options.pipelineDeps?.buildGenericTenderSpecFromVerifiedExtraction ??
+    buildGenericTenderSpecFromVerifiedExtraction;
+  const runEvaluateGenericTender =
+    options.pipelineDeps?.evaluateGenericTender ?? evaluateGenericTender;
+  const runVerifyEvaluationReportWithAi =
+    options.pipelineDeps?.verifyEvaluationReportWithAi ?? verifyEvaluationReportWithAi;
 
-  // Stage 5: Table reconstruction status — NEVER mark completed when extraction failed with zero content
-  if (!extractionHaltedWithZeroContent) {
-    tracker.startStage('TABLE_RECONSTRUCTION', 'Validating reconstructed multi-page tables & arithmetic checks');
-    tracker.completeStage(
-      'TABLE_RECONSTRUCTION',
-      `Reconstructed ${extractionResult.reconstructedTables.length} table(s) without row truncation`
-    );
+  tracker.completeStage(
+    'GEMINI_VISION_READING',
+    `Document reading complete (${triage.totalPages}/${triage.totalPages} pages processed)`
+  );
 
-    // Stage 6: Tender criteria extraction, conflict detection & quote verification
-    tracker.startStage('CRITERIA_EXTRACTION', 'Extracting tender criteria, conflicts, and verifying verbatim quotes');
-  }
+  // Stage 5: Table reconstruction status
+  tracker.startStage('TABLE_RECONSTRUCTION', 'Validating reconstructed multi-page tables & arithmetic checks');
+  tracker.completeStage(
+    'TABLE_RECONSTRUCTION',
+    `Reconstructed ${extractionResult.reconstructedTables.length} table(s) without row truncation`
+  );
+
+  // Stage 6: Tender criteria extraction, conflict detection & quote verification
+  tracker.startStage('CRITERIA_EXTRACTION', 'Extracting tender criteria, conflicts, and verifying verbatim quotes');
 
   // Build lookup maps for verification
   const pageTextMap = new Map<number, VisionPipelinePageTextInput>();
@@ -248,7 +497,7 @@ export async function runVisionEligibilityPipeline(
       ),
     })
   );
-  const conflictReport = detectCrossPageConflicts(conflictInputs);
+  const conflictReport = runDetectCrossPageConflicts(conflictInputs);
 
   const supersededIds = new Set<string>();
   for (const ov of conflictReport.corrigendumOverrides) {
@@ -286,7 +535,7 @@ export async function runVisionEligibilityPipeline(
         (t) => c.source_page >= t.startPage && c.source_page <= t.endPage
       );
 
-    const verification = verifyCriterionEvidence(
+    const verification = runVerifyCriterionEvidence(
       {
         criterionType: c.criterion_type,
         clauseNumber: c.clause_number ?? undefined,
@@ -385,7 +634,7 @@ export async function runVisionEligibilityPipeline(
     })
   );
 
-  const completenessReport = auditExtractionCompleteness(
+  const completenessReport = runAuditExtractionCompleteness(
     triage.totalPages,
     pageAudits,
     anchorAudits,
@@ -396,15 +645,13 @@ export async function runVisionEligibilityPipeline(
       checkpointCoverage: extractionResult.coverage,
     }
   );
-  if (!extractionHaltedWithZeroContent) {
-    tracker.completeStage(
-      'CRITERIA_EXTRACTION',
-      `Extracted ${extractionResult.extraction.all_clauses.length} clause(s); verified ${verificationResults.filter((v) => v.verification.status === 'VERIFIED').length}, conflicts=${conflictReport.unresolvedConflicts.length}`
-    );
+  tracker.completeStage(
+    'CRITERIA_EXTRACTION',
+    `Extracted ${extractionResult.extraction.all_clauses.length} clause(s); verified ${verificationResults.filter((v) => v.verification.status === 'VERIFIED').length}, conflicts=${conflictReport.unresolvedConflicts.length}`
+  );
 
-    // Stage 7: Verified Company Knowledge Retrieval (Desire Alone unless partner explicitly supplied)
-    tracker.startStage('COMPANY_EVIDENCE_RETRIEVAL', 'Retrieving verified company credentials, projects, financials & certificates');
-  }
+  // Stage 7: Verified Company Knowledge Retrieval (Desire Alone unless partner explicitly supplied)
+  tracker.startStage('COMPANY_EVIDENCE_RETRIEVAL', 'Retrieving verified company credentials, projects, financials & certificates');
   const adapter = options.knowledgeAdapter ?? defaultCompanyKnowledgeAdapter;
   const leadKnowledge = adapter.retrieveVerifiedKnowledge(
     options.leadCompanyId || 'comp-desire-01',
@@ -431,7 +678,7 @@ export async function runVisionEligibilityPipeline(
   // Non-Evaluative Historical Reference Hints (never grants PASS)
   const referenceHints = options.disableHistoricalHints
     ? []
-    : findHistoricalTenderReferences(
+    : runFindHistoricalTenderReferences(
       {
         tenderTitle: options.tenderTitle,
         state: options.state,
@@ -444,18 +691,16 @@ export async function runVisionEligibilityPipeline(
         limit: 5,
       }
     ).referenceHints;
-  if (!extractionHaltedWithZeroContent) {
-    tracker.completeStage(
-      'COMPANY_EVIDENCE_RETRIEVAL',
-      `Loaded verified evidence for ${leadKnowledge.companyName}${partnerKnowledge ? ` + JV partner ${partnerKnowledge.companyName}` : ''}`
-    );
+  tracker.completeStage(
+    'COMPANY_EVIDENCE_RETRIEVAL',
+    `Loaded verified evidence for ${leadKnowledge.companyName}${partnerKnowledge ? ` + JV partner ${partnerKnowledge.companyName}` : ''}`
+  );
 
-    // Stage 8: Authoritative Rule Evaluation + Autonomous AI Evidence Verification
-    tracker.startStage('AI_ELIGIBILITY_VERIFICATION', 'Comparing tender criteria with verified company evidence & applying authoritative rules');
-  }
+  // Stage 8: Authoritative Rule Evaluation + Autonomous AI Evidence Verification
+  tracker.startStage('AI_ELIGIBILITY_VERIFICATION', 'Comparing tender criteria with verified company evidence & applying authoritative rules');
   const tenderSpec =
     options.explicitTenderSpec ??
-    buildGenericTenderSpecFromVerifiedExtraction({
+    runBuildGenericTenderSpec({
       tenderTitle: options.tenderTitle,
       tenderReference: options.tenderReference,
       estimatedCostCr: options.estimatedCostCr,
@@ -465,12 +710,12 @@ export async function runVisionEligibilityPipeline(
       conflictReport,
     });
 
-  const evaluationReport = evaluateGenericTender(tenderSpec, leadKnowledge, {
+  const evaluationReport = runEvaluateGenericTender(tenderSpec, leadKnowledge, {
     partnerKnowledge,
     referenceHints,
   });
 
-  const aiAudit = await verifyEvaluationReportWithAi(
+  const aiAudit = await runVerifyEvaluationReportWithAi(
     evaluationReport,
     leadKnowledge,
     partnerKnowledge,
@@ -484,14 +729,12 @@ export async function runVisionEligibilityPipeline(
       extractedClauses: extractionResult.extraction.all_clauses,
     }
   );
-  if (!extractionHaltedWithZeroContent) {
-    tracker.completeStage(
-      'AI_ELIGIBILITY_VERIFICATION',
-      aiAudit.liveGeminiUsed
-        ? `Verified ${Object.keys(aiAudit.verifications).length} criteria with Gemini (${aiAudit.modelUsed}) + authoritative rules`
-        : `Audited ${Object.keys(aiAudit.verifications).length} criteria deterministically against verified company records (0 live Gemini calls)`
-    );
-  }
+  tracker.completeStage(
+    'AI_ELIGIBILITY_VERIFICATION',
+    aiAudit.liveGeminiUsed
+      ? `Verified ${Object.keys(aiAudit.verifications).length} criteria with Gemini (${aiAudit.modelUsed}) + authoritative rules`
+      : `Audited ${Object.keys(aiAudit.verifications).length} criteria deterministically against verified company records (0 live Gemini calls)`
+  );
 
   // Preserve non-discarded evidence verification & extraction telemetry warnings
   const addAuditWarning = (msg: string) => {
@@ -542,24 +785,16 @@ export async function runVisionEligibilityPipeline(
     referenceHintsCount: referenceHints.length,
   };
 
-  let processingProgress: TenderProcessingProgressSnapshot;
-  if (extractionHaltedWithZeroContent) {
-    // Keep Stages 5-9 PENDING and overallStatus PAUSED/INCOMPLETE — never show 56% or completed stages with 0 pages read
-    processingProgress = tracker.finalize({
-      extractionComplete: false,
-      verificationComplete: false,
-    });
-  } else {
-    tracker.startStage('FINAL_REPORT_GENERATION', 'Assembling dual eligibility evaluation and final report');
-    processingProgress = tracker.finalize({
-      extractionComplete: Boolean(completenessReport.isComplete && extractionResult.coverage.isComplete),
-      verificationComplete: Boolean(completenessReport.isComplete && extractionResult.coverage.isComplete),
-    });
-  }
+  tracker.startStage('FINAL_REPORT_GENERATION', 'Assembling dual eligibility evaluation and final report');
+  const processingProgress: TenderProcessingProgressSnapshot = tracker.finalize({
+    extractionComplete: Boolean(completenessReport.isComplete && extractionIsComplete),
+    verificationComplete: Boolean(completenessReport.isComplete && extractionIsComplete),
+  });
 
   return {
     triage,
     extractionResult,
+    evaluationDeferred: false,
     verificationResults,
     conflictReport,
     completenessReport,
@@ -616,7 +851,9 @@ function buildTopCardSummary(items: GenericEvaluatedItem[], label: string): {
   };
 }
 
-function renderDeterministicTextReport(rep: GenericTenderEvaluationReport): string {
+function renderDeterministicTextReport(
+  rep: GenericTenderEvaluationReport | DeferredTenderEvaluationReport
+): string {
   const lines: string[] = [
     `TENDER: ${rep.tenderTitle}`,
     `EVALUATION MODE: ${rep.evaluationMode}`,
@@ -785,20 +1022,24 @@ export function formatPipelineResponseForLegacyContract(
   const renderedText = renderDeterministicTextReport(rep);
   const executiveSummary = `${topCard.financial.summary_line} ${topCard.technical.summary_line} ${topCard.others.summary_line}`;
   const recommendation =
-    rep.overallVerdict === 'QUALIFIED_AND_READY'
-      ? 'BID — All corporate qualification and proposal readiness checks are verified.'
-      : rep.overallVerdict === 'QUALIFIED_BUT_PROPOSAL_INCOMPLETE'
-        ? 'CORPORATE QUALIFIED — Prepare pending proposal submission items/CVs before bidding.'
-        : rep.overallVerdict === 'DISQUALIFIED'
-          ? 'DO NOT BID / REVISE STRATEGY — Mandatory tender criteria failed.'
-          : 'MANUAL VERIFICATION REQUIRED — Incomplete extraction, conflict, or missing verified evidence.';
+    pipelineResult.evaluationDeferred || rep.overallVerdict === 'INCOMPLETE_EXTRACTION'
+      ? 'EXTRACTION INCOMPLETE — Resume document reading before generating an eligibility verdict.'
+      : rep.overallVerdict === 'QUALIFIED_AND_READY'
+        ? 'BID — All corporate qualification and proposal readiness checks are verified.'
+        : rep.overallVerdict === 'QUALIFIED_BUT_PROPOSAL_INCOMPLETE'
+          ? 'CORPORATE QUALIFIED — Prepare pending proposal submission items/CVs before bidding.'
+          : rep.overallVerdict === 'DISQUALIFIED'
+            ? 'DO NOT BID / REVISE STRATEGY — Mandatory tender criteria failed.'
+            : 'MANUAL VERIFICATION REQUIRED — Incomplete extraction, conflict, or missing verified evidence.';
 
   const reconstructedTables = pipelineResult.extractionResult?.reconstructedTables || [];
   const missingProposalItems = [...rep.sections.Financial, ...rep.sections.Technical, ...rep.sections.Others]
     .filter((i) => i.readinessDomain === 'PROPOSAL_READINESS' && i.status !== 'PASS')
     .map((i) => `${i.ruleId} (p.${i.sourcePage ?? 'N/A'}): ${i.title} — ${i.reasoning}`);
   const canonicalOverallVerdict =
-    !pipelineResult.completenessReport.canProduceDefinitiveVerdict ||
+    pipelineResult.evaluationDeferred ||
+      rep.overallVerdict === 'INCOMPLETE_EXTRACTION' ||
+      !pipelineResult.completenessReport.canProduceDefinitiveVerdict ||
       !pipelineResult.completenessReport.isComplete
       ? 'INCOMPLETE EXTRACTION'
       : rep.overallVerdict === 'QUALIFIED_AND_READY'
