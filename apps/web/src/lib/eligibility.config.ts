@@ -35,6 +35,23 @@ export interface EligibilityConfig {
   };
 }
 
+export const DEFAULT_ELIGIBILITY_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+
+/**
+ * Resolves the single server-side Gemini model ID for eligibility extraction & verification.
+ * Configurable via GEMINI_ELIGIBILITY_MODEL or GEMINI_EXTRACTION_MODEL (defaults to stable `gemini-3.1-flash-lite`).
+ */
+export function resolveConfiguredEligibilityGeminiModel(overrideModel?: string | null): string {
+  const override = typeof overrideModel === 'string' ? overrideModel.trim() : '';
+  if (override) return override;
+  const fromEnv = (
+    process.env.GEMINI_ELIGIBILITY_MODEL ||
+    process.env.GEMINI_EXTRACTION_MODEL ||
+    ''
+  ).trim();
+  return fromEnv || DEFAULT_ELIGIBILITY_GEMINI_MODEL;
+}
+
 export const ELIGIBILITY_CONFIG: EligibilityConfig = {
   sectionOrder: ['Financial', 'Technical', 'Others'],
   minimumCoverage: {
@@ -43,21 +60,14 @@ export const ELIGIBILITY_CONFIG: EligibilityConfig = {
     requiredSectionTypes: ['Financial', 'Technical']
   },
   models: {
-    primary: 'gemini-3.8-flash',
-    fallback: 'gemini-3.5-flash-lite',
-    allowed: ['gemini-3.8-flash', 'gemini-3.5-flash-lite'],
+    primary: resolveConfiguredEligibilityGeminiModel(),
+    fallback: resolveConfiguredEligibilityGeminiModel(),
+    allowed: [DEFAULT_ELIGIBILITY_GEMINI_MODEL],
     developerApiProjectTierDefault: 'UNKNOWN',
     requireExplicitFreeTierVerification: true,
     verifiedModelsEndpointCatalog: [
       {
-        id: 'gemini-3.8-flash',
-        inputTokenLimit: 1048576,
-        outputTokenLimit: 65536,
-        supportsMultimodalPdf: true,
-        requiresVerifiedFreeTierQuota: true
-      },
-      {
-        id: 'gemini-3.5-flash-lite',
+        id: 'gemini-3.1-flash-lite',
         inputTokenLimit: 1048576,
         outputTokenLimit: 65536,
         supportsMultimodalPdf: true,
@@ -65,6 +75,7 @@ export const ELIGIBILITY_CONFIG: EligibilityConfig = {
       }
     ],
     deprecatedOrUnavailableModels: [
+      'gemini-3.8-flash',
       'gemini-2.5-flash',
       'gemini-2.5-flash-lite',
       'gemini-2.5-pro',

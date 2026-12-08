@@ -923,7 +923,7 @@ async function main() {
   });
 
   // 15. Grounded Gemini semantic verifier: header auth, full company/table context, 503 fallback to gemini-3.5-flash-lite & post-AI verdict recomputation
-  await checkAsync('15. Gemini verifier uses x-goog-api-key header, sends full knowledge+tables, falls back 503 -> 3.5-flash-lite & recomputes verdict', async () => {
+  await checkAsync('15. Gemini verifier uses x-goog-api-key header, sends full knowledge+tables, uses gemini-3.1-flash-lite & recomputes verdict', async () => {
     const knowledge = defaultCompanyKnowledgeAdapter.retrieveVerifiedKnowledge('comp-desire-01')!;
     const spec: any = {
       tenderTitle: 'Grounded Gemini Semantic Test Tender',
@@ -1052,7 +1052,8 @@ async function main() {
       });
 
       assert.equal(out.liveGeminiUsed, true);
-      assert.equal(out.modelUsed, 'gemini-3.5-flash-lite', 'Must fall back from 503 gemini-3.8-flash to gemini-3.5-flash-lite');
+      assert.equal(out.modelUsed, 'gemini-3.1-flash-lite', 'Must use stable gemini-3.1-flash-lite with zero hidden gemini-3.8-flash calls');
+      assert(calledUrls.every((u) => !u.includes('gemini-3.8-flash')), 'Must NEVER call deprecated gemini-3.8-flash');
       assert(calledUrls.every((u) => !u.includes('key=')), 'API key must NEVER appear in request URL');
       assert(seenHeaders.every((h) => h['x-goog-api-key'] === 'AIzaSyFakeFreeTierHeaderTest12345'), 'Must authenticate via x-goog-api-key header');
       assert(capturedSchema && capturedSchema.type === 'ARRAY', 'Must pass strict responseSchema');
@@ -1062,7 +1063,7 @@ async function main() {
       // Authoritative rule enforcement & verdict recomputation:
       assert.equal(out.verifications['FIN_1'].evaluation_status, 'FAIL');
       assert.equal(out.verifications['FIN_1'].verification_mode, 'GEMINI_AI_RECONCILED');
-      assert.equal(out.verifications['FIN_1'].model_used, 'gemini-3.5-flash-lite');
+      assert.equal(out.verifications['FIN_1'].model_used, 'gemini-3.1-flash-lite');
       assert.equal(out.verifications['TECH_2'].evaluation_status, 'CANNOT CHECK', 'Gemini must NEVER elevate CANNOT CHECK to PASS');
       assert.equal(evalRep.sections.Financial[0].status, 'FAIL', 'Downgrade must propagate onto evaluationReport.sections');
       assert.equal(evalRep.corporateQualificationStatus, 'FAIL', 'Corporate qualification must recompute to FAIL');

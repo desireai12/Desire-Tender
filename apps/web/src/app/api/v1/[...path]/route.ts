@@ -22,13 +22,14 @@ import {
   classifyStorageError,
   SupabaseStorageCheckpointStore,
   validateScopedStoragePath,
+  shouldDeleteUploadedStorageObject,
   MAX_TENDER_PDF_BYTES_D4,
   MAX_TENDER_PDF_PAGES_D4,
   type DurableJobCheckpointEnvelope,
 } from '@/lib/new-eligibility/tenderStorageIsolation';
 import { evaluatePreviewAdminLogin } from '@/lib/new-eligibility/previewAuthGuard';
 import { PDFDocument } from 'pdf-lib';
-import { ELIGIBILITY_CONFIG } from '@/lib/eligibility.config';
+import { ELIGIBILITY_CONFIG, resolveConfiguredEligibilityGeminiModel } from '@/lib/eligibility.config';
 import { handleCostingRun } from '@/lib/costing/api/costingRoute';
 import { handleSorComparisonRoute } from '@/lib/boq-sor-comparison/api/route';
 
@@ -226,10 +227,7 @@ interface GeminiCallResult {
 }
 
 async function callGeminiAI(prompt: string, apiKey: string): Promise<GeminiCallResult> {
-  const models = [
-    'gemini-3.6-flash',
-    'gemini-3.5-flash-lite'
-  ];
+  const models = [resolveConfiguredEligibilityGeminiModel()];
 
   const billingCheck = evaluateLegacyGeminiBillingGate({
     apiKeyPresent: Boolean(apiKey && apiKey.trim()),
@@ -3548,9 +3546,16 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
 
       const retentionPolicy = (process.env.TENDER_UPLOAD_RETENTION_POLICY || 'delete_after_analysis').trim().toLowerCase();
       let preserveStorageForResume = false;
+      let analysisCompletedSuccessfully = false;
       const cleanupUploadedStorageFile = async (forceDelete = false, completedJobId?: string) => {
         if (!storageService || !sessionUserId) return;
-        if (!forceDelete && (preserveStorageForResume || retentionPolicy === 'keep')) return;
+        const allowDelete = shouldDeleteUploadedStorageObject({
+          forceDelete,
+          analysisCompletedSuccessfully,
+          preserveStorageForResume,
+          retentionPolicy,
+        });
+        if (!allowDelete) return;
         if (downloadedStoragePath) {
           const targetPath = downloadedStoragePath;
           downloadedStoragePath = null;
@@ -3561,7 +3566,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
             console.warn(`[STORAGE_CLEANUP_WARN] Could not remove temporary PDF ${targetPath}:`, cleanupErr?.message || cleanupErr);
           }
         }
-        if (completedJobId) {
+        if (analysisCompletedSuccessfully && completedJobId) {
           try {
             await storageService.removeCheckpoint(sessionUserId, completedJobId);
           } catch { }
@@ -3612,7 +3617,9 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
 
       const geminiKey = process.env.GEMINI_API_KEY || '';
       if (!geminiKey) {
-        await cleanupUploadedStorageFile(true);
+        // Never force-delete a valid uploaded or resumable PDF when server credentials are missing.
+        preserveStorageForResume = true;
+        analysisCompletedSuccessfully = false;
         return buildErrorResponse('AI_AUTH_FAILED', 'GEMINI_API_KEY environment variable is not configured.');
       }
       const cleanGeminiKey = geminiKey.replace(/^["']|["']$/g, '').trim();
@@ -3760,7 +3767,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
 
                     const retryAfterSeconds =
                       typeof failedOrPausedBatch?.recommendedRetryAfterMs === 'number' &&
-                      failedOrPausedBatch.recommendedRetryAfterMs > 0
+                        failedOrPausedBatch.recommendedRetryAfterMs > 0
                         ? Math.ceil(failedOrPausedBatch.recommendedRetryAfterMs / 1000)
                         : null;
 
@@ -3873,8 +3880,12 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                   filename,
                   projectCategory: formCategory || body.project_category || 'EPC',
                 });
+                analysisCompletedSuccessfully = true;
                 sendLine({ type: 'result', payload: formatted });
               } catch (visionErr: any) {
+                // Fail-safe preservation: NEVER delete uploaded PDF or checkpoint when interrupted by an exception
+                preserveStorageForResume = true;
+                analysisCompletedSuccessfully = false;
                 console.error('[VISION_ELIGIBILITY_PIPELINE_ERROR]', visionErr);
                 sendLine({
                   type: 'error',
@@ -3929,9 +3940,18 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
             filename,
             projectCategory: formCategory || body.project_category || 'EPC',
           });
+          analysisCompletedSuccessfully = isExtractionCoverageComplete(
+            pipelineRes.extractionResult?.coverage,
+            pipelineRes.triage?.totalPages
+          );
+          if (!analysisCompletedSuccessfully) {
+            preserveStorageForResume = true;
+          }
           return NextResponse.json(formatted);
         } catch (visionErr: any) {
           // Strict non-fallback boundary: NEVER silently fall back to Legacy PASS on Vision failure or incomplete extraction.
+          preserveStorageForResume = true;
+          analysisCompletedSuccessfully = false;
           console.error('[VISION_ELIGIBILITY_PIPELINE_ERROR]', visionErr);
           return buildErrorResponse(
             'UNKNOWN_ERROR',
@@ -4426,7 +4446,7 @@ Return valid JSON only:
         characters_extracted: extractedPdfText.length,
         pages_sent: pagesSent,
         characters_sent: qualificationSnippet.length,
-        model: aiCallResult.modelUsed || 'gemini-3.6-flash',
+        model: aiCallResult.modelUsed || resolveConfiguredEligibilityGeminiModel(),
         tokens: Math.round(qualificationSnippet.length / 4),
         chunks_indexed: ragMetrics.indexedCount,
         checks_passed: auditResult.passed

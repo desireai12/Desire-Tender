@@ -32,7 +32,11 @@ import {
   computeBackoffWithJitterMs,
   type GeminiErrorKind
 } from './billingSafeguards';
-import { ELIGIBILITY_CONFIG } from '../eligibility.config';
+import {
+  ELIGIBILITY_CONFIG,
+  DEFAULT_ELIGIBILITY_GEMINI_MODEL,
+  resolveConfiguredEligibilityGeminiModel,
+} from '../eligibility.config';
 import {
   triagePdfPages,
   slicePdfPagesPureJs,
@@ -112,10 +116,10 @@ export type ModelPricingTable = Record<string, ModelPricingTier>;
  * Standard token market pricing table ($ / 1M tokens) for informational valuation only.
  */
 export const DEFAULT_MODEL_PRICING: ModelPricingTable = {
-  'gemini-3.8-flash': {
-    promptCostPerMillion: 1.50,
-    outputCostPerMillion: 7.50,
-    thinkingCostPerMillion: 7.50
+  'gemini-3.1-flash-lite': {
+    promptCostPerMillion: 0.15,
+    outputCostPerMillion: 0.60,
+    thinkingCostPerMillion: 0.60
   },
   'gemini-3.5-flash-lite': {
     promptCostPerMillion: 0.30,
@@ -138,9 +142,9 @@ export const DEFAULT_MODEL_PRICING: ModelPricingTable = {
     thinkingCostPerMillion: 0.60
   },
   'default': {
-    promptCostPerMillion: 0.30,
-    outputCostPerMillion: 2.50,
-    thinkingCostPerMillion: 2.50
+    promptCostPerMillion: 0.15,
+    outputCostPerMillion: 0.60,
+    thinkingCostPerMillion: 0.60
   }
 };
 
@@ -170,8 +174,8 @@ export function calculateTokenCost(
 export const COST_PER_PROMPT_TOKEN = 0.075 / 1_000_000;
 export const COST_PER_OUTPUT_TOKEN = 0.30 / 1_000_000;
 
-// Strict Free-Tier model chain: Gemini 3.8 Flash primary, Gemini 3.5 Flash-Lite free-tier fallback. Zero paid fallbacks.
-export const DEFAULT_MODELS_CHAIN = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+// Strict Free-Tier single-model chain: stable Gemini 3.1 Flash-Lite with zero hidden fallback to gemini-3.8-flash or paid models.
+export const DEFAULT_MODELS_CHAIN = [DEFAULT_ELIGIBILITY_GEMINI_MODEL];
 
 // ─── DATA MODELS & SCHEMAS ──────────────────────────────────────────────────
 
@@ -974,9 +978,8 @@ export async function extractBatchWithGeminiVision(
   // ─── LIVE API SECURITY & BILLING GUARD (MUST EXECUTE BEFORE ANY FETCH) ─────
   const apiKey = (options?.apiKey || process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, '');
   const projectTier = options?.developerApiProjectTier ?? ELIGIBILITY_CONFIG.models.developerApiProjectTierDefault;
-  const candidateModels = options?.modelName
-    ? [options.modelName, ...DEFAULT_MODELS_CHAIN.filter(m => m !== options.modelName)]
-    : DEFAULT_MODELS_CHAIN;
+  const configuredModel = resolveConfiguredEligibilityGeminiModel(options?.modelName);
+  const candidateModels = [configuredModel];
 
   // Filter strictly to permissible free models — never allow paid/external fallback models
   const modelChain: string[] = [];
@@ -1105,18 +1108,12 @@ export async function extractBatchWithGeminiVision(
           const errMsg = redactApiKeyFromMessage(rawErrMsg);
           const retryAfterHeader =
             typeof response.headers?.get === 'function' ? response.headers.get('retry-after') : null;
-          const retryAfterMs = parseGeminiRetryAfterMs(retryAfterHeader, errBody);
+          const retryAfterMs = parseGeminiRetryAfterMs(retryAfterHeader, errBody, errMsg);
           const quotaClass = classifyGeminiQuotaError(response.status, errMsg, retryAfterMs);
           lastError = new Error(`[${model}] ${quotaClass.userMessage}`);
           lastQuotaKind = quotaClass.kind;
           lastRecommendedPauseStatus = quotaClass.recommendedPauseStatus;
-          lastRetryAfterMs = retryAfterMs;
-
-          if (quotaClass.kind === 'BILLING_REQUIRED') {
-            throw new Error(
-              `[BILLING_POLICY_VIOLATION] API call blocked: HTTP ${response.status} (${errMsg}). Strictly zero paid usage allowed.`
-            );
-          }
+          lastRetryAfterMs = quotaClass.recommendedRetryAfterMs ?? retryAfterMs;
 
           const failUsage = errBody?.usageMetadata || {};
           const failPromptTokens = failUsage.promptTokenCount || 0;
@@ -1136,14 +1133,15 @@ export async function extractBatchWithGeminiVision(
             attemptNumber: attempts.length + 1,
             model,
             status:
-              quotaClass.kind === 'MODEL_UNAVAILABLE_ON_FREE_TIER'
+              quotaClass.kind === 'BILLING_REQUIRED' ||
+                quotaClass.kind === 'MODEL_UNAVAILABLE_ON_FREE_TIER'
                 ? 'BILLING_ERROR'
                 : quotaClass.kind === 'MODEL_OVERLOADED'
                   ? 'UNAVAILABLE'
                   : response.status === 429 ||
-                      quotaClass.kind === 'RPM_RATE_LIMIT' ||
-                      quotaClass.kind === 'TPM_RATE_LIMIT' ||
-                      quotaClass.kind === 'HARD_QUOTA_EXHAUSTED'
+                    quotaClass.kind === 'RPM_RATE_LIMIT' ||
+                    quotaClass.kind === 'TPM_RATE_LIMIT' ||
+                    quotaClass.kind === 'HARD_QUOTA_EXHAUSTED'
                     ? 'RATE_LIMITED'
                     : response.status === 503
                       ? 'UNAVAILABLE'
@@ -1159,9 +1157,10 @@ export async function extractBatchWithGeminiVision(
             error: quotaClass.userMessage
           });
 
-          // Never retry permanent auth/permission, free-tier limit:0, or daily RPD quota errors;
-          // also halt fallback so we do not trigger pointless duplicate 429/401 requests.
+          // Never retry permanent billing, auth/permission, free-tier limit:0, or daily RPD quota errors;
+          // halt cleanly (do NOT throw unhandled exception) so checkpoint and uploaded PDF remain preserved.
           if (
+            quotaClass.kind === 'BILLING_REQUIRED' ||
             quotaClass.kind === 'MODEL_UNAVAILABLE_ON_FREE_TIER' ||
             quotaClass.kind === 'HARD_QUOTA_EXHAUSTED' ||
             quotaClass.kind === 'AUTH_OR_PERMISSION_ERROR'

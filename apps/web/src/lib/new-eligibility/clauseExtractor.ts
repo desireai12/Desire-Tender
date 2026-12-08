@@ -1,17 +1,17 @@
 import { StrictExtractionResult, ExtractedFinancialItem, ExtractedTechnicalItem, ExtractedOtherItem } from './types';
 import { verifyQuoteInExtractedText } from './pdfTextSelector';
 import { BillingPolicyViolationError, evaluateLegacyGeminiBillingGate } from './billingSafeguards';
-import { ELIGIBILITY_CONFIG } from '../eligibility.config';
+import { ELIGIBILITY_CONFIG, resolveConfiguredEligibilityGeminiModel } from '../eligibility.config';
 
-const MODELS_CHAIN = [
-  'gemini-3.6-flash',
-  'gemini-3.5-flash-lite'
-];
+function getConfiguredClauseModels(): string[] {
+  return [resolveConfiguredEligibilityGeminiModel()];
+}
 
 async function callGeminiJson(prompt: string, apiKey: string): Promise<any> {
+  const modelsChain = getConfiguredClauseModels();
   const billingCheck = evaluateLegacyGeminiBillingGate({
     apiKeyPresent: Boolean(apiKey && apiKey.trim()),
-    modelName: MODELS_CHAIN[0],
+    modelName: modelsChain[0],
     developerApiProjectTier: ELIGIBILITY_CONFIG.models.developerApiProjectTierDefault,
   });
   if (!billingCheck.permitted) {
@@ -22,7 +22,7 @@ async function callGeminiJson(prompt: string, apiKey: string): Promise<any> {
 
   let lastError: any = null;
 
-  for (const model of MODELS_CHAIN) {
+  for (const model of modelsChain) {
     try {
       const estimatedTokens = Math.round(prompt.length / 4);
       console.log(`[GEMINI_REQUEST] Model: ${model}, Prompt Chars: ${prompt.length}, Estimated Tokens: ${estimatedTokens}`);

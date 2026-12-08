@@ -459,12 +459,47 @@ export class SupabaseStorageCheckpointStore implements ExtractionCheckpointStore
     return envelope;
   }
 
+  private isValidOwnedEnvelope(
+    env: DurableJobCheckpointEnvelope | null | undefined,
+    expectedDocumentSha256?: string
+  ): env is DurableJobCheckpointEnvelope {
+    if (!env || typeof env !== 'object' || !env.checkpointState || typeof env.checkpointState !== 'object') {
+      return false;
+    }
+    if (env.userId !== this.userId) {
+      return false;
+    }
+    if (env.environment !== this.storage.environment) {
+      return false;
+    }
+    if (env.storagePath) {
+      const pathCheck = validateScopedStoragePath({
+        userId: this.userId,
+        rawPath: env.storagePath,
+        vercelEnv: this.storage.environment === 'production' ? 'production' : 'preview',
+      });
+      if (!pathCheck.ok) {
+        return false;
+      }
+    }
+    if (expectedDocumentSha256 !== undefined) {
+      if (
+        typeof env.checkpointState.documentSha256 !== 'string' ||
+        env.checkpointState.documentSha256 !== expectedDocumentSha256
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   async load(jobId: string): Promise<ExtractionCheckpointState | null> {
     if (this.cachedEnvelope && this.cachedEnvelope.jobId === jobId) {
+      if (!this.isValidOwnedEnvelope(this.cachedEnvelope)) return null;
       return JSON.parse(JSON.stringify(this.cachedEnvelope.checkpointState));
     }
     const env = await this.storage.downloadCheckpoint<DurableJobCheckpointEnvelope>(this.userId, jobId);
-    if (!env || !env.checkpointState) return null;
+    if (!this.isValidOwnedEnvelope(env)) return null;
     this.cachedEnvelope = env;
     if (env.checkpointState.documentSha256) {
       this.hashToJobId.set(env.checkpointState.documentSha256, env.jobId);
@@ -477,8 +512,53 @@ export class SupabaseStorageCheckpointStore implements ExtractionCheckpointStore
   }
 
   async findByDocumentHash(documentSha256: string): Promise<ExtractionCheckpointState | null> {
-    const jobId = this.hashToJobId.get(documentSha256);
-    if (!jobId) return null;
-    return this.load(jobId);
+    const normalizedHash = typeof documentSha256 === 'string' ? documentSha256.trim() : '';
+    if (!normalizedHash) return null;
+
+    // 1. Check in-memory mapping first; on cold start / empty map, derive deterministic job ID.
+    const mappedJobId = this.hashToJobId.get(normalizedHash);
+    const candidateJobId = mappedJobId || `job_${normalizedHash.slice(0, 12)}`;
+
+    // 2. Load via existing scoped Storage service (or validated cache) without mutating anything.
+    const env =
+      this.cachedEnvelope && this.cachedEnvelope.jobId === candidateJobId
+        ? this.cachedEnvelope
+        : await this.storage.downloadCheckpoint<DurableJobCheckpointEnvelope>(this.userId, candidateJobId);
+
+    // 3. Require FULL exact documentSha256 match + employee ownership + environment/namespace match.
+    // Never rely on the 12-character prefix alone as proof of document identity.
+    if (!this.isValidOwnedEnvelope(env, normalizedHash)) {
+      return null;
+    }
+
+    // 4. Populate cache & in-memory map ONLY after every validation passes.
+    this.cachedEnvelope = env;
+    this.hashToJobId.set(normalizedHash, env.jobId);
+    return JSON.parse(JSON.stringify(env.checkpointState));
   }
+}
+
+export interface StorageCleanupDecisionInput {
+  /** Explicit pre-extraction rejection (e.g. corrupt/non-PDF/oversized file). */
+  forceDelete: boolean;
+  /** True ONLY after full extraction AND final evaluation succeeded cleanly. */
+  analysisCompletedSuccessfully: boolean;
+  /** True whenever paused, quota-limited, retryable, or interrupted by an exception. */
+  preserveStorageForResume: boolean;
+  /** Retention policy env setting ('keep' retains even after completion). */
+  retentionPolicy: string;
+}
+
+/**
+ * Fail-safe PDF deletion policy (Phase D4.4.16):
+ * Uploaded tender PDFs are RETAINED on any incomplete, paused, quota-limited, retryable,
+ * or exception-interrupted invocation. Deletion is permitted ONLY on explicit pre-extraction
+ * `forceDelete` OR confirmed successful completion (`analysisCompletedSuccessfully === true`)
+ * when retentionPolicy !== 'keep' and preserveStorageForResume === false.
+ */
+export function shouldDeleteUploadedStorageObject(input: StorageCleanupDecisionInput): boolean {
+  if (input.forceDelete) return true;
+  if (input.preserveStorageForResume) return false;
+  if (input.retentionPolicy.trim().toLowerCase() === 'keep') return false;
+  return input.analysisCompletedSuccessfully === true;
 }

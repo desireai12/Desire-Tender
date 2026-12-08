@@ -18,8 +18,8 @@
  *     into FAIL or CANNOT CHECK when evidence inspection reveals non-qualification, and all
  *     downgrades are propagated back to recompute section & overall verdicts.
  *  6. Strictly enforces `billingSafeguards.ts` (`UNKNOWN`/`PAID`/`PAYG` blocks live calls;
- *     automatic Free-tier fallback from `gemini-3.8-flash` to `gemini-3.5-flash-lite` on 503/429;
- *     zero paid fallback).
+ *     uses configured stable Free-tier model `gemini-3.1-flash-lite` with zero hidden fallback
+ *     to `gemini-3.8-flash` and zero paid fallback).
  */
 
 import type {
@@ -55,7 +55,7 @@ import {
   classifyGeminiQuotaError,
   type DeveloperApiProjectInfo,
 } from './billingSafeguards';
-import { ELIGIBILITY_CONFIG } from '../eligibility.config';
+import { ELIGIBILITY_CONFIG, resolveConfiguredEligibilityGeminiModel } from '../eligibility.config';
 
 export type EvidenceAssessmentState =
   | 'EVIDENCE_VERIFIED'
@@ -950,9 +950,9 @@ export async function verifyEvaluationReportWithAi(
     };
   }
 
-  const primaryModel = options.model || ELIGIBILITY_CONFIG.models.primary;
-  const fallbackModel = options.fallbackModel || ELIGIBILITY_CONFIG.models.fallback;
-  const candidateModels = Array.from(new Set([primaryModel, fallbackModel].filter(Boolean)));
+  const primaryModel = resolveConfiguredEligibilityGeminiModel(options.model);
+  const explicitFallback = typeof options.fallbackModel === 'string' ? options.fallbackModel.trim() : '';
+  const candidateModels = Array.from(new Set([primaryModel, explicitFallback].filter(Boolean)));
   const effectiveTier =
     options.developerApiProjectTier ?? ELIGIBILITY_CONFIG.models.developerApiProjectTierDefault;
 
@@ -1091,7 +1091,7 @@ export async function verifyEvaluationReportWithAi(
           if (qClass.kind === 'BILLING_REQUIRED' || qClass.kind === 'HARD_QUOTA_EXHAUSTED') {
             break; // Stop immediately; zero paid fallback
           }
-          // Try next verified Free-tier model (e.g., gemini-3.5-flash-lite when gemini-3.8-flash returns 503/404/429)
+          // Try explicitly supplied Free-tier fallback model if any (never implicit gemini-3.8-flash or paid fallback)
           continue;
         }
 

@@ -75,7 +75,7 @@ export function assertGoogleGeminiOnlyEndpoint(endpointUrl: string): void {
  * Verified list of models permissible under Developer API Free Tier for our project.
  */
 export const PERMISSIBLE_FREE_MODELS = new Set([
-  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite',
   'gemini-3.5-flash-lite',
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
@@ -125,7 +125,8 @@ export interface GeminiQuotaClassification {
  */
 export function parseGeminiRetryAfterMs(
   retryAfterHeader?: string | null,
-  errorBody?: any
+  errorBody?: any,
+  errorMessage?: string | null
 ): number | null {
   if (retryAfterHeader) {
     const trimmed = String(retryAfterHeader).trim();
@@ -150,6 +151,27 @@ export function parseGeminiRetryAfterMs(
           const secs = Number(m[1]);
           if (Number.isFinite(secs) && secs >= 0) return Math.round(secs * 1000);
         }
+      }
+    }
+  }
+
+  // Also parse human-readable retry duration embedded in Google 429 messages,
+  // e.g. "Please retry in 2h27m28.759621759s." or "Please retry in 42.5s."
+  const msgSource =
+    (typeof errorMessage === 'string' && errorMessage) ||
+    (typeof errorBody?.error?.message === 'string' && errorBody.error.message) ||
+    '';
+  if (msgSource) {
+    const hmsMatch = msgSource.match(
+      /retry\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s/i
+    );
+    if (hmsMatch) {
+      const hours = hmsMatch[1] ? Number(hmsMatch[1]) : 0;
+      const mins = hmsMatch[2] ? Number(hmsMatch[2]) : 0;
+      const secs = hmsMatch[3] ? Number(hmsMatch[3]) : 0;
+      const totalSeconds = hours * 3600 + mins * 60 + secs;
+      if (Number.isFinite(totalSeconds) && totalSeconds >= 0) {
+        return Math.round(totalSeconds * 1000);
       }
     }
   }
@@ -187,19 +209,18 @@ export function classifyGeminiQuotaError(
 ): GeminiQuotaClassification {
   const cleanMsg = redactApiKeyFromMessage(errorMessage || `HTTP ${httpStatus}`);
   const lower = cleanMsg.toLowerCase();
+  const effectiveRetryAfterMs =
+    typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs >= 0
+      ? retryAfterMs
+      : parseGeminiRetryAfterMs(null, null, cleanMsg);
 
-  if (
-    httpStatus === 402 ||
-    lower.includes('billing') ||
-    lower.includes('payment') ||
-    lower.includes('credit')
-  ) {
+  if (httpStatus === 402) {
     return {
       kind: 'BILLING_REQUIRED',
       userMessage: `Gemini API call blocked: billing/payment is required (${cleanMsg}). Paid API usage is strictly disabled.`,
       retryable: false,
       recommendedPauseStatus: 'PAUSED_QUOTA',
-      recommendedRetryAfterMs: retryAfterMs ?? null,
+      recommendedRetryAfterMs: effectiveRetryAfterMs,
     };
   }
 
@@ -225,7 +246,7 @@ export function classifyGeminiQuotaError(
     (httpStatus === 429 || httpStatus === 403 || httpStatus === 400 || httpStatus === 404) &&
     (/limit:\s*0\b/i.test(cleanMsg) ||
       lower.includes('not available on the free tier') ||
-      /free_tier[^\n]*0/i.test(cleanMsg))
+      /free_tier[^\n]*\blimit:\s*0\b/i.test(cleanMsg))
   ) {
     return {
       kind: 'MODEL_UNAVAILABLE_ON_FREE_TIER',
@@ -236,9 +257,38 @@ export function classifyGeminiQuotaError(
     };
   }
 
+  // IMPORTANT: Classify HTTP 429 Free Tier quota & rate-limit errors BEFORE generic "billing"
+  // substring checks because Google's standard 429 quota message includes
+  // "please check your plan and billing details".
   if (
     httpStatus === 429 &&
-    (/per\s*day|requestsperday|\brpd\b|daily/i.test(cleanMsg) ||
+    (/tokens?\s*per\s*minute|tokensperminute|\btpm\b|input_token_count/i.test(cleanMsg))
+  ) {
+    return {
+      kind: 'TPM_RATE_LIMIT',
+      userMessage: `Gemini Free Tier tokens-per-minute (TPM) limit reached (${cleanMsg}). Checkpoint preserved for safe retry.`,
+      retryable: true,
+      recommendedPauseStatus: 'PAUSED_RETRY',
+      recommendedRetryAfterMs: effectiveRetryAfterMs,
+    };
+  }
+
+  if (
+    httpStatus === 429 &&
+    (/requests?\s*per\s*minute|requestsperminute|\brpm\b/i.test(cleanMsg))
+  ) {
+    return {
+      kind: 'RPM_RATE_LIMIT',
+      userMessage: `Gemini Free Tier requests-per-minute (RPM) limit reached (${cleanMsg}). Checkpoint preserved for safe retry.`,
+      retryable: true,
+      recommendedPauseStatus: 'PAUSED_RETRY',
+      recommendedRetryAfterMs: effectiveRetryAfterMs,
+    };
+  }
+
+  if (
+    httpStatus === 429 &&
+    (/per\s*day|requestsperday|\brpd\b|daily|generate_content_free_tier_requests/i.test(cleanMsg) ||
       /quota exceeded.*day/i.test(cleanMsg))
   ) {
     return {
@@ -246,7 +296,7 @@ export function classifyGeminiQuotaError(
       userMessage: `Gemini Free Tier daily quota is exhausted (${cleanMsg}). Execution paused safely with zero paid fallback.`,
       retryable: false,
       recommendedPauseStatus: 'PAUSED_QUOTA',
-      recommendedRetryAfterMs: retryAfterMs ?? null,
+      recommendedRetryAfterMs: effectiveRetryAfterMs,
     };
   }
 
@@ -263,33 +313,7 @@ export function classifyGeminiQuotaError(
       userMessage: `Gemini model temporarily overloaded due to high demand (${cleanMsg}). Checkpoint preserved for safe retry.`,
       retryable: true,
       recommendedPauseStatus: 'PAUSED_RETRY',
-      recommendedRetryAfterMs: retryAfterMs ?? null,
-    };
-  }
-
-  if (
-    httpStatus === 429 &&
-    (/tokens?\s*per\s*minute|tokensperminute|\btpm\b|input_token_count/i.test(cleanMsg))
-  ) {
-    return {
-      kind: 'TPM_RATE_LIMIT',
-      userMessage: `Gemini Free Tier tokens-per-minute (TPM) limit reached (${cleanMsg}). Checkpoint preserved for safe retry.`,
-      retryable: true,
-      recommendedPauseStatus: 'PAUSED_RETRY',
-      recommendedRetryAfterMs: retryAfterMs ?? null,
-    };
-  }
-
-  if (
-    httpStatus === 429 &&
-    (/requests?\s*per\s*minute|requestsperminute|\brpm\b/i.test(cleanMsg))
-  ) {
-    return {
-      kind: 'RPM_RATE_LIMIT',
-      userMessage: `Gemini Free Tier requests-per-minute (RPM) limit reached (${cleanMsg}). Checkpoint preserved for safe retry.`,
-      retryable: true,
-      recommendedPauseStatus: 'PAUSED_RETRY',
-      recommendedRetryAfterMs: retryAfterMs ?? null,
+      recommendedRetryAfterMs: effectiveRetryAfterMs,
     };
   }
 
@@ -299,7 +323,21 @@ export function classifyGeminiQuotaError(
       userMessage: `Gemini Free Tier transient rate limit (${cleanMsg}). Checkpoint preserved for safe retry.`,
       retryable: true,
       recommendedPauseStatus: 'PAUSED_RETRY',
-      recommendedRetryAfterMs: retryAfterMs ?? null,
+      recommendedRetryAfterMs: effectiveRetryAfterMs,
+    };
+  }
+
+  if (
+    lower.includes('billing') ||
+    lower.includes('payment') ||
+    lower.includes('credit')
+  ) {
+    return {
+      kind: 'BILLING_REQUIRED',
+      userMessage: `Gemini API call blocked: billing/payment is required (${cleanMsg}). Paid API usage is strictly disabled.`,
+      retryable: false,
+      recommendedPauseStatus: 'PAUSED_QUOTA',
+      recommendedRetryAfterMs: effectiveRetryAfterMs,
     };
   }
 
