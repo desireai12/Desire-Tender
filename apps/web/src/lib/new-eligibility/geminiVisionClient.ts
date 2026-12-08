@@ -13,6 +13,7 @@
  *  6. Strict `billingSafeguards.ts` gate: live API calls remain BLOCKED while tier is UNKNOWN/PAID/BLOCKED
  */
 
+import { PDFDocument } from 'pdf-lib';
 import type {
   CriterionType,
   ClauseMateriality,
@@ -173,6 +174,74 @@ export function calculateTokenCost(
 
 export const COST_PER_PROMPT_TOKEN = 0.075 / 1_000_000;
 export const COST_PER_OUTPUT_TOKEN = 0.30 / 1_000_000;
+
+const SAFETY_OR_POLICY_FINISH_REASONS = new Set([
+  'SAFETY',
+  'RECITATION',
+  'PROHIBITED_CONTENT',
+  'BLOCKLIST',
+  'SPII',
+  'IMAGE_SAFETY',
+  'IMAGE_PROHIBITED_CONTENT',
+]);
+
+export interface EmptyCandidateClassification {
+  kind: 'SAFETY_OR_POLICY_BLOCK' | 'EMPTY_CANDIDATE_NEEDS_BISECTION' | 'EMPTY_CANDIDATE_SINGLE_PAGE';
+  finishReason: string;
+  blockReason: string | null;
+  shouldBisect: boolean;
+  userMessage: string;
+}
+
+/**
+ * Classifies an empty Gemini candidate response (`!rawJsonText`) cleanly:
+ *  - Safety / policy blocks (`promptFeedback.blockReason` or safety `finishReason`) are NOT treated as size issues.
+ *  - Multi-page batches (`pageNumbers.length > 1`) with non-safety empty candidates request safe bisection.
+ *  - Single-page batches (`pageNumbers.length <= 1`) stop cleanly without infinite retries.
+ */
+export function classifyEmptyGeminiCandidate(
+  resData: any,
+  model: string,
+  batchIndex: number,
+  pageNumbers: number[]
+): EmptyCandidateClassification {
+  const candidate = resData?.candidates?.[0];
+  const finishReason = String(candidate?.finishReason || (candidate ? 'EMPTY_TEXT' : 'NO_CANDIDATE')).toUpperCase();
+  const rawBlockReason = resData?.promptFeedback?.blockReason;
+  const blockReason = rawBlockReason ? String(rawBlockReason).toUpperCase() : null;
+  const pagesLabel = pageNumbers.length > 0 ? `Pages ${pageNumbers[0]}–${pageNumbers[pageNumbers.length - 1]}` : 'unknown pages';
+
+  if (blockReason || SAFETY_OR_POLICY_FINISH_REASONS.has(finishReason)) {
+    const reasonDetail = blockReason ? `blockReason=${blockReason}` : `finishReason=${finishReason}`;
+    return {
+      kind: 'SAFETY_OR_POLICY_BLOCK',
+      finishReason,
+      blockReason,
+      shouldBisect: false,
+      userMessage: `[${model}] Response blocked by safety/policy (${reasonDetail}) on Batch ${batchIndex + 1} (${pagesLabel}). Not a batch-size issue; stopped safely without bisection.`,
+    };
+  }
+
+  if (pageNumbers.length > 1) {
+    return {
+      kind: 'EMPTY_CANDIDATE_NEEDS_BISECTION',
+      finishReason,
+      blockReason: null,
+      shouldBisect: true,
+      userMessage: `[${model}] Empty candidate text (finishReason=${finishReason}) on multi-page Batch ${batchIndex + 1} (${pagesLabel}); bisecting into smaller page slices.`,
+    };
+  }
+
+  return {
+    kind: 'EMPTY_CANDIDATE_SINGLE_PAGE',
+    finishReason,
+    blockReason: null,
+    shouldBisect: false,
+    userMessage: `[${model}] Empty candidate text (finishReason=${finishReason}) on single-page Batch ${batchIndex + 1} (${pagesLabel}); cannot bisect further.`,
+  };
+}
+
+export const MAX_BISECTIONS_PER_INVOCATION = 4;
 
 // Strict Free-Tier single-model chain: stable Gemini 3.1 Flash-Lite with zero hidden fallback to gemini-3.8-flash or paid models.
 export const DEFAULT_MODELS_CHAIN = [DEFAULT_ELIGIBILITY_GEMINI_MODEL];
@@ -371,6 +440,8 @@ export interface GeminiVisionOptions {
   maxEstimatedTokensPerBatch?: number;
   enforceTokenBudgetBisection?: boolean;
   interBatchDelayMs?: number;
+  /** Optional per-request HTTP timeout cap (ms) to prevent a hung Gemini call from exceeding the serverless invocation budget. */
+  requestTimeoutMs?: number;
   onBatchComplete?: (batchResult: VisionBatchResult) => void;
   /**
    * Offline testing / simulation hook. When provided, HTTP calls to Gemini are NOT executed.
@@ -1090,6 +1161,14 @@ export async function extractBatchWithGeminiVision(
           }
         };
 
+        const defaultTimeoutMs = hasFallbackRemaining ? 20000 : 60000;
+        const effectiveTimeoutMs =
+          typeof options?.requestTimeoutMs === 'number' &&
+          Number.isFinite(options.requestTimeoutMs) &&
+          options.requestTimeoutMs > 0
+            ? Math.min(defaultTimeoutMs, Math.max(5000, Math.trunc(options.requestTimeoutMs)))
+            : defaultTimeoutMs;
+
         const response = await fetch(url, {
           method: 'POST',
           headers: {
@@ -1097,7 +1176,7 @@ export async function extractBatchWithGeminiVision(
             'x-goog-api-key': apiKey
           },
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(hasFallbackRemaining ? 20000 : 60000)
+          signal: AbortSignal.timeout(effectiveTimeoutMs)
         });
 
         const latencyMs = Date.now() - t0;
@@ -1183,6 +1262,14 @@ export async function extractBatchWithGeminiVision(
                 retryAfterMs,
                 jitterMs: 750
               });
+              if (
+                typeof options?.requestTimeoutMs === 'number' &&
+                Number.isFinite(options.requestTimeoutMs) &&
+                Date.now() - t0 + backoffMs >= effectiveTimeoutMs
+              ) {
+                hardQuotaOrBillingHalt = true;
+                break;
+              }
               await new Promise(r => setTimeout(r, backoffMs));
               continue;
             }
@@ -1241,8 +1328,46 @@ export async function extractBatchWithGeminiVision(
           );
         }
 
-        if (!rawJsonText) {
-          throw new Error(`Empty candidate text returned by ${model}`);
+        if (!rawJsonText || !String(rawJsonText).trim()) {
+          const emptyClass = classifyEmptyGeminiCandidate(resData, model, range.batchIndex, pageNumbers);
+          console.warn(
+            `[GEMINI_EMPTY_CANDIDATE] model=${model} batchIndex=${range.batchIndex} pages=[${pageNumbers.join(',')}] finishReason=${emptyClass.finishReason} blockReason=${emptyClass.blockReason ?? 'NONE'} kind=${emptyClass.kind}`
+          );
+          attempts.push({
+            attemptNumber: attempts.length + 1,
+            model,
+            status: emptyClass.shouldBisect ? 'MAX_TOKENS_TRUNCATED' : 'FAILED',
+            promptTokens,
+            candidatesTokens,
+            thinkingTokens,
+            totalTokens,
+            estimatedMarketValueUsd: estimatedMarketValue,
+            payableCostUsd: 0.0,
+            costUsd: estimatedMarketValue,
+            latencyMs,
+            error: emptyClass.userMessage
+          });
+          if (emptyClass.shouldBisect) {
+            return buildEmptyFailedBatch(
+              range,
+              pageNumbers,
+              model,
+              'TRUNCATED_NEEDS_BISECTION',
+              attempts,
+              emptyClass.userMessage,
+              emptyClass.finishReason
+            );
+          }
+          // Safety/policy block or single-page empty candidate: stop immediately without looping retries
+          return buildEmptyFailedBatch(
+            range,
+            pageNumbers,
+            model,
+            'FAILED',
+            attempts,
+            emptyClass.userMessage,
+            emptyClass.finishReason
+          );
         }
 
         attempts.push({
@@ -1328,6 +1453,13 @@ export async function extractBatchWithGeminiVision(
           err?.name === 'TimeoutError' ||
           err?.name === 'AbortError' ||
           /timeout|aborted/i.test(String(err?.message || ''));
+        if (isTimeoutErr && typeof options?.requestTimeoutMs === 'number' && Number.isFinite(options.requestTimeoutMs)) {
+          // Invocation-budget timeout: pause cleanly as retryable transient timeout instead of burning retries past Vercel's ceiling
+          attempts[attempts.length - 1].status = 'UNAVAILABLE';
+          lastQuotaKind = 'TRANSIENT_RATE_LIMIT';
+          lastRecommendedPauseStatus = 'PAUSED_RETRY';
+          break;
+        }
         if (isTimeoutErr && hasFallbackRemaining) {
           // Do not waste 3x retries on a hung primary model when a verified Free-tier fallback is ready
           break;
@@ -1602,7 +1734,60 @@ export interface ResumableExtractionOptions extends GeminiVisionOptions {
    */
   overrideBatchPlan?: PdfTriageReport['adaptiveBatches'];
   maxBatchesPerInvocation?: number;
+  /** Optional wall-clock budget (ms) per serverless invocation to stop cleanly before platform timeout. */
+  maxInvocationDurationMs?: number;
+  /** Optional request start timestamp (epoch ms) so the wall-clock budget includes download, PDF validation, and triage. */
+  invocationStartedAtMs?: number;
+  /** Minimum remaining budget (ms) required before starting another batch (reserves headroom for slow Gemini calls + checkpoint save). */
+  minRemainingBudgetForNextBatchMs?: number;
+  /** Optional already-loaded pdf-lib PDFDocument to avoid redundant full-PDF parsing per batch. */
+  preloadedPdfDoc?: PDFDocument;
   progressTracker?: ProcessingProgressTracker;
+}
+
+/**
+ * Slices exact 1-indexed original pages from an already-loaded `pdf-lib` PDFDocument
+ * without re-parsing the full PDF buffer on every batch.
+ */
+async function slicePdfPagesFromLoadedDoc(
+  srcDoc: PDFDocument,
+  pageNumbers: number[]
+): Promise<{
+  slicedBuffer: Buffer;
+  originalPageNumbers: number[];
+  sliceIndexToOriginalPage: Record<number, number>;
+  sourceTotalPages: number;
+}> {
+  const sourceTotalPages = srcDoc.getPageCount();
+  const uniqueValidPages = Array.from(
+    new Set(pageNumbers.map(n => Math.trunc(Number(n))))
+  )
+    .filter(n => n >= 1 && n <= sourceTotalPages)
+    .sort((a, b) => a - b);
+
+  if (uniqueValidPages.length === 0) {
+    throw new Error(
+      `[PDF_TRIAGE] No valid 1-indexed page numbers within [1, ${sourceTotalPages}] provided`
+    );
+  }
+
+  const outDoc = await PDFDocument.create();
+  const zeroBasedIndices = uniqueValidPages.map(p => p - 1);
+  const copiedPages = await outDoc.copyPages(srcDoc, zeroBasedIndices);
+
+  const sliceIndexToOriginalPage: Record<number, number> = {};
+  copiedPages.forEach((page, idx) => {
+    outDoc.addPage(page);
+    sliceIndexToOriginalPage[idx + 1] = uniqueValidPages[idx];
+  });
+
+  const savedBytes = await outDoc.save();
+  return {
+    slicedBuffer: Buffer.from(savedBytes),
+    originalPageNumbers: uniqueValidPages,
+    sliceIndexToOriginalPage,
+    sourceTotalPages
+  };
 }
 
 export interface ResumableExtractionResult {
@@ -1645,23 +1830,62 @@ export async function extractResumableMultiBatchDocument(
       batches: options?.overrideBatchPlan || triage.adaptiveBatches
     });
 
-  await store.save(state);
+  if (!existing) {
+    await store.save(state);
+  }
   const tracker = options?.progressTracker;
   tracker?.setDocumentTotals(triage.totalPages, state.batches.length);
   tracker?.hydrateFromCheckpoint(state);
 
   const executedBatches: VisionBatchResult[] = [];
   const maxBatches = options?.maxBatchesPerInvocation ?? Number.POSITIVE_INFINITY;
+  const maxInvocationDurationMs = options?.maxInvocationDurationMs ?? Number.POSITIVE_INFINITY;
+  const invocationStartedAt =
+    typeof options?.invocationStartedAtMs === 'number' && Number.isFinite(options.invocationStartedAtMs)
+      ? options.invocationStartedAtMs
+      : Date.now();
+  const minNextBatchHeadroomMs =
+    typeof options?.minRemainingBudgetForNextBatchMs === 'number' &&
+    Number.isFinite(options.minRemainingBudgetForNextBatchMs) &&
+    options.minRemainingBudgetForNextBatchMs >= 0
+      ? options.minRemainingBudgetForNextBatchMs
+      : 0;
   const interBatchDelayMs =
     options?.interBatchDelayMs ?? (options?.customBatchExecutor ? 0 : INTER_BATCH_DELAY_MS_DEFAULT);
   const completedPagesSet = new Set<number>(
     state.batches.filter(b => b.status === 'COMPLETED').flatMap(b => b.pageNumbers)
   );
+  let loadedSrcPdfDoc: PDFDocument | null = null;
+  if (options?.preloadedPdfDoc !== undefined) {
+    const candidateDoc = options.preloadedPdfDoc;
+    if (
+      !candidateDoc ||
+      typeof candidateDoc.getPageCount !== 'function' ||
+      typeof candidateDoc.copyPages !== 'function'
+    ) {
+      throw new Error(
+        '[PDF_PRELOAD_INVALID] Preloaded PDFDocument is malformed or missing required pdf-lib methods.'
+      );
+    }
+    const preloadedCount = candidateDoc.getPageCount();
+    if (preloadedCount !== triage.totalPages) {
+      throw new Error(
+        `[PDF_PRELOAD_MISMATCH] Preloaded PDFDocument page count (${preloadedCount}) does not match expected document totalPages (${triage.totalPages}).`
+      );
+    }
+    loadedSrcPdfDoc = candidateDoc;
+  }
   let processedInThisRun = 0;
   let bisectedBatchesCount = 0;
   let haltedByRateOrBilling = false;
 
   while (processedInThisRun < maxBatches && !haltedByRateOrBilling) {
+    if (processedInThisRun > 0 && Number.isFinite(maxInvocationDurationMs)) {
+      const remainingBudgetMs = maxInvocationDurationMs - (Date.now() - invocationStartedAt);
+      if (remainingBudgetMs <= minNextBatchHeadroomMs) {
+        break;
+      }
+    }
     const remaining = getResumableBatches(state);
     if (remaining.length === 0) break;
 
@@ -1688,7 +1912,10 @@ export async function extractResumableMultiBatchDocument(
     }
 
     tracker?.startBatch(batchSpec.batchIndex, batchSpec.pageNumbers);
-    const sliceRes = await slicePdfPagesPureJs(pdfBuffer, batchSpec.pageNumbers);
+    if (!loadedSrcPdfDoc) {
+      loadedSrcPdfDoc = await PDFDocument.load(pdfBuffer, { ignoreEncryption: true });
+    }
+    const sliceRes = await slicePdfPagesFromLoadedDoc(loadedSrcPdfDoc, batchSpec.pageNumbers);
     const shouldEnforceTokenBudget =
       options?.enforceTokenBudgetBisection ?? (!options?.customBatchExecutor || options?.maxEstimatedTokensPerBatch !== undefined);
     if (shouldEnforceTokenBudget && batchSpec.pageNumbers.length > 1) {
@@ -1721,24 +1948,46 @@ export async function extractResumableMultiBatchDocument(
       overlapPages: batchSpec.overlapPages
     };
 
-    const batchResult = await extractBatchWithGeminiVision(sliceRes.slicedBuffer, range, options);
+    const batchCallStartedAt = Date.now();
+    const batchCallOptions: ResumableExtractionOptions | undefined =
+      Number.isFinite(maxInvocationDurationMs) && options?.requestTimeoutMs === undefined
+        ? {
+            ...options,
+            requestTimeoutMs: Math.max(
+              5000,
+              maxInvocationDurationMs - (batchCallStartedAt - invocationStartedAt)
+            )
+          }
+        : options;
+    const batchResult = await extractBatchWithGeminiVision(sliceRes.slicedBuffer, range, batchCallOptions);
     executedBatches.push(batchResult);
     processedInThisRun++;
 
     if (batchResult.status === 'TRUNCATED_NEEDS_BISECTION') {
-      if (batchSpec.pageNumbers.length > 1) {
+      if (batchSpec.pageNumbers.length > 1 && bisectedBatchesCount < MAX_BISECTIONS_PER_INVOCATION) {
         state = bisectBatchInCheckpoint(state, batchSpec.batchIndex);
         bisectedBatchesCount++;
         tracker?.setTotalBatches(state.batches.length);
         tracker?.recordBatchRetry(
           batchSpec.batchIndex,
           batchSpec.pageNumbers,
-          'MAX_TOKENS output truncation; bisecting batch for complete extraction'
+          batchResult.errorMessage || 'Output truncation / empty candidate; bisecting batch into smaller slices'
         );
         await store.save(state);
         continue;
+      } else if (batchSpec.pageNumbers.length > 1) {
+        // Per-invocation bisection limit reached on a still-splittable multi-page batch:
+        // defer durably as RETRY_PENDING (NOT a genuine FAILED extraction) so the next invocation
+        // continues bisecting cleanly without false failed_batches or reprocessing completed children.
+        const deferMsg = `Batch [p.${batchSpec.startPage}-${batchSpec.endPage}] reached per-invocation bisection limit (${MAX_BISECTIONS_PER_INVOCATION}); deferred as RETRY_PENDING for next invocation.`;
+        state = recordBatchTransientPause(state, batchSpec.batchIndex, deferMsg);
+        tracker?.recordBatchFailure(batchSpec.batchIndex, batchSpec.pageNumbers, deferMsg, 'PAUSED');
+        await store.save(state);
+        break;
       } else {
-        const errMsg = `Single-page batch [p.${batchSpec.startPage}] hit MAX_TOKENS limit and cannot be bisected further.`;
+        const errMsg =
+          batchResult.errorMessage ||
+          `Single-page batch [p.${batchSpec.startPage}] failed and cannot be bisected further.`;
         state = recordBatchFailure(
           state,
           batchSpec.batchIndex,
@@ -1800,8 +2049,25 @@ export async function extractResumableMultiBatchDocument(
       options.onBatchComplete(batchResult);
     }
 
-    if (interBatchDelayMs > 0 && getResumableBatches(state).length > 0) {
-      await new Promise(r => setTimeout(r, interBatchDelayMs));
+    // Elapsed-time-aware RPM pacing: never sleep unnecessarily when Gemini API latency already
+    // satisfied the target interval, and never sleep if insufficient invocation budget remains.
+    const elapsedSinceInvocationStart = Date.now() - invocationStartedAt;
+    const remainingBudgetAfterBatchMs = Number.isFinite(maxInvocationDurationMs)
+      ? maxInvocationDurationMs - elapsedSinceInvocationStart
+      : Number.POSITIVE_INFINITY;
+    const hasMoreInInvocation =
+      processedInThisRun < maxBatches &&
+      remainingBudgetAfterBatchMs > minNextBatchHeadroomMs &&
+      getResumableBatches(state).length > 0;
+    if (interBatchDelayMs > 0 && hasMoreInInvocation) {
+      const elapsedSinceBatchStart = Date.now() - batchCallStartedAt;
+      const remainingPacingMs = Math.max(0, interBatchDelayMs - elapsedSinceBatchStart);
+      if (
+        remainingPacingMs > 0 &&
+        remainingBudgetAfterBatchMs - remainingPacingMs > minNextBatchHeadroomMs
+      ) {
+        await new Promise(r => setTimeout(r, remainingPacingMs));
+      }
     }
   }
 

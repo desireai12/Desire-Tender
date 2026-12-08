@@ -769,7 +769,8 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
           storagePath = updatedJob.storage_path;
           directFormData = null;
 
-          if (pausedPayload.status === 'PAUSED_CONTINUE') {
+          const hasUnresolvedFailedBatches = Number(pausedPayload.failed_batches || 0) > 0;
+          if (pausedPayload.status === 'PAUSED_CONTINUE' && !hasUnresolvedFailedBatches) {
             continue; // Seamless auto-continuation across serverless timeout boundary
           }
           // Quota or retry pause — stop auto-looping and let user resume safely

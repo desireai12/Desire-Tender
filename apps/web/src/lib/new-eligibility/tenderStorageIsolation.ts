@@ -562,3 +562,27 @@ export function shouldDeleteUploadedStorageObject(input: StorageCleanupDecisionI
   if (input.retentionPolicy.trim().toLowerCase() === 'keep') return false;
   return input.analysisCompletedSuccessfully === true;
 }
+
+export interface ResumablePauseStatusInput {
+  isHardQuotaOrBilling: boolean;
+  isTransientRetryable: boolean;
+  failedBatchesCount: number;
+  pendingBatchesCount: number;
+}
+
+/**
+ * Resolves the checkpoint/stream pause status cleanly (Phase D4.4.30):
+ *  - Hard daily quota or billing block -> PAUSED_QUOTA
+ *  - Transient rate-limit / overload -> PAUSED_RETRY
+ *  - Any unresolved failed batch (`failedBatchesCount > 0`) -> PAUSED_RETRY (NEVER PAUSED_CONTINUE)
+ *  - Remaining pending batches with 0 failed batches -> PAUSED_CONTINUE
+ */
+export function resolveResumablePauseStatus(
+  input: ResumablePauseStatusInput
+): DurableJobCheckpointEnvelope['status'] {
+  if (input.isHardQuotaOrBilling) return 'PAUSED_QUOTA';
+  if (input.isTransientRetryable) return 'PAUSED_RETRY';
+  if (input.failedBatchesCount > 0) return 'PAUSED_RETRY';
+  if (input.pendingBatchesCount > 0) return 'PAUSED_CONTINUE';
+  return 'PAUSED_RETRY';
+}

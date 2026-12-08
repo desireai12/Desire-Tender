@@ -23,6 +23,7 @@ import {
   SupabaseStorageCheckpointStore,
   validateScopedStoragePath,
   shouldDeleteUploadedStorageObject,
+  resolveResumablePauseStatus,
   MAX_TENDER_PDF_BYTES_D4,
   MAX_TENDER_PDF_PAGES_D4,
   type DurableJobCheckpointEnvelope,
@@ -3475,6 +3476,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
 
     // ═══ TENDER ANALYZE ═══════════════════════════════════════════════════════
     if ((subPath === 'tender/analyze' || subPath === 'tender/analyze-full') && method === 'POST') {
+      const requestStartedAt = Date.now();
       const filename = formFilename || body.filename || 'uploaded_document.pdf';
       const titleInput = formTenderTitle || body.tender_title || '';
       const explicitJvPartnerId = String(formJvPartnerId || body.jv_partner_id || '').trim();
@@ -3589,9 +3591,12 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
         await cleanupUploadedStorageFile(true);
         return buildErrorResponse('FILE_UPLOAD_FAILED', 'Uploaded PDF appears truncated or corrupted (missing %%EOF marker).', undefined, 400);
       }
+      let preloadedPdfDoc: PDFDocument | undefined;
+      let actualPageCount = 0;
       try {
         const parsedPdf = await PDFDocument.load(formFileBuffer, { ignoreEncryption: true });
-        const actualPageCount = parsedPdf.getPageCount();
+        preloadedPdfDoc = parsedPdf;
+        actualPageCount = parsedPdf.getPageCount();
         if (actualPageCount <= 0) {
           await cleanupUploadedStorageFile(true);
           return buildErrorResponse('FILE_UPLOAD_FAILED', 'Uploaded PDF contains 0 pages.', undefined, 400);
@@ -3666,12 +3671,68 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
             )
             : undefined;
         const configuredMaxBatches = Number(process.env.VISION_MAX_BATCHES_PER_INVOCATION);
-        // Default 2 batches/invocation (~25-30s incl. 4.5s Free-Tier pacing) stays safely inside Vercel Hobby (60s) & Pro (300s)
+        // Process up to 5 batches/invocation bounded by a 42s wall-clock guard (safely inside Vercel Hobby 60s)
         const maxBatchesPerInvocation = durableCheckpointStore
           ? Number.isFinite(configuredMaxBatches) && configuredMaxBatches > 0
             ? configuredMaxBatches
-            : 2
+            : 5
           : undefined;
+        const maxInvocationDurationMs = durableCheckpointStore ? 42_000 : undefined;
+        // Reserve 15s headroom inside the 42s wall-clock budget (measured from request start) so no new batch
+        // begins when insufficient time remains for a slow Gemini call, checkpoint save, and response flush.
+        const minRemainingBudgetForNextBatchMs = durableCheckpointStore ? 15_000 : undefined;
+
+        // On intermediate resume invocations where Stage 6 cannot run yet, build lightweight
+        // precomputedTriage from the saved checkpoint to avoid redundant full-PDF unpdf text extraction.
+        // Guard: require exact document SHA-256 + page-count match AND strictly more uncovered incomplete
+        // batches than maxBatchesPerInvocation (excluding checkpoint-reused overlap batches) so this
+        // invocation can never reach Stage 6 with empty triage.pages.
+        const cpStateForTriage = preloadedCheckpointEnvelope?.checkpointState;
+        const actualDocumentSha256 =
+          cpStateForTriage && formFileBuffer
+            ? crypto.createHash('sha256').update(formFileBuffer).digest('hex')
+            : '';
+        const completedPagesInCp = new Set<number>(
+          cpStateForTriage
+            ? cpStateForTriage.batches.filter((b) => b.status === 'COMPLETED').flatMap((b) => b.pageNumbers)
+            : []
+        );
+        const remainingUncoveredBatches = cpStateForTriage
+          ? cpStateForTriage.batches.filter(
+              (b) =>
+                b.status !== 'COMPLETED' &&
+                !(b.pageNumbers.length > 0 && b.pageNumbers.every((p) => completedPagesInCp.has(p)))
+            ).length
+          : 0;
+        const intermediatePrecomputedTriage =
+          cpStateForTriage &&
+          cpStateForTriage.totalPages > 0 &&
+          cpStateForTriage.totalPages === actualPageCount &&
+          cpStateForTriage.documentSha256 === actualDocumentSha256 &&
+          cpStateForTriage.batches.length > 0 &&
+          typeof maxBatchesPerInvocation === 'number' &&
+          remainingUncoveredBatches > maxBatchesPerInvocation
+            ? {
+                totalPages: cpStateForTriage.totalPages,
+                documentSha256: cpStateForTriage.documentSha256,
+                pages: [],
+                pageTextMap: {},
+                skippedPagesCount: 0 as const,
+                scannedPageNumbers: cpStateForTriage.ocrFallbackPages || [],
+                criticalPageNumbers: [],
+                uncertainPageNumbers: [],
+                standardPageNumbers: [],
+                adaptiveBatches: cpStateForTriage.batches.map((b) => ({
+                  batchIndex: b.batchIndex,
+                  pageNumbers: b.pageNumbers,
+                  startPage: b.startPage,
+                  endPage: b.endPage,
+                  overlapPages: b.overlapPages || [],
+                  priority: b.priority,
+                  batchReason: 'Resumed from durable checkpoint',
+                })),
+              }
+            : undefined;
 
         if (wantsNdjsonStream) {
           const encoder = new TextEncoder();
@@ -3702,6 +3763,11 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                   jvPartnerId: visionPartnerId,
                   checkpointStore: durableCheckpointStore,
                   maxBatchesPerInvocation,
+                  maxInvocationDurationMs,
+                  invocationStartedAtMs: requestStartedAt,
+                  minRemainingBudgetForNextBatchMs,
+                  preloadedPdfDoc,
+                  precomputedTriage: intermediatePrecomputedTriage,
                   onProgress: (progress) => sendLine({ type: 'progress', progress }),
                 });
 
@@ -3749,13 +3815,23 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                         qKind === 'TPM_RATE_LIMIT' ||
                         qKind === 'TRANSIENT_RATE_LIMIT');
 
-                    const pauseStatus: DurableJobCheckpointEnvelope['status'] = isHardQuotaOrBilling
-                      ? 'PAUSED_QUOTA'
-                      : isTransientRetryable
-                        ? 'PAUSED_RETRY'
-                        : safePendingBatches > 0
-                          ? 'PAUSED_CONTINUE'
-                          : 'PAUSED_RETRY';
+                    const pauseStatus: DurableJobCheckpointEnvelope['status'] = resolveResumablePauseStatus({
+                      isHardQuotaOrBilling,
+                      isTransientRetryable,
+                      failedBatchesCount: safeFailedBatches,
+                      pendingBatchesCount: safePendingBatches,
+                    });
+
+                    const failedBatchDetails = (checkpointState.batches || [])
+                      .filter((b) => b.status === 'FAILED')
+                      .map((b) => ({
+                        batch_index: b.batchIndex,
+                        batch_number: b.batchIndex + 1,
+                        pages: b.pageNumbers,
+                        last_error: (b.lastError || 'Batch failed during Vision extraction')
+                          .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_API_KEY]')
+                          .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]'),
+                      }));
 
                     const quotaState: DurableJobCheckpointEnvelope['quotaState'] = isHardQuotaOrBilling
                       ? failedOrPausedBatch?.status === 'BILLING_ERROR' || qKind === 'BILLING_REQUIRED'
@@ -3771,13 +3847,17 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                         ? Math.ceil(failedOrPausedBatch.recommendedRetryAfterMs / 1000)
                         : null;
 
+                    const firstFailedSummary = failedBatchDetails[0]
+                      ? ` Batch ${failedBatchDetails[0].batch_number} (Pages ${failedBatchDetails[0].pages[0]}–${failedBatchDetails[0].pages[failedBatchDetails[0].pages.length - 1]}): ${failedBatchDetails[0].last_error}`
+                      : '';
+
                     const pauseReason = failedOrPausedBatch
                       ? (failedOrPausedBatch.errorMessage || 'Gemini Vision temporarily unavailable. Checkpoint saved for safe retry.')
                         .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_API_KEY]')
                         .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]')
                       : pauseStatus === 'PAUSED_CONTINUE'
                         ? `Processed ${safeCompletedBatches}/${safeTotalBatches} batches safely. Continuing next batch slice automatically...`
-                        : `Processed ${safeCompletedBatches}/${safeTotalBatches} batches (${safeFailedBatches} batch(es) require retry). Progress saved.`;
+                        : `Processed ${safeCompletedBatches}/${safeTotalBatches} batches (${safeFailedBatches} batch(es) require retry).${firstFailedSummary} Progress saved.`;
 
                     await durableCheckpointStore.saveEnvelopeStatus(
                       checkpointState,
@@ -3803,6 +3883,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                         total_batches: safeTotalBatches,
                         pending_batches: safePendingBatches,
                         failed_batches: safeFailedBatches,
+                        failed_batch_details: failedBatchDetails,
                         processing_progress: pipelineRes.processingProgress,
                       },
                     });
