@@ -215,7 +215,9 @@ export async function runVisionEligibilityPipeline(
 
   // 1. Stage 2: PDF validation and page counting (Pure-JS Page Triage)
   tracker.startStage('PDF_VALIDATION_AND_COUNTING', 'Validating PDF structure and counting pages');
-  const triage = options.precomputedTriage ?? (await triagePdfPages(pdfBuffer));
+  const triage =
+    options.precomputedTriage ??
+    (await triagePdfPages(pdfBuffer, { preloadedPdfDoc: options.preloadedPdfDoc }));
   tracker.setDocumentTotals(triage.totalPages, (options.overrideBatchPlan || triage.adaptiveBatches).length);
   tracker.completeStage(
     'PDF_VALIDATION_AND_COUNTING',

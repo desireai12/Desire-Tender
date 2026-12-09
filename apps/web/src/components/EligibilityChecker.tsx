@@ -759,8 +759,8 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
             status: pausedPayload.status,
             pause_reason: pausedPayload.pause_reason,
             quota_state: pausedPayload.quota_state,
-            total_pages: pausedPayload.total_pages,
-            pages_processed: pausedPayload.pages_processed,
+            total_pages: pausedPayload.pages_total ?? pausedPayload.total_pages,
+            pages_processed: pausedPayload.pages_extracted_successfully ?? pausedPayload.pages_processed,
             completed_batches: pausedPayload.completed_batches,
             total_batches: pausedPayload.total_batches,
           };
@@ -769,7 +769,11 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
           storagePath = updatedJob.storage_path;
           directFormData = null;
 
-          const hasUnresolvedFailedBatches = Number(pausedPayload.failed_batches || 0) > 0;
+          const blockingFailedBatches =
+            typeof pausedPayload.blocking_failed_batches === 'number'
+              ? pausedPayload.blocking_failed_batches
+              : Number(pausedPayload.failed_batches || 0);
+          const hasUnresolvedFailedBatches = blockingFailedBatches > 0;
           if (pausedPayload.status === 'PAUSED_CONTINUE' && !hasUnresolvedFailedBatches) {
             continue; // Seamless auto-continuation across serverless timeout boundary
           }

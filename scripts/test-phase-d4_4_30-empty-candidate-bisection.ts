@@ -27,10 +27,18 @@ import {
 import {
   slicePdfPagesPureJs,
   triagePdfPages,
+  createFastDeterministicBatchPlan,
 } from '../apps/web/src/lib/new-eligibility/pdfPageTriage';
 import {
   InMemoryCheckpointStore,
 } from '../apps/web/src/lib/new-eligibility/extractionCheckpoint';
+import {
+  ProcessingProgressTracker,
+} from '../apps/web/src/lib/new-eligibility/processingProgressTracker';
+import {
+  isExtractionCoverageComplete,
+  runVisionEligibilityPipeline,
+} from '../apps/web/src/lib/new-eligibility/visionEligibilityPipeline';
 import {
   resolveResumablePauseStatus,
 } from '../apps/web/src/lib/new-eligibility/tenderStorageIsolation';
@@ -118,8 +126,11 @@ async function main() {
   const safetyBlock2 = classifyEmptyGeminiCandidate({ candidates: [{ finishReason: 'PROHIBITED_CONTENT', content: { parts: [] } }] }, 'gemini-3.1-flash-lite', 102, [307, 308, 309, 310]);
   check('finishReason=PROHIBITED_CONTENT is classified as SAFETY_OR_POLICY_BLOCK (shouldBisect=false)', safetyBlock2.kind === 'SAFETY_OR_POLICY_BLOCK' && !safetyBlock2.shouldBisect);
 
-  const safetyBlock3 = classifyEmptyGeminiCandidate({ candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }] }, 'gemini-3.1-flash-lite', 102, [307, 308, 309, 310]);
-  check('finishReason=RECITATION is classified as SAFETY_OR_POLICY_BLOCK (shouldBisect=false)', safetyBlock3.kind === 'SAFETY_OR_POLICY_BLOCK' && !safetyBlock3.shouldBisect);
+  const recitationMulti = classifyEmptyGeminiCandidate({ candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }] }, 'gemini-3.1-flash-lite', 102, [307, 308, 309, 310]);
+  check('finishReason=RECITATION on multi-page batch has distinct RECITATION_NEEDS_BISECTION classification (shouldBisect=true, isRecitation=true)', recitationMulti.kind === 'RECITATION_NEEDS_BISECTION' && recitationMulti.shouldBisect && recitationMulti.isRecitation);
+
+  const recitationSingle = classifyEmptyGeminiCandidate({ candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }] }, 'gemini-3.1-flash-lite', 102, [309]);
+  check('finishReason=RECITATION on single-page batch has distinct RECITATION_SINGLE_PAGE classification (shouldBisect=false, isRecitation=true)', recitationSingle.kind === 'RECITATION_SINGLE_PAGE' && !recitationSingle.shouldBisect && recitationSingle.isRecitation);
 
   const multiEmpty = classifyEmptyGeminiCandidate({ candidates: [{ finishReason: 'STOP', content: { parts: [] } }] }, 'gemini-3.1-flash-lite', 102, [307, 308, 309, 310]);
   check('Multi-page empty candidate (4 pages, non-safety) triggers EMPTY_CANDIDATE_NEEDS_BISECTION (shouldBisect=true)', multiEmpty.kind === 'EMPTY_CANDIDATE_NEEDS_BISECTION' && multiEmpty.shouldBisect);
@@ -421,8 +432,9 @@ async function main() {
     'utf8'
   );
   check(
-    'EligibilityChecker.tsx blocks auto-continuation loop when failed_batches > 0',
-    checkerSrc.includes('Number(pausedPayload.failed_batches || 0) > 0') &&
+    'EligibilityChecker.tsx blocks auto-continuation loop when blocking failed_batches > 0',
+    checkerSrc.includes('Number(pausedPayload.failed_batches || 0)') &&
+      checkerSrc.includes('blockingFailedBatches > 0') &&
       checkerSrc.includes("pausedPayload.status === 'PAUSED_CONTINUE' && !hasUnresolvedFailedBatches")
   );
 
@@ -701,15 +713,446 @@ async function main() {
       preloadedPdfDoc: preloadedDoc30,
       checkpointStore: new InMemoryCheckpointStore(),
       maxBatchesPerInvocation: 2,
-      interBatchDelayMs: 140,
+      interBatchDelayMs: 400,
       maxRetries: 0,
     });
-    const rpmTotalMs = Date.now() - rpmStart;
+    const rpmEnd = Date.now();
     const startToStartDeltaMs = rpmTimestamps.length === 2 ? rpmTimestamps[1] - rpmTimestamps[0] : 0;
+    const trailingAfterBatch2StartMs = rpmTimestamps.length === 2 ? rpmEnd - rpmTimestamps[1] : 9999;
     check(
-      'D4.4.34 RPM pacing: enforces start-to-start interBatchDelayMs (140ms) between Batch 1 & 2 and skips trailing sleep after final batch',
-      rpmTimestamps.length === 2 && startToStartDeltaMs >= 130 && rpmTotalMs < 320,
-      `startToStart=${startToStartDeltaMs}ms, total=${rpmTotalMs}ms`
+      'D4.4.34 RPM pacing: enforces start-to-start interBatchDelayMs (400ms) between Batch 1 & 2 and skips trailing sleep after final batch',
+      rpmTimestamps.length === 2 && startToStartDeltaMs >= 380 && trailingAfterBatch2StartMs < 350,
+      `startToStart=${startToStartDeltaMs}ms, trailingAfterBatch2Start=${trailingAfterBatch2StartMs}ms`
+    );
+
+    // ── Phase D4.4.39 — RECITATION Recovery, Deferred Batches & Page Accounting ──
+    console.log('\n7. Phase D4.4.39 — RECITATION Recovery, Deferred Batch Processing & Accurate Page Accounting');
+    const pdf8Rec = await buildPagesPdf(8);
+    const recPlan8 = [
+      { batchIndex: 0, pageNumbers: [1, 2, 3, 4], startPage: 1, endPage: 4, overlapPages: [], priority: 'CRITICAL' as const, batchReason: 'Batch 103 equivalent' },
+      { batchIndex: 1, pageNumbers: [5, 6], startPage: 5, endPage: 6, overlapPages: [], priority: 'STANDARD' as const, batchReason: 'Independent Batch 104' },
+      { batchIndex: 2, pageNumbers: [7, 8], startPage: 7, endPage: 8, overlapPages: [], priority: 'STANDARD' as const, batchReason: 'Independent Batch 105' },
+    ];
+
+    // (A) Multi-page RECITATION bisects [1,2,3,4] -> [1,2] PASS, [3,4] RECITATION -> [3] PASS via paraphrased prompt, [4] PASS via local PDF text fallback
+    const recStoreA = new InMemoryCheckpointStore();
+    const recPromptsForP3: string[] = [];
+    const recSlicesA: string[] = [];
+    globalThis.fetch = (async (_url: string, init: any) => {
+      const body = JSON.parse(init.body);
+      const promptText: string = body?.contents?.[0]?.parts?.[1]?.text || '';
+      const m = promptText.match(/\[(\d+(?:,\s*\d+)*)\]/);
+      const pages = m ? m[1].split(',').map((x) => Number(x.trim())) : [];
+      const key = pages.join(',');
+      const isParaphrased = promptText.includes('RECITATION-SAFE MODE');
+      recSlicesA.push(`${key}${isParaphrased ? ':PARAPHRASED' : ':STD'}`);
+      if (key === '3') recPromptsForP3.push(promptText);
+      // Multi-page batches containing page 3 or 4 hit RECITATION
+      if ((key === '1,2,3,4' || key === '3,4') && !isParaphrased) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }], usageMetadata: {} }),
+        };
+      }
+      // Single page 3: fails standard prompt with RECITATION, succeeds on paraphrased prompt!
+      if (key === '3' && !isParaphrased) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }], usageMetadata: {} }),
+        };
+      }
+      // Single page 4: fails BOTH standard AND paraphrased prompts with RECITATION -> triggers local PDF text fallback!
+      if (key === '4') {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }], usageMetadata: {} }),
+        };
+      }
+      return makeOkResponse(pages);
+    }) as any;
+
+    const recRunA = await extractResumableMultiBatchDocument(pdf8Rec, {
+      apiKey: 'AIzaSy_MOCK_KEY',
+      developerApiProjectTier: 'FREE',
+      filename: 'recitation_8p.pdf',
+      overrideBatchPlan: recPlan8,
+      checkpointStore: recStoreA,
+      maxBatchesPerInvocation: 10,
+      interBatchDelayMs: 0,
+      maxRetries: 0,
+      customLocalTextExtractor: async (_buf, pg) =>
+        pg === 4
+          ? 'Clause 4.2: Minimum average annual turnover required is Rs. 25 Crore over the last 5 financial years.'
+          : null,
+    });
+    const p3Batch = recRunA.checkpointState.batches.find((b) => b.pageNumbers.length === 1 && b.pageNumbers[0] === 3);
+    const p4Batch = recRunA.checkpointState.batches.find((b) => b.pageNumbers.length === 1 && b.pageNumbers[0] === 4);
+    check(
+      'D4.4.39 RECITATION recovery: multi-page bisects, page 3 recovers via paraphrased prompt (distinct from original), page 4 recovers via local PDF text fallback, all 8/8 pages complete',
+      recRunA.coverage.isComplete === true &&
+        recRunA.coverage.pagesExtractedSuccessfully === 8 &&
+        recRunA.coverage.pagesFailed === 0 &&
+        recRunA.coverage.pagesUnresolved === 0 &&
+        recPromptsForP3.length === 2 &&
+        recPromptsForP3[0] !== recPromptsForP3[1] &&
+        p3Batch?.extractionMethod === 'GEMINI_VISION_PARAPHRASED' &&
+        p4Batch?.extractionMethod === 'LOCAL_PDF_TEXT' &&
+        recRunA.checkpointState.extractedClauses.some((c: any) => c.source_page === 4 && String(c.summary || '').includes('Local PDF text recovery')),
+      `slices=[${recSlicesA.join(' -> ')}], p3Method=${p3Batch?.extractionMethod}, p4Method=${p4Batch?.extractionMethod}`
+    );
+
+    // (B) Unrecoverable single-page RECITATION (scanned/empty local text) -> DEFERRED_FAILED so Batches 104 & 105 continue,
+    //     failed page NEVER counts as extracted, evaluation remains strictly blocked, and explicit retry recovers it without reprocessing completed batches!
+    const recStoreB = new InMemoryCheckpointStore();
+    let allowP4Recovery = false;
+    const calledSlicesB: string[] = [];
+    globalThis.fetch = (async (_url: string, init: any) => {
+      const body = JSON.parse(init.body);
+      const promptText: string = body?.contents?.[0]?.parts?.[1]?.text || '';
+      const m = promptText.match(/\[(\d+(?:,\s*\d+)*)\]/);
+      const pages = m ? m[1].split(',').map((x) => Number(x.trim())) : [];
+      const key = pages.join(',');
+      const isParaphrased = promptText.includes('RECITATION-SAFE MODE');
+      calledSlicesB.push(`${key}${isParaphrased ? ':P' : ''}`);
+      if (!allowP4Recovery && (key === '1,2,3,4' || key === '3,4' || key === '4')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          json: async () => ({ candidates: [{ finishReason: 'RECITATION', content: { parts: [] } }], usageMetadata: {} }),
+        };
+      }
+      return makeOkResponse(pages);
+    }) as any;
+
+    const recRunB1 = await extractResumableMultiBatchDocument(pdf8Rec, {
+      apiKey: 'AIzaSy_MOCK_KEY',
+      developerApiProjectTier: 'FREE',
+      filename: 'recitation_defer_8p.pdf',
+      overrideBatchPlan: recPlan8,
+      checkpointStore: recStoreB,
+      maxBatchesPerInvocation: 10,
+      interBatchDelayMs: 0,
+      maxRetries: 0,
+      customLocalTextExtractor: async () => '', // scanned/empty local text -> must NOT fabricate!
+    });
+
+    const trackerB1 = new ProcessingProgressTracker('recitation_defer_8p.pdf');
+    trackerB1.hydrateFromCheckpoint(recRunB1.checkpointState);
+    const snapB1 = trackerB1.getSnapshot();
+
+    check(
+      'D4.4.39 Deferred failure + page accounting: unrecoverable page 4 is DEFERRED_FAILED while independent batches [5,6] & [7,8] complete; failed page NEVER counts as extracted (7/8, NOT 8/8); evaluation stays blocked',
+      recRunB1.coverage.isComplete === false &&
+        !isExtractionCoverageComplete(recRunB1.coverage, 8) &&
+        recRunB1.coverage.pagesExtractedSuccessfully === 7 &&
+        recRunB1.coverage.terminalPagesCount === 7 &&
+        recRunB1.coverage.pagesFailed === 1 &&
+        recRunB1.coverage.pagesPending === 0 &&
+        recRunB1.coverage.pagesUnresolved === 1 &&
+        recRunB1.coverage.pagesTotal === 8 &&
+        (recRunB1.coverage.deferredFailedBatches?.length || 0) === 1 &&
+        (recRunB1.coverage.blockingFailedBatches?.length || 0) === 0 &&
+        snapB1.pagesProcessed === 7 &&
+        snapB1.pagesExtractedSuccessfully === 7 &&
+        snapB1.pagesFailed === 1 &&
+        snapB1.pagesUnresolved === 1,
+      `extracted=${recRunB1.coverage.pagesExtractedSuccessfully}/8, failed=${recRunB1.coverage.pagesFailed}, deferred=${recRunB1.coverage.deferredFailedBatches?.length}, snapProcessed=${snapB1.pagesProcessed}`
+    );
+
+    // Pause status check: deferred failure with remaining pending batches -> PAUSED_CONTINUE; with 0 pending -> PAUSED_RETRY (no loop!)
+    check(
+      'D4.4.39 Pause status with deferred failure: PAUSED_CONTINUE while independent pending batches remain, PAUSED_RETRY once only deferred batch remains',
+      resolveResumablePauseStatus({
+        isHardQuotaOrBilling: false,
+        isTransientRetryable: false,
+        failedBatchesCount: 0,
+        deferredFailedBatchesCount: 1,
+        pendingBatchesCount: 126,
+      }) === 'PAUSED_CONTINUE' &&
+        resolveResumablePauseStatus({
+          isHardQuotaOrBilling: false,
+          isTransientRetryable: false,
+          failedBatchesCount: 0,
+          deferredFailedBatchesCount: 1,
+          pendingBatchesCount: 0,
+        }) === 'PAUSED_RETRY'
+    );
+
+    // Explicit retry of deferred batch recovers ONLY page [4] without reprocessing completed [1,2], [3], [5,6], [7,8]
+    const callsBeforeRetry = calledSlicesB.length;
+    allowP4Recovery = true;
+    const recRunB2 = await extractResumableMultiBatchDocument(pdf8Rec, {
+      apiKey: 'AIzaSy_MOCK_KEY',
+      developerApiProjectTier: 'FREE',
+      filename: 'recitation_defer_8p.pdf',
+      overrideBatchPlan: recPlan8,
+      checkpointStore: recStoreB,
+      maxBatchesPerInvocation: 5,
+      interBatchDelayMs: 0,
+      maxRetries: 0,
+      retryDeferredBatches: true,
+    });
+    const retryOnlySlices = calledSlicesB.slice(callsBeforeRetry);
+    check(
+      'D4.4.39 Explicit retry of deferred batch: recovers ONLY page [4] with ZERO reprocessing of completed batches and reaches 8/8 READY_FOR_EVALUATION',
+      recRunB2.coverage.isComplete === true &&
+        isExtractionCoverageComplete(recRunB2.coverage, 8) &&
+        recRunB2.coverage.pagesExtractedSuccessfully === 8 &&
+        recRunB2.coverage.pagesFailed === 0 &&
+        recRunB2.coverage.pagesUnresolved === 0 &&
+        retryOnlySlices.length === 1 &&
+        retryOnlySlices[0] === '4',
+      `retryOnlySlices=[${retryOnlySlices.join(',')}], complete=${recRunB2.coverage.isComplete}`
+    );
+
+    // Route & UI wiring check for unambiguous page-accounting fields
+    const routeSrc39 = fs.readFileSync(path.join(process.cwd(), 'apps/web/src/app/api/v1/[...path]/route.ts'), 'utf8');
+    const uiSrc39 = fs.readFileSync(path.join(process.cwd(), 'apps/web/src/components/EligibilityChecker.tsx'), 'utf8');
+    check(
+      'D4.4.39 API & UI page-accounting wiring: route.ts emits all 6 unambiguous page fields and EligibilityChecker.tsx reads pages_extracted_successfully & blocking_failed_batches',
+      routeSrc39.includes('pages_extracted_successfully') &&
+        routeSrc39.includes('pages_retry_pending') &&
+        routeSrc39.includes('pages_failed') &&
+        routeSrc39.includes('pages_unresolved') &&
+        routeSrc39.includes('pages_total') &&
+        routeSrc39.includes('deferred_failed_batches') &&
+        uiSrc39.includes('pages_extracted_successfully') &&
+        uiSrc39.includes('blocking_failed_batches')
+    );
+
+    // ── Phase D4.4.40 — Fast Batch Preparation & Full End-to-End Eligibility Flow ──
+    console.log('\n8. Phase D4.4.40 — Fast Batch Preparation, Full Extraction & Financial -> Technical -> Others E2E');
+
+    // (1) 684-page deterministic batch plan audit (0 skipped, 100% coverage, fast synchronous creation)
+    const t684Start = performance.now();
+    const plan684 = createFastDeterministicBatchPlan({
+      totalPages: 684,
+      documentSha256: 'a'.repeat(64),
+    });
+    const plan684Ms = Number((performance.now() - t684Start).toFixed(3));
+    const covered684 = new Set<number>();
+    let sequentialValid = true;
+    for (let i = 0; i < plan684.adaptiveBatches.length; i++) {
+      const b = plan684.adaptiveBatches[i];
+      if (b.batchIndex !== i) sequentialValid = false;
+      for (const p of b.pageNumbers) covered684.add(p);
+    }
+    check(
+      'D4.4.40 684-page fast deterministic batch plan covers 100% of pages 1..684 sequentially with 0 skipped in <500ms',
+      plan684.totalPages === 684 &&
+        plan684.skippedPagesCount === 0 &&
+        covered684.size === 684 &&
+        covered684.has(1) &&
+        covered684.has(684) &&
+        sequentialValid &&
+        plan684.adaptiveBatches.length === 228 &&
+        plan684Ms < 500,
+      `batches=${plan684.adaptiveBatches.length}, covered=${covered684.size}/684, elapsed=${plan684Ms}ms`
+    );
+
+    // (1b) Edge-case verification: 1-page, 3-page (< 1 batch), and 5-page (final partial batch)
+    const plan1 = createFastDeterministicBatchPlan({ totalPages: 1, documentSha256: '1'.repeat(64) });
+    const plan3 = createFastDeterministicBatchPlan({ totalPages: 3, documentSha256: '3'.repeat(64) });
+    const plan5 = createFastDeterministicBatchPlan({ totalPages: 5, documentSha256: '5'.repeat(64) });
+    check(
+      'D4.4.41 Batch planner edge cases: 1-page -> 1 batch [1], 3-page -> 1 batch [1,2,3], 5-page -> 2 batches [1,2,3,4] + [4,5] with overlap [4]',
+      plan1.adaptiveBatches.length === 1 &&
+        plan1.adaptiveBatches[0].pageNumbers.join(',') === '1' &&
+        plan3.adaptiveBatches.length === 1 &&
+        plan3.adaptiveBatches[0].pageNumbers.join(',') === '1,2,3' &&
+        plan5.adaptiveBatches.length === 2 &&
+        plan5.adaptiveBatches[0].pageNumbers.join(',') === '1,2,3,4' &&
+        plan5.adaptiveBatches[1].pageNumbers.join(',') === '4,5' &&
+        plan5.adaptiveBatches[1].overlapPages.join(',') === '4',
+      `1p=${plan1.adaptiveBatches.length}, 3p=${plan3.adaptiveBatches.length}, 5p=${plan5.adaptiveBatches.length}`
+    );
+
+    // (2) Before vs After batch preparation benchmark on 30-page PDF
+    const tFullTriageStart = performance.now();
+    await triagePdfPages(pdf30);
+    const fullTriageMs = Number((performance.now() - tFullTriageStart).toFixed(2));
+    const tFastPlanStart = performance.now();
+    const fastPlan30 = createFastDeterministicBatchPlan({
+      totalPages: preloadedDoc30.getPageCount(),
+      documentSha256: 'b'.repeat(64),
+    });
+    const fastPlanMs = Number((performance.now() - tFastPlanStart).toFixed(3));
+    check(
+      'D4.4.40 Batch prep benchmark (30-page PDF): fast deterministic plan is dramatically faster than full PDFDocument.load + unpdf triage',
+      fastPlanMs < fullTriageMs && fastPlan30.adaptiveBatches.length === 10,
+      `before(fullTriage)=${fullTriageMs}ms vs after(fastDeterministic)=${fastPlanMs}ms, batches=${fastPlan30.adaptiveBatches.length}`
+    );
+
+    // (3) Complete End-to-End Pipeline Flow (Upload -> Fast Batch Plan -> Partial Pause -> Final Complete -> Financial -> Technical -> Others)
+    const e2eDoc = await PDFDocument.create();
+    const e2ePageContents = [
+      'Page 1 Financial Eligibility: Minimum average annual turnover Rs. 25 Cr in last 5 FYs. Positive Net Worth required.',
+      'Page 2 Financial Solvency & Table: Bank solvency certificate minimum Rs. 5 Cr required. Table T-1 Financial Summary.',
+      'Page 3 Technical Experience: Executed similar water supply pipeline work of at least 50 km with completion certificate.',
+      'Page 4 Technical O&M & Equipment: Minimum 3 years O&M experience and key personnel / machinery required.',
+      'Page 5 Others & Statutory: Valid Class AA contractor registration, GST, PAN, and non-blacklisting declaration required.',
+      'Page 6 JV Rule & Annexure-A: Joint Venture permitted with Lead Partner minimum 51% share.',
+      'Page 7 Corrigendum-1: Clause 1.1 annual turnover threshold revised from Rs. 25 Cr to Rs. 20 Cr.',
+      '', // Page 8: Scanned / image-only page (empty text layer)
+    ];
+    for (const txt of e2ePageContents) {
+      const pg = e2eDoc.addPage([595, 842]);
+      if (txt) pg.drawText(txt, { x: 30, y: 780, size: 10 });
+    }
+    const e2ePdfBuf = Buffer.from(await e2eDoc.save());
+    const e2eLoadedDoc = await PDFDocument.load(e2ePdfBuf, { ignoreEncryption: true });
+    const e2eStore = new InMemoryCheckpointStore();
+    const e2eExecutedBatches: number[] = [];
+
+    const e2eMockExecutor = async (_sliceBuf: Buffer, range: any, pageNumbers: number[]) => {
+      e2eExecutedBatches.push(range.batchIndex);
+      const clauses: any[] = [];
+      const tables: any[] = [];
+      for (const p of pageNumbers) {
+        if (p === 1) {
+          clauses.push({
+            criterion_type: 'FINANCIAL',
+            clause_number: '1.1',
+            source_page: 1,
+            verbatim_quote: 'Minimum average annual turnover Rs. 25 Cr in last 5 FYs.',
+            summary: 'Average annual turnover minimum Rs. 25 Cr',
+            materiality: 'MANDATORY',
+            parameter_key: 'ANNUAL_TURNOVER',
+            extracted_numeric_value: 25,
+            extracted_unit: 'Cr',
+            confidence: 0.98,
+          });
+        } else if (p === 2) {
+          tables.push({
+            table_identifier: 'T-1',
+            start_page: 2,
+            end_page: 2,
+            category: 'FINANCIAL',
+            title: 'Financial Summary',
+            headers: ['Metric', 'Requirement'],
+            rows: [{ row_index: 1, source_page: 2, is_header_row: false, is_subtotal_or_total_row: false, cells: [{ value: 'Solvency', col_span: 1, row_span: 1, is_empty_structural: false, uncertainty_flag: 'NONE', source_page: 2 }, { value: 'Rs. 5 Cr', col_span: 1, row_span: 1, is_empty_structural: false, uncertainty_flag: 'NONE', source_page: 2 }] }],
+            footnotes: [],
+            is_multi_page: false,
+            reconstruction_confidence: 0.95,
+          });
+        } else if (p === 3) {
+          clauses.push({
+            criterion_type: 'TECHNICAL',
+            clause_number: '2.1',
+            source_page: 3,
+            verbatim_quote: 'Executed similar water supply pipeline work of at least 50 km with completion certificate.',
+            summary: 'Similar water supply pipeline work >= 50 km',
+            materiality: 'MANDATORY',
+            parameter_key: 'SIMILAR_WORK_LENGTH_KM',
+            extracted_numeric_value: 50,
+            extracted_unit: 'km',
+            confidence: 0.96,
+          });
+        } else if (p === 5) {
+          clauses.push({
+            criterion_type: 'OTHERS',
+            clause_number: '3.1',
+            source_page: 5,
+            verbatim_quote: 'Valid Class AA contractor registration, GST, PAN, and non-blacklisting declaration required.',
+            summary: 'Class AA registration, GST, PAN, and non-blacklisting declaration',
+            materiality: 'MANDATORY',
+            parameter_key: 'CONTRACTOR_REGISTRATION',
+            extracted_numeric_value: null,
+            extracted_unit: null,
+            confidence: 0.95,
+          });
+        } else if (p === 7) {
+          clauses.push({
+            criterion_type: 'FINANCIAL',
+            clause_number: 'Corrigendum-1 (1.1)',
+            source_page: 7,
+            verbatim_quote: 'Clause 1.1 annual turnover threshold revised from Rs. 25 Cr to Rs. 20 Cr.',
+            summary: 'Corrigendum revised annual turnover threshold to Rs. 20 Cr',
+            materiality: 'MANDATORY',
+            parameter_key: 'ANNUAL_TURNOVER',
+            extracted_numeric_value: 20,
+            extracted_unit: 'Cr',
+            confidence: 0.99,
+          });
+        }
+      }
+      return {
+        rawJson: {
+          pages_processed: pageNumbers.map((p) => ({
+            page_number: p,
+            is_scanned_or_degraded: false,
+            detected_category: p <= 2 || p === 7 ? 'FINANCIAL' : p <= 4 ? 'TECHNICAL' : 'OTHERS',
+            has_tables: p === 2,
+            has_qualification_criteria: [1, 3, 5, 7].includes(p),
+          })),
+          structural_anchors: [],
+          structured_tables: tables,
+          extracted_clauses: clauses,
+        },
+        finishReason: 'STOP',
+        modelUsed: 'gemini-3.1-flash-lite',
+        promptTokens: 500,
+        outputTokens: 200,
+      };
+    };
+
+    const e2eFastPlan = createFastDeterministicBatchPlan({
+      totalPages: 8,
+      documentSha256: require('crypto').createHash('sha256').update(e2ePdfBuf).digest('hex'),
+      batchSize: 4,
+      overlapPages: 1,
+    });
+
+    // Invocation 1: Partial slice (1 batch) -> MUST defer evaluation (Stages 5-9 blocked)
+    const e2eInv1 = await runVisionEligibilityPipeline(e2ePdfBuf, {
+      tenderTitle: 'D4.4.40 E2E Synthetic Tender',
+      filename: 'e2e_8p.pdf',
+      developerApiProjectTier: 'FREE',
+      enableLiveGeminiSemanticCheck: false,
+      checkpointStore: e2eStore,
+      preloadedPdfDoc: e2eLoadedDoc,
+      precomputedTriage: e2eFastPlan,
+      maxBatchesPerInvocation: 1,
+      interBatchDelayMs: 0,
+      customBatchExecutor: e2eMockExecutor,
+    });
+
+    // Invocation 2: Final slice (full triage with preloadedPdfDoc reuse) -> completes 8/8 and produces Financial -> Technical -> Others report!
+    const e2eInv2 = await runVisionEligibilityPipeline(e2ePdfBuf, {
+      tenderTitle: 'D4.4.40 E2E Synthetic Tender',
+      filename: 'e2e_8p.pdf',
+      developerApiProjectTier: 'FREE',
+      enableLiveGeminiSemanticCheck: false,
+      checkpointStore: e2eStore,
+      preloadedPdfDoc: e2eLoadedDoc,
+      maxBatchesPerInvocation: 5,
+      interBatchDelayMs: 0,
+      customBatchExecutor: e2eMockExecutor,
+    });
+
+    const sectionOrder = Object.keys(e2eInv2.evaluationReport.sections);
+    const uniqueExecuted = new Set(e2eExecutedBatches);
+    check(
+      'D4.4.40 E2E Flow: Invocation 1 defers assessment on partial extraction; Invocation 2 resumes with 0 duplicate batches, reaches 8/8 complete, and produces Financial -> Technical -> Others report',
+      e2eInv1.evaluationDeferred === true &&
+        e2eInv1.evaluationReport.overallVerdict === 'INCOMPLETE_EXTRACTION' &&
+        e2eInv2.evaluationDeferred === false &&
+        e2eInv2.extractionResult.coverage.isComplete === true &&
+        e2eInv2.extractionResult.coverage.pagesExtractedSuccessfully === 8 &&
+        uniqueExecuted.size === e2eExecutedBatches.length &&
+        sectionOrder.join(' -> ') === 'Financial -> Technical -> Others' &&
+        e2eInv2.evaluationReport.sections.Financial.length >= 1 &&
+        e2eInv2.evaluationReport.sections.Technical.length >= 1 &&
+        e2eInv2.evaluationReport.sections.Others.length >= 1 &&
+        e2eInv2.conflictReport.corrigendumOverrides.length >= 1,
+      `inv1Deferred=${e2eInv1.evaluationDeferred}, inv2Verdict=${e2eInv2.evaluationReport.overallVerdict}, order=${sectionOrder.join(' -> ')}, batches=[${e2eExecutedBatches.join(',')}], fin=${e2eInv2.evaluationReport.sections.Financial.length}, tech=${e2eInv2.evaluationReport.sections.Technical.length}, others=${e2eInv2.evaluationReport.sections.Others.length}, corrigenda=${e2eInv2.conflictReport.corrigendumOverrides.length}`
     );
   } finally {
     globalThis.fetch = origFetchBench;

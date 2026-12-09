@@ -46,6 +46,12 @@ export interface TenderProcessingProgressSnapshot {
   totalPages: number;
   pagesProcessed: number;
   pagesPending: number;
+  /** Unambiguous page accounting fields (Phase D4.4.39): failed pages NEVER count as successfully extracted. */
+  pagesExtractedSuccessfully?: number;
+  pagesRetryPending?: number;
+  pagesFailed?: number;
+  pagesUnresolved?: number;
+  pagesTotal?: number;
   /** Document reading completion percentage derived strictly from unique pages processed / total pages. */
   documentReadingPercent: number;
   /** End-to-end eligibility assessment percentage across all 9 pipeline stages (never 100% if incomplete/failed/paused). */
@@ -101,6 +107,8 @@ export class ProcessingProgressTracker {
   private readonly filename: string;
   private totalPages = 0;
   private readonly completedPages = new Set<number>();
+  private readonly failedPages = new Set<number>();
+  private readonly retryPendingPages = new Set<number>();
   private totalBatches = 0;
   private readonly completedBatchIndices = new Set<number>();
   private readonly failedBatchIndices = new Set<number>();
@@ -199,10 +207,24 @@ export class ProcessingProgressTracker {
         for (const p of batch.pageNumbers) {
           if (p >= 1 && (this.totalPages === 0 || p <= this.totalPages)) {
             this.completedPages.add(p);
+            this.failedPages.delete(p);
+            this.retryPendingPages.delete(p);
           }
         }
-      } else if (batch.status === 'FAILED') {
+      } else if (batch.status === 'FAILED' || batch.status === 'DEFERRED_FAILED') {
         this.failedBatchIndices.add(batch.batchIndex);
+        for (const p of batch.pageNumbers) {
+          if (p >= 1 && (this.totalPages === 0 || p <= this.totalPages) && !this.completedPages.has(p)) {
+            this.failedPages.add(p);
+            this.retryPendingPages.delete(p);
+          }
+        }
+      } else if (batch.status === 'RETRY_PENDING') {
+        for (const p of batch.pageNumbers) {
+          if (p >= 1 && (this.totalPages === 0 || p <= this.totalPages) && !this.completedPages.has(p)) {
+            this.retryPendingPages.add(p);
+          }
+        }
       }
     }
     if (restoredBatchCount > 0) {
@@ -257,6 +279,8 @@ export class ProcessingProgressTracker {
     for (const p of pageNumbers) {
       if (Number.isInteger(p) && p >= 1 && (this.totalPages === 0 || p <= this.totalPages)) {
         this.completedPages.add(p);
+        this.failedPages.delete(p);
+        this.retryPendingPages.delete(p);
       }
     }
     this.currentBatchIndex = batchIndex;
@@ -278,6 +302,16 @@ export class ProcessingProgressTracker {
     mode: 'FAILED' | 'PAUSED' = 'FAILED'
   ): TenderProcessingProgressSnapshot {
     this.failedBatchIndices.add(batchIndex);
+    for (const p of pageNumbers) {
+      if (Number.isInteger(p) && p >= 1 && (this.totalPages === 0 || p <= this.totalPages) && !this.completedPages.has(p)) {
+        if (mode === 'PAUSED') {
+          this.retryPendingPages.add(p);
+        } else {
+          this.failedPages.add(p);
+          this.retryPendingPages.delete(p);
+        }
+      }
+    }
     this.currentBatchIndex = batchIndex;
     this.currentPageRange = formatPageRangeLabel(pageNumbers);
     this.overallStatus = mode;
@@ -365,8 +399,12 @@ export class ProcessingProgressTracker {
   }
 
   public getSnapshot(): TenderProcessingProgressSnapshot {
-    const pagesProcessed = this.completedPages.size;
-    const pagesPending = Math.max(0, this.totalPages - pagesProcessed);
+    const pagesExtractedSuccessfully = this.completedPages.size;
+    const pagesFailed = this.failedPages.size;
+    const pagesRetryPending = this.retryPendingPages.size;
+    const pagesUnresolved = Math.max(0, this.totalPages - pagesExtractedSuccessfully);
+    const pagesPending = pagesUnresolved;
+    const pagesProcessed = pagesExtractedSuccessfully;
     const documentReadingPercent =
       this.totalPages > 0 ? Math.min(100, Math.round((pagesProcessed / this.totalPages) * 100)) : 0;
 
@@ -407,6 +445,11 @@ export class ProcessingProgressTracker {
       totalPages: this.totalPages,
       pagesProcessed,
       pagesPending,
+      pagesExtractedSuccessfully,
+      pagesRetryPending,
+      pagesFailed,
+      pagesUnresolved,
+      pagesTotal: this.totalPages,
       documentReadingPercent,
       overallAssessmentPercent,
       processingPercent:

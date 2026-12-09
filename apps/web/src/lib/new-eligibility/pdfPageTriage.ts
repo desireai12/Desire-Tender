@@ -203,14 +203,17 @@ function hasHighNumericDensity(text: string): boolean {
  */
 export async function triagePdfPages(
   pdfBuffer: Buffer,
-  options?: { denseBatchSize?: number; standardBatchSize?: number }
+  options?: { denseBatchSize?: number; standardBatchSize?: number; preloadedPdfDoc?: PDFDocument }
 ): Promise<PdfTriageReport> {
   if (!pdfBuffer || pdfBuffer.length === 0) {
     throw new Error('[PDF_TRIAGE] Cannot triage an empty PDF buffer');
   }
 
   const documentSha256 = computeDocumentSha256(pdfBuffer);
-  const srcDoc = await PDFDocument.load(pdfBuffer, { ignoreEncryption: true });
+  const srcDoc =
+    options?.preloadedPdfDoc && typeof options.preloadedPdfDoc.getPageCount === 'function'
+      ? options.preloadedPdfDoc
+      : await PDFDocument.load(pdfBuffer, { ignoreEncryption: true });
   const totalPages = srcDoc.getPageCount();
   if (totalPages <= 0) {
     throw new Error('[PDF_TRIAGE] PDF document contains 0 pages');
@@ -401,5 +404,70 @@ export function buildAdaptiveBatchPlan(
   }
 
   return batches;
+}
+
+/**
+ * Generates a complete, deterministic, 100%-coverage overlapping batch plan in <1ms using ONLY
+ * PDF page count and document SHA-256 (zero redundant PDF parsing, zero full-document unpdf
+ * text extraction, zero Gemini API calls). Intended for Invocation 1 of multi-invocation large
+ * PDFs where Stage 6 cannot run yet; the final slice still runs full `triagePdfPages()` for
+ * verbatim text verification.
+ */
+export function createFastDeterministicBatchPlan(params: {
+  totalPages: number;
+  documentSha256: string;
+  batchSize?: number;
+  overlapPages?: number;
+}): PdfTriageReport {
+  const totalPages = Math.trunc(Number(params.totalPages));
+  if (!Number.isInteger(totalPages) || totalPages <= 0) {
+    throw new Error('[PDF_TRIAGE] createFastDeterministicBatchPlan requires totalPages > 0');
+  }
+  const batchSize = Math.max(2, Math.trunc(params.batchSize ?? 4));
+  const overlapSize = Math.max(0, Math.min(batchSize - 1, Math.trunc(params.overlapPages ?? 1)));
+  const stepSize = Math.max(1, batchSize - overlapSize);
+
+  const adaptiveBatches: AdaptiveBatchSpec[] = [];
+  let cursor = 1;
+  let prevBatchEnd = 0;
+
+  while (cursor <= totalPages) {
+    const end = Math.min(cursor + batchSize - 1, totalPages);
+    const pageNumbers: number[] = [];
+    for (let pg = cursor; pg <= end; pg++) {
+      pageNumbers.push(pg);
+    }
+    const overlapPages: number[] = [];
+    if (prevBatchEnd >= cursor) {
+      for (let pg = cursor; pg <= Math.min(prevBatchEnd, end); pg++) {
+        overlapPages.push(pg);
+      }
+    }
+    adaptiveBatches.push({
+      batchIndex: adaptiveBatches.length,
+      pageNumbers,
+      startPage: pageNumbers[0],
+      endPage: pageNumbers[pageNumbers.length - 1],
+      overlapPages,
+      priority: 'CRITICAL',
+      batchReason: `Deterministic coverage slice (${pageNumbers.length} pages, overlap ${overlapPages.length})`,
+    });
+    prevBatchEnd = Math.max(prevBatchEnd, end);
+    if (end >= totalPages) break;
+    cursor += stepSize;
+  }
+
+  return {
+    totalPages,
+    documentSha256: params.documentSha256,
+    pages: [],
+    pageTextMap: {},
+    skippedPagesCount: 0,
+    scannedPageNumbers: [],
+    criticalPageNumbers: [],
+    uncertainPageNumbers: [],
+    standardPageNumbers: [],
+    adaptiveBatches,
+  };
 }
 

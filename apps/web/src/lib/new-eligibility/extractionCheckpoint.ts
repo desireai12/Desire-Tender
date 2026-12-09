@@ -15,7 +15,20 @@ import * as path from 'path';
 import type { PageDisposition } from './dbTypes';
 import type { AdaptiveBatchSpec } from './pdfPageTriage';
 
-export type CheckpointBatchStatus = 'PENDING' | 'RETRY_PENDING' | 'COMPLETED' | 'FAILED' | 'NEEDS_BISECTION';
+export type CheckpointBatchStatus =
+  | 'PENDING'
+  | 'RETRY_PENDING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'DEFERRED_FAILED'
+  | 'NEEDS_BISECTION';
+
+export type BatchExtractionMethod =
+  | 'GEMINI_VISION'
+  | 'GEMINI_VISION_PARAPHRASED'
+  | 'LOCAL_PDF_TEXT'
+  | 'OCR_FALLBACK'
+  | 'CHECKPOINT_REUSED';
 
 export interface CheckpointBatchRecord {
   batchIndex: number;
@@ -27,8 +40,10 @@ export interface CheckpointBatchRecord {
   status: CheckpointBatchStatus;
   attemptCount: number;
   modelUsed?: string | null;
+  extractionMethod?: BatchExtractionMethod | null;
   completedAt?: string | null;
   lastError?: string | null;
+  deferredReason?: string | null;
   clausesCount: number;
   tablesCount: number;
 }
@@ -53,6 +68,7 @@ export interface ExtractionCheckpointState {
 
 export interface BatchCompletionOutput {
   modelUsed?: string;
+  extractionMethod?: BatchExtractionMethod;
   pagesProcessed?: Array<{
     page_number: number;
     is_scanned_or_degraded?: boolean;
@@ -71,13 +87,25 @@ export interface CheckpointCoverageReport {
   isComplete: boolean;
   verdictStatus: 'READY_FOR_EVALUATION' | 'INCOMPLETE_EXTRACTION';
   totalPages: number;
+  /** Strictly count of unique pages extracted successfully (NEVER counts FAILED/UNREADABLE pages). */
   terminalPagesCount: number;
+  pagesExtractedSuccessfully?: number;
+  pagesPending?: number;
+  pagesRetryPending?: number;
+  pagesFailed?: number;
+  pagesUnresolved?: number;
+  pagesTotal?: number;
   unprocessedPages: number[];
   failedOrUnreadablePages: number[];
   totalBatches: number;
   completedBatches: number;
   pendingBatches: number[];
+  /** All unresolved failed batch indices (both blocking FAILED and DEFERRED_FAILED). */
   failedBatches: number[];
+  /** Unresolved batches explicitly deferred so independent pending batches can continue. */
+  deferredFailedBatches?: number[];
+  /** Non-deferred FAILED batches that require explicit intervention before continuing. */
+  blockingFailedBatches?: number[];
   reason: string;
 }
 
@@ -280,8 +308,10 @@ export function recordBatchSuccess(
           status: 'COMPLETED' as const,
           attemptCount: b.attemptCount + 1,
           modelUsed: output.modelUsed || b.modelUsed || null,
+          extractionMethod: output.extractionMethod || b.extractionMethod || 'GEMINI_VISION',
           completedAt: now,
           lastError: null,
+          deferredReason: null,
           clausesCount: newClauses.length,
           tablesCount: newTables.length
         }
@@ -395,6 +425,92 @@ export function recordBatchFailure(
 }
 
 /**
+ * Durably defers an unresolved batch (e.g. single-page RECITATION where Gemini & local text
+ * extraction could not capture readable content) so independent pending batches can continue
+ * while keeping the unresolved pages strictly visible and blocking final eligibility evaluation.
+ */
+export function recordBatchDeferredFailure(
+  state: ExtractionCheckpointState,
+  batchIndex: number,
+  errorMessage: string
+): ExtractionCheckpointState {
+  const target = state.batches.find(b => b.batchIndex === batchIndex);
+  if (!target) {
+    throw new Error(`[CHECKPOINT] Unknown batchIndex ${batchIndex}`);
+  }
+  if (target.status === 'COMPLETED') {
+    return state;
+  }
+
+  const nextDispositions: Record<number, PageDisposition> = { ...state.pageDispositions };
+  for (const pg of target.pageNumbers) {
+    if (
+      nextDispositions[pg] === 'PENDING' ||
+      nextDispositions[pg] === 'PROCESSING' ||
+      nextDispositions[pg] === 'PROCESSING_RETRY'
+    ) {
+      nextDispositions[pg] = 'FAILED';
+    }
+  }
+
+  const nextBatches = state.batches.map(b =>
+    b.batchIndex === batchIndex
+      ? {
+          ...b,
+          status: 'DEFERRED_FAILED' as CheckpointBatchStatus,
+          attemptCount: b.attemptCount + 1,
+          lastError: errorMessage,
+          deferredReason: errorMessage,
+        }
+      : b
+  );
+
+  return {
+    ...state,
+    pageDispositions: nextDispositions,
+    batches: nextBatches,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Explicitly requeues DEFERRED_FAILED batches (all or a specific subset) back into RETRY_PENDING
+ * without touching any COMPLETED batch.
+ */
+export function requeueDeferredBatchesForRetry(
+  state: ExtractionCheckpointState,
+  batchIndices?: number[]
+): ExtractionCheckpointState {
+  const targetSet = Array.isArray(batchIndices) && batchIndices.length > 0 ? new Set(batchIndices) : null;
+  const nextDispositions: Record<number, PageDisposition> = { ...state.pageDispositions };
+  let changed = false;
+
+  const nextBatches = state.batches.map(b => {
+    if (b.status !== 'DEFERRED_FAILED') return b;
+    if (targetSet && !targetSet.has(b.batchIndex)) return b;
+    changed = true;
+    for (const pg of b.pageNumbers) {
+      if (nextDispositions[pg] === 'FAILED' || nextDispositions[pg] === 'UNREADABLE') {
+        nextDispositions[pg] = 'PROCESSING_RETRY';
+      }
+    }
+    return {
+      ...b,
+      status: 'RETRY_PENDING' as CheckpointBatchStatus,
+      deferredReason: null,
+    };
+  });
+
+  if (!changed) return state;
+  return {
+    ...state,
+    pageDispositions: nextDispositions,
+    batches: nextBatches,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
  * Splits an overflowing batch (e.g. due to MAX_TOKENS on a dense table) into two smaller
  * sub-batches while keeping all already-completed batches and their outputs intact.
  */
@@ -477,39 +593,60 @@ export function bisectBatchInCheckpoint(
 
 /**
  * Returns only the batches that still require execution on resume (skipping COMPLETED batches).
+ * By default excludes DEFERRED_FAILED batches so one unresolved batch does not block
+ * independent PENDING batches; pass `{ includeDeferredFailed: true }` for explicit retry.
  */
-export function getResumableBatches(state: ExtractionCheckpointState): CheckpointBatchRecord[] {
-  return state.batches.filter(b => b.status !== 'COMPLETED');
+export function getResumableBatches(
+  state: ExtractionCheckpointState,
+  options?: { includeDeferredFailed?: boolean }
+): CheckpointBatchRecord[] {
+  const includeDeferred = options?.includeDeferredFailed === true;
+  return state.batches.filter(
+    b => b.status !== 'COMPLETED' && (includeDeferred || b.status !== 'DEFERRED_FAILED')
+  );
 }
 
 /**
  * Enforces strict completeness gating across all pages 1..N and all batches.
- * Never returns READY_FOR_EVALUATION while required pages or batches remain unprocessed or failed.
+ * Never returns READY_FOR_EVALUATION while required pages or batches remain unprocessed, deferred, or failed.
+ * Failed/unreadable pages NEVER count toward `pagesExtractedSuccessfully` / `terminalPagesCount`.
  */
 export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): CheckpointCoverageReport {
   const unprocessedPages: number[] = [];
   const failedOrUnreadablePages: number[] = [];
-  let terminalPagesCount = 0;
+  let pagesExtractedSuccessfully = 0;
+  let pagesPending = 0;
+  let pagesRetryPending = 0;
+  let pagesFailed = 0;
 
   for (let p = 1; p <= state.totalPages; p++) {
     const disp = state.pageDispositions[p] || 'PENDING';
-    if (disp === 'PENDING' || disp === 'PROCESSING' || disp === 'PROCESSING_RETRY') {
+    if (disp === 'PENDING' || disp === 'PROCESSING') {
       unprocessedPages.push(p);
+      pagesPending++;
+    } else if (disp === 'PROCESSING_RETRY') {
+      unprocessedPages.push(p);
+      pagesRetryPending++;
     } else if (disp === 'FAILED' || disp === 'UNREADABLE' || disp === 'NEEDS_REVIEW_EXHAUSTED') {
       failedOrUnreadablePages.push(p);
-      terminalPagesCount++;
+      pagesFailed++;
     } else {
-      terminalPagesCount++;
+      pagesExtractedSuccessfully++;
     }
   }
 
+  const pagesUnresolved = pagesPending + pagesRetryPending + pagesFailed;
   const completedBatches = state.batches.filter(b => b.status === 'COMPLETED').length;
   const pendingBatches = state.batches
     .filter(b => b.status === 'PENDING' || b.status === 'RETRY_PENDING' || b.status === 'NEEDS_BISECTION')
     .map(b => b.batchIndex);
-  const failedBatches = state.batches
+  const deferredFailedBatches = state.batches
+    .filter(b => b.status === 'DEFERRED_FAILED')
+    .map(b => b.batchIndex);
+  const blockingFailedBatches = state.batches
     .filter(b => b.status === 'FAILED')
     .map(b => b.batchIndex);
+  const failedBatches = [...blockingFailedBatches, ...deferredFailedBatches];
 
   const isComplete =
     state.totalPages > 0 &&
@@ -526,7 +663,8 @@ export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): Ch
     if (unprocessedPages.length > 0) parts.push(`${unprocessedPages.length} unprocessed page(s)`);
     if (failedOrUnreadablePages.length > 0) parts.push(`${failedOrUnreadablePages.length} failed/unreadable page(s)`);
     if (pendingBatches.length > 0) parts.push(`${pendingBatches.length} pending batch(es)`);
-    if (failedBatches.length > 0) parts.push(`${failedBatches.length} failed batch(es)`);
+    if (blockingFailedBatches.length > 0) parts.push(`${blockingFailedBatches.length} failed batch(es)`);
+    if (deferredFailedBatches.length > 0) parts.push(`${deferredFailedBatches.length} deferred batch(es)`);
     reason = `INCOMPLETE EXTRACTION: ${parts.join(', ')} remaining.`;
   }
 
@@ -534,13 +672,21 @@ export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): Ch
     isComplete,
     verdictStatus: isComplete ? 'READY_FOR_EVALUATION' : 'INCOMPLETE_EXTRACTION',
     totalPages: state.totalPages,
-    terminalPagesCount,
+    terminalPagesCount: pagesExtractedSuccessfully,
+    pagesExtractedSuccessfully,
+    pagesPending,
+    pagesRetryPending,
+    pagesFailed,
+    pagesUnresolved,
+    pagesTotal: state.totalPages,
     unprocessedPages,
     failedOrUnreadablePages,
     totalBatches: state.batches.length,
     completedBatches,
     pendingBatches,
     failedBatches,
+    deferredFailedBatches,
+    blockingFailedBatches,
     reason
   };
 }

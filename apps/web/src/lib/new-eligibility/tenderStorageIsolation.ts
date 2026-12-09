@@ -566,16 +566,21 @@ export function shouldDeleteUploadedStorageObject(input: StorageCleanupDecisionI
 export interface ResumablePauseStatusInput {
   isHardQuotaOrBilling: boolean;
   isTransientRetryable: boolean;
+  /** Blocking (non-deferred) failed batches that halt automatic continuation. */
   failedBatchesCount: number;
   pendingBatchesCount: number;
+  /** Unresolved batches explicitly deferred so independent pending batches can continue. */
+  deferredFailedBatchesCount?: number;
 }
 
 /**
- * Resolves the checkpoint/stream pause status cleanly (Phase D4.4.30):
+ * Resolves the checkpoint/stream pause status cleanly (Phase D4.4.30 / D4.4.39):
  *  - Hard daily quota or billing block -> PAUSED_QUOTA
  *  - Transient rate-limit / overload -> PAUSED_RETRY
- *  - Any unresolved failed batch (`failedBatchesCount > 0`) -> PAUSED_RETRY (NEVER PAUSED_CONTINUE)
- *  - Remaining pending batches with 0 failed batches -> PAUSED_CONTINUE
+ *  - Any blocking (non-deferred) failed batch (`failedBatchesCount > 0`) -> PAUSED_RETRY (NEVER PAUSED_CONTINUE)
+ *  - Remaining independent pending batches with 0 blocking failed batches -> PAUSED_CONTINUE
+ *    (even if a deferred batch exists, so unrelated pages continue while deferred pages stay unresolved)
+ *  - No pending batches remaining (only deferred/failed batches left) -> PAUSED_RETRY (never loops)
  */
 export function resolveResumablePauseStatus(
   input: ResumablePauseStatusInput

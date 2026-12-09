@@ -16,6 +16,8 @@ import {
 } from '@/lib/new-eligibility';
 import { selectQualificationAndNitPages } from '@/lib/new-eligibility/pdfTextSelector';
 import { isExtractionCoverageComplete } from '@/lib/new-eligibility/visionEligibilityPipeline';
+import { evaluateCheckpointCoverage } from '@/lib/new-eligibility/extractionCheckpoint';
+import { createFastDeterministicBatchPlan } from '@/lib/new-eligibility/pdfPageTriage';
 import {
   createScopedTenderStorageService,
   diagnoseTenderStorageConfig,
@@ -3442,14 +3444,17 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
         );
       }
       const batches = env.checkpointState?.batches || [];
-      const completedBatches = batches.filter((b) => b.status === 'COMPLETED').length;
-      const failedBatches = batches.filter((b) => b.status === 'FAILED').length;
-      const completedPages = new Set<number>();
-      for (const b of batches) {
-        if (b.status === 'COMPLETED') {
-          for (const p of b.pageNumbers || []) completedPages.add(p);
-        }
-      }
+      const coverage = env.checkpointState ? evaluateCheckpointCoverage(env.checkpointState) : null;
+      const completedBatches = coverage ? coverage.completedBatches : batches.filter((b) => b.status === 'COMPLETED').length;
+      const failedBatches = coverage ? coverage.failedBatches.length : batches.filter((b) => b.status === 'FAILED' || b.status === 'DEFERRED_FAILED').length;
+      const deferredFailedBatches = coverage?.deferredFailedBatches?.length ?? batches.filter((b) => b.status === 'DEFERRED_FAILED').length;
+      const blockingFailedBatches = coverage?.blockingFailedBatches?.length ?? batches.filter((b) => b.status === 'FAILED').length;
+      const pagesExtractedSuccessfully = coverage?.pagesExtractedSuccessfully ?? coverage?.terminalPagesCount ?? 0;
+      const pagesTotal = coverage?.pagesTotal ?? env.checkpointState?.totalPages ?? 0;
+      const pagesPending = coverage?.pagesPending ?? Math.max(0, pagesTotal - pagesExtractedSuccessfully);
+      const pagesRetryPending = coverage?.pagesRetryPending ?? 0;
+      const pagesFailed = coverage?.pagesFailed ?? 0;
+      const pagesUnresolved = coverage?.pagesUnresolved ?? Math.max(0, pagesTotal - pagesExtractedSuccessfully);
       return NextResponse.json({
         status: 'success',
         job: {
@@ -3463,11 +3468,19 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           status: env.status,
           pause_reason: env.pauseReason,
           quota_state: env.quotaState,
-          total_pages: env.checkpointState?.totalPages || 0,
-          pages_processed: completedPages.size,
+          total_pages: pagesTotal,
+          pages_total: pagesTotal,
+          pages_processed: pagesExtractedSuccessfully,
+          pages_extracted_successfully: pagesExtractedSuccessfully,
+          pages_pending: pagesPending,
+          pages_retry_pending: pagesRetryPending,
+          pages_failed: pagesFailed,
+          pages_unresolved: pagesUnresolved,
           total_batches: batches.length,
           completed_batches: completedBatches,
           failed_batches: failedBatches,
+          deferred_failed_batches: deferredFailedBatches,
+          blocking_failed_batches: blockingFailedBatches,
           resumable: env.status === 'PAUSED_CONTINUE' || env.status === 'PAUSED_QUOTA' || env.status === 'PAUSED_RETRY' || env.status === 'READING',
           updated_at: env.updatedAt,
         },
@@ -3689,7 +3702,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
         // invocation can never reach Stage 6 with empty triage.pages.
         const cpStateForTriage = preloadedCheckpointEnvelope?.checkpointState;
         const actualDocumentSha256 =
-          cpStateForTriage && formFileBuffer
+          durableCheckpointStore && formFileBuffer
             ? crypto.createHash('sha256').update(formFileBuffer).digest('hex')
             : '';
         const completedPagesInCp = new Set<number>(
@@ -3697,13 +3710,32 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
             ? cpStateForTriage.batches.filter((b) => b.status === 'COMPLETED').flatMap((b) => b.pageNumbers)
             : []
         );
+        const retryDeferredBatches =
+          body.retry_deferred_batches === true ||
+          searchParams.get('retry_deferred_batches') === 'true';
         const remainingUncoveredBatches = cpStateForTriage
           ? cpStateForTriage.batches.filter(
               (b) =>
                 b.status !== 'COMPLETED' &&
+                (retryDeferredBatches || b.status !== 'DEFERRED_FAILED') &&
                 !(b.pageNumbers.length > 0 && b.pageNumbers.every((p) => completedPagesInCp.has(p)))
             ).length
           : 0;
+        const initialFastDeterministicTriage =
+          !cpStateForTriage &&
+          actualPageCount > 0 &&
+          actualDocumentSha256 &&
+          typeof maxBatchesPerInvocation === 'number'
+            ? (() => {
+                const candidatePlan = createFastDeterministicBatchPlan({
+                  totalPages: actualPageCount,
+                  documentSha256: actualDocumentSha256,
+                });
+                return candidatePlan.adaptiveBatches.length > maxBatchesPerInvocation
+                  ? candidatePlan
+                  : undefined;
+              })()
+            : undefined;
         const intermediatePrecomputedTriage =
           cpStateForTriage &&
           cpStateForTriage.totalPages > 0 &&
@@ -3732,7 +3764,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                   batchReason: 'Resumed from durable checkpoint',
                 })),
               }
-            : undefined;
+            : initialFastDeterministicTriage;
 
         if (wantsNdjsonStream) {
           const encoder = new TextEncoder();
@@ -3768,6 +3800,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                   minRemainingBudgetForNextBatchMs,
                   preloadedPdfDoc,
                   precomputedTriage: intermediatePrecomputedTriage,
+                  retryDeferredBatches,
                   onProgress: (progress) => sendLine({ type: 'progress', progress }),
                 });
 
@@ -3784,6 +3817,12 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                 if (!coverageComplete) {
                   const safePendingBatches = Array.isArray(coverage?.pendingBatches) ? coverage.pendingBatches.length : 0;
                   const safeFailedBatches = Array.isArray(coverage?.failedBatches) ? coverage.failedBatches.length : 0;
+                  const safeDeferredFailedBatches = Array.isArray(coverage?.deferredFailedBatches)
+                    ? coverage.deferredFailedBatches.length
+                    : 0;
+                  const safeBlockingFailedBatches = Array.isArray(coverage?.blockingFailedBatches)
+                    ? coverage.blockingFailedBatches.length
+                    : Math.max(0, safeFailedBatches - safeDeferredFailedBatches);
                   const safeCompletedBatches = typeof coverage?.completedBatches === 'number' ? coverage.completedBatches : 0;
                   const safeTotalBatches =
                     typeof coverage?.totalBatches === 'number'
@@ -3793,10 +3832,29 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                     typeof coverage?.totalPages === 'number'
                       ? coverage.totalPages
                       : pipelineRes.triage?.totalPages ?? 0;
-                  const safePagesProcessed =
-                    typeof coverage?.terminalPagesCount === 'number'
-                      ? coverage.terminalPagesCount
-                      : pipelineRes.processingProgress.pagesProcessed;
+                  const safePagesExtractedSuccessfully =
+                    typeof coverage?.pagesExtractedSuccessfully === 'number'
+                      ? coverage.pagesExtractedSuccessfully
+                      : typeof coverage?.terminalPagesCount === 'number'
+                        ? coverage.terminalPagesCount
+                        : pipelineRes.processingProgress.pagesProcessed;
+                  const safePagesFailed =
+                    typeof coverage?.pagesFailed === 'number'
+                      ? coverage.pagesFailed
+                      : Array.isArray(coverage?.failedOrUnreadablePages)
+                        ? coverage.failedOrUnreadablePages.length
+                        : 0;
+                  const safePagesRetryPending =
+                    typeof coverage?.pagesRetryPending === 'number' ? coverage.pagesRetryPending : 0;
+                  const safePagesUnresolved =
+                    typeof coverage?.pagesUnresolved === 'number'
+                      ? coverage.pagesUnresolved
+                      : Math.max(0, safeTotalPages - safePagesExtractedSuccessfully);
+                  const safePagesPending =
+                    typeof coverage?.pagesPending === 'number'
+                      ? coverage.pagesPending
+                      : Math.max(0, safePagesUnresolved - safePagesFailed - safePagesRetryPending);
+                  const safePagesProcessed = safePagesExtractedSuccessfully;
 
                   if (durableCheckpointStore && checkpointState) {
                     preserveStorageForResume = true;
@@ -3818,17 +3876,19 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                     const pauseStatus: DurableJobCheckpointEnvelope['status'] = resolveResumablePauseStatus({
                       isHardQuotaOrBilling,
                       isTransientRetryable,
-                      failedBatchesCount: safeFailedBatches,
+                      failedBatchesCount: safeBlockingFailedBatches,
                       pendingBatchesCount: safePendingBatches,
+                      deferredFailedBatchesCount: safeDeferredFailedBatches,
                     });
 
                     const failedBatchDetails = (checkpointState.batches || [])
-                      .filter((b) => b.status === 'FAILED')
+                      .filter((b) => b.status === 'FAILED' || b.status === 'DEFERRED_FAILED')
                       .map((b) => ({
                         batch_index: b.batchIndex,
                         batch_number: b.batchIndex + 1,
                         pages: b.pageNumbers,
-                        last_error: (b.lastError || 'Batch failed during Vision extraction')
+                        status: b.status,
+                        last_error: (b.lastError || b.deferredReason || 'Batch failed during Vision extraction')
                           .replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED_API_KEY]')
                           .replace(/AIzaSy[0-9A-Za-z_-]{15,}/g, '[REDACTED_API_KEY]'),
                       }));
@@ -3878,11 +3938,19 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                         quota_kind: qKind,
                         retry_after_seconds: retryAfterSeconds,
                         total_pages: safeTotalPages,
+                        pages_total: safeTotalPages,
                         pages_processed: safePagesProcessed,
+                        pages_extracted_successfully: safePagesExtractedSuccessfully,
+                        pages_pending: safePagesPending,
+                        pages_retry_pending: safePagesRetryPending,
+                        pages_failed: safePagesFailed,
+                        pages_unresolved: safePagesUnresolved,
                         completed_batches: safeCompletedBatches,
                         total_batches: safeTotalBatches,
                         pending_batches: safePendingBatches,
                         failed_batches: safeFailedBatches,
+                        deferred_failed_batches: safeDeferredFailedBatches,
+                        blocking_failed_batches: safeBlockingFailedBatches,
                         failed_batch_details: failedBatchDetails,
                         processing_progress: pipelineRes.processingProgress,
                       },

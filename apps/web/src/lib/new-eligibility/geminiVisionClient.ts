@@ -49,9 +49,12 @@ import {
   recordBatchSuccess,
   recordBatchFailure,
   recordBatchTransientPause,
+  recordBatchDeferredFailure,
+  requeueDeferredBatchesForRetry,
   bisectBatchInCheckpoint,
   getResumableBatches,
   evaluateCheckpointCoverage,
+  type BatchExtractionMethod,
   type ExtractionCheckpointStore,
   type ExtractionCheckpointState,
   type CheckpointCoverageReport
@@ -177,7 +180,6 @@ export const COST_PER_OUTPUT_TOKEN = 0.30 / 1_000_000;
 
 const SAFETY_OR_POLICY_FINISH_REASONS = new Set([
   'SAFETY',
-  'RECITATION',
   'PROHIBITED_CONTENT',
   'BLOCKLIST',
   'SPII',
@@ -186,18 +188,27 @@ const SAFETY_OR_POLICY_FINISH_REASONS = new Set([
 ]);
 
 export interface EmptyCandidateClassification {
-  kind: 'SAFETY_OR_POLICY_BLOCK' | 'EMPTY_CANDIDATE_NEEDS_BISECTION' | 'EMPTY_CANDIDATE_SINGLE_PAGE';
+  kind:
+  | 'SAFETY_OR_POLICY_BLOCK'
+  | 'RECITATION_NEEDS_BISECTION'
+  | 'RECITATION_SINGLE_PAGE'
+  | 'EMPTY_CANDIDATE_NEEDS_BISECTION'
+  | 'EMPTY_CANDIDATE_SINGLE_PAGE';
   finishReason: string;
   blockReason: string | null;
   shouldBisect: boolean;
+  isRecitation: boolean;
   userMessage: string;
 }
 
 /**
  * Classifies an empty Gemini candidate response (`!rawJsonText`) cleanly:
  *  - Safety / policy blocks (`promptFeedback.blockReason` or safety `finishReason`) are NOT treated as size issues.
- *  - Multi-page batches (`pageNumbers.length > 1`) with non-safety empty candidates request safe bisection.
- *  - Single-page batches (`pageNumbers.length <= 1`) stop cleanly without infinite retries.
+ *  - `finishReason === 'RECITATION'` has its own distinct recovery path:
+ *      * Multi-page batches bisect to isolate the specific boilerplate page(s) triggering RECITATION.
+ *      * Single-page batches never repeat the identical prompt; they trigger paraphrased-prompt recovery + local PDF text fallback.
+ *  - Non-safety multi-page empty candidates request safe bisection.
+ *  - Non-safety single-page empty candidates stop cleanly without infinite retries.
  */
 export function classifyEmptyGeminiCandidate(
   resData: any,
@@ -211,6 +222,27 @@ export function classifyEmptyGeminiCandidate(
   const blockReason = rawBlockReason ? String(rawBlockReason).toUpperCase() : null;
   const pagesLabel = pageNumbers.length > 0 ? `Pages ${pageNumbers[0]}–${pageNumbers[pageNumbers.length - 1]}` : 'unknown pages';
 
+  if (finishReason === 'RECITATION' && !blockReason) {
+    if (pageNumbers.length > 1) {
+      return {
+        kind: 'RECITATION_NEEDS_BISECTION',
+        finishReason,
+        blockReason: null,
+        shouldBisect: true,
+        isRecitation: true,
+        userMessage: `[${model}] Gemini RECITATION filter triggered on multi-page Batch ${batchIndex + 1} (${pagesLabel}); bisecting to isolate affected page(s).`,
+      };
+    }
+    return {
+      kind: 'RECITATION_SINGLE_PAGE',
+      finishReason,
+      blockReason: null,
+      shouldBisect: false,
+      isRecitation: true,
+      userMessage: `[${model}] Gemini RECITATION filter triggered on single-page Batch ${batchIndex + 1} (${pagesLabel}); switching to paraphrased recovery prompt / local text extraction.`,
+    };
+  }
+
   if (blockReason || SAFETY_OR_POLICY_FINISH_REASONS.has(finishReason)) {
     const reasonDetail = blockReason ? `blockReason=${blockReason}` : `finishReason=${finishReason}`;
     return {
@@ -218,6 +250,7 @@ export function classifyEmptyGeminiCandidate(
       finishReason,
       blockReason,
       shouldBisect: false,
+      isRecitation: false,
       userMessage: `[${model}] Response blocked by safety/policy (${reasonDetail}) on Batch ${batchIndex + 1} (${pagesLabel}). Not a batch-size issue; stopped safely without bisection.`,
     };
   }
@@ -228,6 +261,7 @@ export function classifyEmptyGeminiCandidate(
       finishReason,
       blockReason: null,
       shouldBisect: true,
+      isRecitation: false,
       userMessage: `[${model}] Empty candidate text (finishReason=${finishReason}) on multi-page Batch ${batchIndex + 1} (${pagesLabel}); bisecting into smaller page slices.`,
     };
   }
@@ -237,6 +271,7 @@ export function classifyEmptyGeminiCandidate(
     finishReason,
     blockReason: null,
     shouldBisect: false,
+    isRecitation: false,
     userMessage: `[${model}] Empty candidate text (finishReason=${finishReason}) on single-page Batch ${batchIndex + 1} (${pagesLabel}); cannot bisect further.`,
   };
 }
@@ -380,7 +415,9 @@ export interface VisionBatchResult {
   | 'FAILED'
   | 'OCR_FALLBACK_REQUIRED'
   | 'BILLING_ERROR'
-  | 'TRUNCATED_NEEDS_BISECTION';
+  | 'TRUNCATED_NEEDS_BISECTION'
+  | 'RECITATION_SINGLE_PAGE';
+  extractionMethod?: BatchExtractionMethod;
   ocrFallbackPages: number[];
   errorMessage?: string | null;
   quotaKind?: GeminiErrorKind | null;
@@ -442,6 +479,10 @@ export interface GeminiVisionOptions {
   interBatchDelayMs?: number;
   /** Optional per-request HTTP timeout cap (ms) to prevent a hung Gemini call from exceeding the serverless invocation budget. */
   requestTimeoutMs?: number;
+  /** Prompt variant: STANDARD (default) or RECITATION_PARAPHRASED (for isolated RECITATION recovery without verbatim copying). */
+  promptMode?: 'STANDARD' | 'RECITATION_PARAPHRASED';
+  /** Optional custom local PDF text extractor for single-page RECITATION fallback testing. */
+  customLocalTextExtractor?: (pdfSliceBuffer: Buffer, pageNumber: number) => Promise<string | null>;
   onBatchComplete?: (batchResult: VisionBatchResult) => void;
   /**
    * Offline testing / simulation hook. When provided, HTTP calls to Gemini are NOT executed.
@@ -634,6 +675,134 @@ STRICT EXTRACTION RULES:
 5. Extract each genuinely distinct eligibility/submission/contract requirement separately with exact clause number, page number, and word-for-word quotation; avoid emitting duplicate criteria when the identical condition repeats across sections. Never infer or mark a requirement as PASS.
 6. If a digit, cell, or column alignment is blurry or uncertain, set "uncertainty_flag" to "UNCLEAR_SCAN" or "AMBIGUOUS_VALUE" with a brief "uncertainty_reason" — never guess a verified figure.
 7. Every "verbatim_quote" must appear word-for-word on that page (${startPage}..${endPage}). Group order: Financial first, Technical second, Others third.`;
+}
+
+/**
+ * Revised extraction prompt for single-page RECITATION recovery (Phase D4.4.39):
+ * Requests concise, factual, paraphrased structured extraction instead of verbatim reproduction
+ * of published government standard/GCC boilerplate, while preserving exact page provenance,
+ * clause numbers, numeric figures, units, and tables.
+ */
+export function buildRecitationSafeExtractionPrompt(pageNumbers: number[]): string {
+  const startPage = pageNumbers[0] ?? 1;
+  const endPage = pageNumbers[pageNumbers.length - 1] ?? startPage;
+  const pageListStr = pageNumbers.join(', ');
+  return `You are an expert Government Tender Eligibility & Technical Auditor analyzing PDF page(s) [${pageListStr}].
+IMPORTANT RECITATION-SAFE MODE:
+- Do NOT copy or reproduce long verbatim passages from standard specifications, GCC, or published boilerplate text.
+- Instead, extract ONLY concise, factual, paraphrased summaries of eligibility requirements, numeric thresholds, units, dates, clause numbers, and structured table entries.
+- For "verbatim_quote", provide a brief factual paraphrase (<= 20 words) capturing the exact clause number and numeric threshold/unit rather than copying paragraphs verbatim.
+- Preserve exact "source_page" (${startPage}..${endPage}), "clause_number", "extracted_numeric_value", and "extracted_unit".
+- If the page contains only standard non-eligibility boilerplate/specifications with no qualification requirements, return "extracted_clauses": [], "structured_tables": [], and mark "has_qualification_criteria": false in "pages_processed".
+- Return ONLY a single valid JSON object matching the standard schema: { "pages_processed": [...], "structural_anchors": [...], "structured_tables": [...], "extracted_clauses": [...] }.`;
+}
+
+/**
+ * Local pure-JS PDF text extraction fallback for an isolated single-page RECITATION block.
+ * Never fabricates text: requires at least 40 non-whitespace characters of real embedded PDF text.
+ * Returns null if the page is scanned/image-only or unreadable so it remains explicitly unresolved.
+ */
+export async function extractSinglePageWithLocalPdfText(
+  slicedBuffer: Buffer,
+  pageNumber: number,
+  range: BatchPageRange,
+  customExtractor?: (pdfSliceBuffer: Buffer, pageNumber: number) => Promise<string | null>
+): Promise<VisionBatchResult | null> {
+  let rawText = '';
+  try {
+    if (customExtractor) {
+      rawText = (await customExtractor(slicedBuffer, pageNumber)) || '';
+    } else {
+      const modName = 'unpdf';
+      const unpdf: any = await import(/* webpackIgnore: true */ modName).catch(() => null);
+      if (unpdf && unpdf.getDocumentProxy && unpdf.extractText) {
+        const uint8 = new Uint8Array(slicedBuffer.byteLength);
+        uint8.set(slicedBuffer);
+        const pdf = await unpdf.getDocumentProxy(uint8);
+        const { text } = await unpdf.extractText(pdf, { mergePages: true });
+        rawText = Array.isArray(text) ? text.join('\n') : String(text || '');
+      }
+    }
+  } catch (err: any) {
+    console.warn(`[LOCAL_PDF_TEXT_FALLBACK] Extraction error on page ${pageNumber}: ${err?.message || err}`);
+    return null;
+  }
+
+  const normalized = rawText.replace(/\s+/g, ' ').trim();
+  if (normalized.length < 40) {
+    // Scanned / image-only / empty text layer — cannot validate content locally; keep unresolved!
+    return null;
+  }
+
+  // Detect any genuine qualification/eligibility lines in the real extracted text without fabricating data
+  const lines = rawText
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l.length >= 15);
+  const financialRx = /\b(?:turnover|net\s*worth|solvency|bid\s*capacity|earnest\s+money|emd|bank\s+guarantee|crore|lakh)\b/i;
+  const technicalRx = /\b(?:similar\s+work|work\s+experience|o&m|pipeline|wtp|stp|mld|kwh|commission(?:ed|ing)|completion\s+certificate)\b/i;
+  const othersRx = /\b(?:eligibility|pre-?qualification|qualifying\s+criteria|joint\s+venture|consortium|blacklist|debar|registration|licen[cs]e)\b/i;
+
+  const extractedClauses: ExtractedClauseItem[] = [];
+  for (const line of lines) {
+    const isFin = financialRx.test(line);
+    const isTech = technicalRx.test(line);
+    const isOther = othersRx.test(line);
+    if (!isFin && !isTech && !isOther) continue;
+    if (extractedClauses.length >= 8) break;
+    const criterionType: CriterionType = isFin ? 'FINANCIAL' : isTech ? 'TECHNICAL' : 'OTHERS';
+    const snippet = line.length > 220 ? `${line.slice(0, 217)}...` : line;
+    extractedClauses.push({
+      criterion_type: criterionType,
+      clause_number: null,
+      source_page: pageNumber,
+      verbatim_quote: snippet,
+      summary: `[Local PDF text recovery] ${snippet}`,
+      materiality: 'INFORMATIONAL',
+      parameter_key: null,
+      extracted_numeric_value: null,
+      extracted_unit: null,
+      confidence: 0.75,
+      taxonomy_group: criterionType === 'OTHERS' ? 'OTHER_ELIGIBILITY' : criterionType,
+    });
+  }
+
+  return {
+    batchIndex: range.batchIndex,
+    startPage: pageNumber,
+    endPage: pageNumber,
+    pageNumbers: [pageNumber],
+    modelUsed: 'local-pdf-text-fallback',
+    extractionMethod: 'LOCAL_PDF_TEXT',
+    finishReason: 'LOCAL_PDF_TEXT_RECOVERY',
+    pages_processed: [
+      {
+        page_number: pageNumber,
+        is_scanned_or_degraded: false,
+        detected_category:
+          extractedClauses.length > 0 ? extractedClauses[0].criterion_type : 'OTHERS',
+        has_tables: false,
+        has_qualification_criteria: extractedClauses.length > 0,
+      },
+    ],
+    structural_anchors: [],
+    structured_tables: [],
+    extracted_clauses: extractedClauses,
+    token_metrics: {
+      promptTokenCount: 0,
+      candidatesTokenCount: 0,
+      thinkingTokenCount: 0,
+      totalTokenCount: 0,
+      estimatedMarketValueUsd: 0,
+      payableCostUsd: 0,
+      costUsd: 0,
+      latencyMs: 0,
+    },
+    attempts: [],
+    status: 'SUCCESS',
+    ocrFallbackPages: [],
+    errorMessage: null,
+  };
 }
 
 // ─── RUNTIME SCHEMA VALIDATION ──────────────────────────────────────────────
@@ -1118,7 +1287,10 @@ export async function extractBatchWithGeminiVision(
 
   const maxRetries = Math.min(Math.max(0, options?.maxRetries ?? 2), MAX_FREE_TIER_RETRIES);
   const b64Pdf = pdfSliceBuffer.toString('base64');
-  const prompt = buildVisionExtractionPrompt(pageNumbers);
+  const prompt =
+    options?.promptMode === 'RECITATION_PARAPHRASED'
+      ? buildRecitationSafeExtractionPrompt(pageNumbers)
+      : buildVisionExtractionPrompt(pageNumbers);
 
   let lastError: any = null;
   let lastQuotaKind: GeminiErrorKind | null = null;
@@ -1164,8 +1336,8 @@ export async function extractBatchWithGeminiVision(
         const defaultTimeoutMs = hasFallbackRemaining ? 20000 : 60000;
         const effectiveTimeoutMs =
           typeof options?.requestTimeoutMs === 'number' &&
-          Number.isFinite(options.requestTimeoutMs) &&
-          options.requestTimeoutMs > 0
+            Number.isFinite(options.requestTimeoutMs) &&
+            options.requestTimeoutMs > 0
             ? Math.min(defaultTimeoutMs, Math.max(5000, Math.trunc(options.requestTimeoutMs)))
             : defaultTimeoutMs;
 
@@ -1358,6 +1530,18 @@ export async function extractBatchWithGeminiVision(
               emptyClass.finishReason
             );
           }
+          if (emptyClass.kind === 'RECITATION_SINGLE_PAGE') {
+            // Single-page RECITATION: never repeat identical prompt; return distinct status for paraphrased/local fallback
+            return buildEmptyFailedBatch(
+              range,
+              pageNumbers,
+              model,
+              'RECITATION_SINGLE_PAGE',
+              attempts,
+              emptyClass.userMessage,
+              emptyClass.finishReason
+            );
+          }
           // Safety/policy block or single-page empty candidate: stop immediately without looping retries
           return buildEmptyFailedBatch(
             range,
@@ -1427,6 +1611,10 @@ export async function extractBatchWithGeminiVision(
           },
           attempts,
           status: ocrPages.length > 0 ? 'OCR_FALLBACK_REQUIRED' : 'SUCCESS',
+          extractionMethod:
+            options?.promptMode === 'RECITATION_PARAPHRASED'
+              ? 'GEMINI_VISION_PARAPHRASED'
+              : 'GEMINI_VISION',
           ocrFallbackPages: ocrPages,
           errorMessage: validation.errors.length > 0 ? validation.errors.join('; ') : null
         };
@@ -1742,6 +1930,10 @@ export interface ResumableExtractionOptions extends GeminiVisionOptions {
   minRemainingBudgetForNextBatchMs?: number;
   /** Optional already-loaded pdf-lib PDFDocument to avoid redundant full-PDF parsing per batch. */
   preloadedPdfDoc?: PDFDocument;
+  /** When true, explicitly requeues DEFERRED_FAILED batches back to RETRY_PENDING before processing. */
+  retryDeferredBatches?: boolean;
+  /** Optional specific deferred batch indices to requeue when retryDeferredBatches is true. */
+  retryDeferredBatchIndices?: number[];
   progressTracker?: ProcessingProgressTracker;
 }
 
@@ -1832,6 +2024,12 @@ export async function extractResumableMultiBatchDocument(
 
   if (!existing) {
     await store.save(state);
+  } else if (options?.retryDeferredBatches) {
+    const requeued = requeueDeferredBatchesForRetry(state, options.retryDeferredBatchIndices);
+    if (requeued !== state) {
+      state = requeued;
+      await store.save(state);
+    }
   }
   const tracker = options?.progressTracker;
   tracker?.setDocumentTotals(triage.totalPages, state.batches.length);
@@ -1846,8 +2044,8 @@ export async function extractResumableMultiBatchDocument(
       : Date.now();
   const minNextBatchHeadroomMs =
     typeof options?.minRemainingBudgetForNextBatchMs === 'number' &&
-    Number.isFinite(options.minRemainingBudgetForNextBatchMs) &&
-    options.minRemainingBudgetForNextBatchMs >= 0
+      Number.isFinite(options.minRemainingBudgetForNextBatchMs) &&
+      options.minRemainingBudgetForNextBatchMs >= 0
       ? options.minRemainingBudgetForNextBatchMs
       : 0;
   const interBatchDelayMs =
@@ -1894,6 +2092,7 @@ export async function extractResumableMultiBatchDocument(
     if (batchSpec.pageNumbers.length > 0 && batchSpec.pageNumbers.every(p => completedPagesSet.has(p))) {
       state = recordBatchSuccess(state, batchSpec.batchIndex, {
         modelUsed: 'checkpoint-reused',
+        extractionMethod: 'CHECKPOINT_REUSED',
         pagesProcessed: [],
         clauses: [],
         tables: [],
@@ -1952,12 +2151,12 @@ export async function extractResumableMultiBatchDocument(
     const batchCallOptions: ResumableExtractionOptions | undefined =
       Number.isFinite(maxInvocationDurationMs) && options?.requestTimeoutMs === undefined
         ? {
-            ...options,
-            requestTimeoutMs: Math.max(
-              5000,
-              maxInvocationDurationMs - (batchCallStartedAt - invocationStartedAt)
-            )
-          }
+          ...options,
+          requestTimeoutMs: Math.max(
+            5000,
+            maxInvocationDurationMs - (batchCallStartedAt - invocationStartedAt)
+          )
+        }
         : options;
     const batchResult = await extractBatchWithGeminiVision(sliceRes.slicedBuffer, range, batchCallOptions);
     executedBatches.push(batchResult);
@@ -2000,6 +2199,99 @@ export async function extractResumableMultiBatchDocument(
       }
     }
 
+    if (batchResult.status === 'RECITATION_SINGLE_PAGE') {
+      const targetPage = batchSpec.pageNumbers[0] ?? batchSpec.startPage;
+      let recoveredBatch: VisionBatchResult | null = null;
+
+      // Step 1: Try ONE paraphrased (non-verbatim) prompt on gemini-3.1-flash-lite — NEVER resend identical prompt
+      const remainingForRecoveryMs = Number.isFinite(maxInvocationDurationMs)
+        ? maxInvocationDurationMs - (Date.now() - invocationStartedAt)
+        : Number.POSITIVE_INFINITY;
+      if (!Number.isFinite(maxInvocationDurationMs) || remainingForRecoveryMs > 5000) {
+        const paraphrasedOpts: ResumableExtractionOptions = {
+          ...(batchCallOptions || options),
+          promptMode: 'RECITATION_PARAPHRASED',
+          maxRetries: 0,
+        };
+        const paraphrasedRes = await extractBatchWithGeminiVision(sliceRes.slicedBuffer, range, paraphrasedOpts);
+        executedBatches.push(paraphrasedRes);
+        if (paraphrasedRes.status === 'RATE_LIMITED' || paraphrasedRes.status === 'BILLING_ERROR') {
+          const errMsg =
+            paraphrasedRes.errorMessage || `Paraphrased recovery halted with status ${paraphrasedRes.status}`;
+          const isRecoverableTransientPause =
+            paraphrasedRes.status === 'RATE_LIMITED' &&
+            (paraphrasedRes.recommendedPauseStatus === 'PAUSED_RETRY' ||
+              paraphrasedRes.quotaKind === 'MODEL_OVERLOADED' ||
+              paraphrasedRes.quotaKind === 'RPM_RATE_LIMIT' ||
+              paraphrasedRes.quotaKind === 'TPM_RATE_LIMIT' ||
+              paraphrasedRes.quotaKind === 'TRANSIENT_RATE_LIMIT' ||
+              paraphrasedRes.quotaKind === 'HARD_QUOTA_EXHAUSTED');
+          state = isRecoverableTransientPause
+            ? recordBatchTransientPause(state, batchSpec.batchIndex, errMsg)
+            : recordBatchFailure(state, batchSpec.batchIndex, errMsg, false);
+          tracker?.recordBatchFailure(batchSpec.batchIndex, batchSpec.pageNumbers, errMsg, 'PAUSED');
+          await store.save(state);
+          haltedByRateOrBilling = true;
+          break;
+        }
+        if (paraphrasedRes.status === 'SUCCESS' || paraphrasedRes.status === 'OCR_FALLBACK_REQUIRED') {
+          recoveredBatch = {
+            ...paraphrasedRes,
+            extractionMethod: 'GEMINI_VISION_PARAPHRASED',
+          };
+        }
+      }
+
+      // Step 2: If Gemini Vision still blocked by RECITATION, attempt local pure-JS PDF text extraction
+      if (!recoveredBatch) {
+        const localRes = await extractSinglePageWithLocalPdfText(
+          sliceRes.slicedBuffer,
+          targetPage,
+          range,
+          options?.customLocalTextExtractor
+        );
+        if (localRes && localRes.status === 'SUCCESS') {
+          executedBatches.push(localRes);
+          recoveredBatch = localRes;
+        }
+      }
+
+      if (recoveredBatch) {
+        state = recordBatchSuccess(state, batchSpec.batchIndex, {
+          modelUsed: recoveredBatch.modelUsed,
+          extractionMethod: recoveredBatch.extractionMethod || 'GEMINI_VISION_PARAPHRASED',
+          pagesProcessed: recoveredBatch.pages_processed,
+          clauses: recoveredBatch.extracted_clauses,
+          tables: recoveredBatch.structured_tables,
+          anchors: recoveredBatch.structural_anchors,
+          promptTokens: recoveredBatch.token_metrics.promptTokenCount,
+          outputTokens: recoveredBatch.token_metrics.candidatesTokenCount,
+          thinkingTokens: recoveredBatch.token_metrics.thinkingTokenCount,
+        });
+        for (const p of batchSpec.pageNumbers) completedPagesSet.add(p);
+        await store.save(state);
+        tracker?.recordBatchComplete(
+          batchSpec.batchIndex,
+          batchSpec.pageNumbers,
+          `Recovered page ${targetPage} via ${recoveredBatch.extractionMethod || 'paraphrased fallback'} after Gemini RECITATION`
+        );
+        if (options?.onBatchComplete) {
+          options.onBatchComplete(recoveredBatch);
+        }
+        continue;
+      }
+
+      // Step 3: Neither paraphrased Vision nor local PDF text could capture readable content (e.g. scanned page).
+      // Durably defer this single-page batch as DEFERRED_FAILED so independent pending batches continue,
+      // while keeping the page explicitly unresolved and blocking final eligibility evaluation.
+      const deferErr =
+        `Single-page Batch ${batchSpec.batchIndex + 1} (Page ${targetPage}) blocked by Gemini RECITATION and unreadable via local PDF text extraction (scanned/image-only or empty text). Deferred as unresolved so remaining pages can continue.`;
+      state = recordBatchDeferredFailure(state, batchSpec.batchIndex, deferErr);
+      await store.save(state);
+      tracker?.recordBatchRetry(batchSpec.batchIndex, batchSpec.pageNumbers, deferErr);
+      continue;
+    }
+
     if (
       batchResult.status === 'RATE_LIMITED' ||
       batchResult.status === 'FAILED' ||
@@ -2033,6 +2325,7 @@ export async function extractResumableMultiBatchDocument(
 
     state = recordBatchSuccess(state, batchSpec.batchIndex, {
       modelUsed: batchResult.modelUsed,
+      extractionMethod: batchResult.extractionMethod || 'GEMINI_VISION',
       pagesProcessed: batchResult.pages_processed,
       clauses: batchResult.extracted_clauses,
       tables: batchResult.structured_tables,
