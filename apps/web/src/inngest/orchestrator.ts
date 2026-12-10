@@ -181,7 +181,7 @@ export const extractionOrchestrator = inngest.createFunction(
     id: 'tender-extraction-orchestrator',
     name: 'Tender Document Extraction Orchestrator',
     concurrency: {
-      limit: 10,
+      limit: 2,
     },
   },
   { event: 'tender/extraction.orchestrate' },

@@ -48,6 +48,12 @@ import {
 import { runHybridExtractionWorkflowHandler } from '../apps/web/src/inngest/hybridExtractionWorkflow';
 import { runAutomaticAssessmentForDurableJob } from '../apps/web/src/lib/new-eligibility/visionEligibilityPipeline';
 import { buildProgressSnapshotFromDurableJob } from '../apps/web/src/lib/new-eligibility/processingProgressTracker';
+import { serve } from 'inngest/next';
+import { Inngest } from 'inngest';
+import { inngest } from '../apps/web/src/inngest/client';
+import { extractionOrchestrator } from '../apps/web/src/inngest/orchestrator';
+import { extractionBatchWorker } from '../apps/web/src/inngest/batchWorker';
+import { hybridEligibilityExtractionWorkflow } from '../apps/web/src/inngest/hybridExtractionWorkflow';
 import type { BatchPageRange, VisionBatchResult } from '../apps/web/src/lib/new-eligibility/geminiVisionClient';
 import { calculateTokenCost } from '../apps/web/src/lib/new-eligibility/geminiVisionClient';
 
@@ -326,7 +332,7 @@ function digitalFinText(amountCr: number, extra = ''): string {
 }
 
 async function main() {
-  console.log('\n=== Phase D4.4.47 + D4.4.49 + E2E Durable Background Orchestration Test Suite (48 Tests) ===\n');
+  console.log('\n=== Phase D4.4.47 + D4.4.49 + E2E Durable Background Orchestration Test Suite (52 Tests) ===\n');
 
   // ── 0. Audit & configuration check ─────────────────────────────────────────
   await runTest('0. Audit: Inngest endpoint, concurrency/idempotency config & unconfigured key detection', () => {
@@ -2512,6 +2518,149 @@ async function main() {
     assert.ok(!/\bsetInterval\s*\(/.test(checkerSrc), 'Must use recursive setTimeout instead of setInterval');
     assert.ok(checkerSrc.includes('handoffToDurablePolling'));
     assert.ok(checkerSrc.includes('startPollingDurableJob'));
+  });
+
+  // ── 48. No Next.js middleware/rewrite blocks /api/inngest ────────────────
+  await runTest('48. No Next.js middleware/proxy/config rewrite intercepts /api/inngest & route registers nodejs runtime + 3 functions', () => {
+    const repoRoot = path.join(__dirname, '..');
+    const middlewareCandidates = [
+      path.join(repoRoot, 'apps', 'web', 'middleware.ts'),
+      path.join(repoRoot, 'apps', 'web', 'middleware.js'),
+      path.join(repoRoot, 'apps', 'web', 'src', 'middleware.ts'),
+      path.join(repoRoot, 'apps', 'web', 'src', 'middleware.js'),
+      path.join(repoRoot, 'apps', 'web', 'proxy.ts'),
+      path.join(repoRoot, 'apps', 'web', 'src', 'proxy.ts'),
+    ];
+    for (const candidate of middlewareCandidates) {
+      assert.strictEqual(fs.existsSync(candidate), false, `Unexpected middleware/proxy file: ${candidate}`);
+    }
+
+    const nextConfigSrc = fs.readFileSync(path.join(repoRoot, 'apps', 'web', 'next.config.js'), 'utf8');
+    assert.ok(!/\brewrites\b|\bredirects\b/.test(nextConfigSrc), 'next.config.js must not redirect/rewrite /api/inngest');
+
+    const inngestRouteSrc = fs.readFileSync(
+      path.join(repoRoot, 'apps', 'web', 'src', 'app', 'api', 'inngest', 'route.ts'),
+      'utf8'
+    );
+    assert.ok(inngestRouteSrc.includes("export const runtime = 'nodejs'"));
+    assert.ok(inngestRouteSrc.includes('export const maxDuration = 300'));
+    assert.ok(inngestRouteSrc.includes('extractionOrchestrator'));
+    assert.ok(inngestRouteSrc.includes('extractionBatchWorker'));
+    assert.ok(inngestRouteSrc.includes('hybridEligibilityExtractionWorkflow'));
+  });
+
+  // ── 49. Inngest serve() reaches SDK & rejects invalid/unsigned requests ──
+  await runTest('49. Inngest serve() handles /api/inngest directly without login redirect and rejects unsigned/invalid signatures', async () => {
+    const cloudClient = new Inngest({
+      id: inngest.id,
+      isDev: false,
+      eventKey: 'test-event-key-0123456789abcdef',
+    });
+    const functions = [
+      extractionOrchestrator,
+      extractionBatchWorker,
+      hybridEligibilityExtractionWorkflow,
+    ];
+    const cloudHandler = serve({
+      client: cloudClient,
+      signingKey: 'signkey-prod-0123456789abcdef0123456789abcdef',
+      functions,
+    });
+
+    const getUnsigned = await cloudHandler.GET(
+      new Request('https://preview.example.com/api/inngest', { method: 'GET' }) as any,
+      {}
+    );
+    assert.ok(getUnsigned.status !== 302 && getUnsigned.status !== 307, `Unexpected redirect ${getUnsigned.status}`);
+    assert.strictEqual(getUnsigned.headers.get('location'), null);
+    assert.strictEqual(getUnsigned.status, 401);
+    assert.strictEqual(getUnsigned.headers.get('x-inngest-sdk-handled'), 'true');
+    assert.ok((getUnsigned.headers.get('content-type') || '').includes('application/json'));
+
+    const postBadSig = await cloudHandler.POST(
+      new Request('https://preview.example.com/api/inngest', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-inngest-signature': 't=1700000000&s=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
+        },
+        body: JSON.stringify({}),
+      }) as any,
+      {}
+    );
+    assert.strictEqual(postBadSig.status, 401);
+    assert.strictEqual(postBadSig.headers.get('location'), null);
+    assert.strictEqual(postBadSig.headers.get('x-inngest-sdk-handled'), 'true');
+
+    const putUnsigned = await cloudHandler.PUT(
+      new Request('https://preview.example.com/api/inngest', { method: 'PUT' }) as any,
+      {}
+    );
+    assert.strictEqual(putUnsigned.status, 401);
+    assert.strictEqual(putUnsigned.headers.get('x-inngest-sdk-handled'), 'true');
+
+    // Also verify all 3 registered workflow functions introspect cleanly via SDK without login redirect
+    const devClient = new Inngest({ id: inngest.id, isDev: true });
+    const devHandler = serve({ client: devClient, functions });
+    const devGet = await devHandler.GET(
+      new Request('https://preview.example.com/api/inngest', { method: 'GET' }) as any,
+      {}
+    );
+    assert.strictEqual(devGet.status, 200);
+    assert.strictEqual(devGet.headers.get('x-inngest-sdk-handled'), 'true');
+    const devJson = await devGet.json();
+    assert.strictEqual(devJson.function_count, 3);
+  });
+
+  // ── 50. Unauthenticated pages & API auth guards remain intact ────────────
+  await runTest('50. App login gate and employee-scoped API authentication guards remain enforced', () => {
+    const repoRoot = path.join(__dirname, '..');
+    const pageSrc = fs.readFileSync(path.join(repoRoot, 'apps', 'web', 'src', 'app', 'page.tsx'), 'utf8');
+    assert.ok(pageSrc.includes('<LoginLanding'));
+
+    const routeSrc = fs.readFileSync(
+      path.join(repoRoot, 'apps', 'web', 'src', 'app', 'api', 'v1', '[...path]', 'route.ts'),
+      'utf8'
+    );
+    const matches = routeSrc.match(/if \(!session\)/g) || [];
+    assert.ok(matches.length >= 5, `Expected >= 5 API !session auth guards, found ${matches.length}`);
+    for (const protectedRoute of [
+      "subPath === 'tender/upload-url'",
+      "subPath === 'tender/job-status'",
+      "subPath === 'tender/job-result'",
+      "subPath === 'tender/start-durable-extraction'",
+    ]) {
+      const idx = routeSrc.indexOf(protectedRoute);
+      assert.ok(idx !== -1, `Missing route handler for ${protectedRoute}`);
+      assert.ok(
+        routeSrc.slice(idx, idx + 350).includes('if (!session)'),
+        `Missing !session 401 guard in ${protectedRoute}`
+      );
+    }
+  });
+
+  // ── 51. Inngest Free Tier concurrency limits (all <= 5) ──────────────────
+  await runTest('51. All registered Inngest functions stay within Free Tier concurrency limit (<= 5, orchestrator = 2)', () => {
+    const repoRoot = path.join(__dirname, '..');
+    const orchSrc = fs.readFileSync(path.join(repoRoot, 'apps', 'web', 'src', 'inngest', 'orchestrator.ts'), 'utf8');
+    const workerSrc = fs.readFileSync(path.join(repoRoot, 'apps', 'web', 'src', 'inngest', 'batchWorker.ts'), 'utf8');
+    const hybridSrc = fs.readFileSync(path.join(repoRoot, 'apps', 'web', 'src', 'inngest', 'hybridExtractionWorkflow.ts'), 'utf8');
+
+    const orchMatch = orchSrc.match(/concurrency:\s*\{\s*limit:\s*(\d+)/);
+    const workerMatch = workerSrc.match(/concurrency:\s*\{\s*limit:\s*(\d+)/);
+    const hybridMatch = hybridSrc.match(/concurrency:\s*\[\s*\{\s*limit:\s*(\d+)/);
+
+    assert.ok(orchMatch, 'Missing concurrency limit on extractionOrchestrator');
+    assert.ok(workerMatch, 'Missing concurrency limit on extractionBatchWorker');
+    assert.ok(hybridMatch, 'Missing concurrency limit on hybridEligibilityExtractionWorkflow');
+
+    const orchLimit = Number(orchMatch[1]);
+    const workerLimit = Number(workerMatch[1]);
+    const hybridLimit = Number(hybridMatch[1]);
+
+    assert.strictEqual(orchLimit, 2);
+    assert.ok(workerLimit <= 5, `batchWorker concurrency ${workerLimit} exceeds Free Tier limit 5`);
+    assert.ok(hybridLimit <= 5, `hybridExtractionWorkflow concurrency ${hybridLimit} exceeds Free Tier limit 5`);
   });
 
   console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
