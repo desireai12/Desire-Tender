@@ -30,6 +30,13 @@ import {
   MAX_TENDER_PDF_PAGES_D4,
   type DurableJobCheckpointEnvelope,
 } from '@/lib/new-eligibility/tenderStorageIsolation';
+import {
+  diagnoseInngestDurableConfig,
+  handleDurableJobResultLookup,
+  handleDurableJobStatusLookup,
+  handleStartDurableExtractionRequest,
+} from '@/lib/new-eligibility/durableHybridOrchestration';
+import { inngest } from '@/inngest/client';
 import { evaluatePreviewAdminLogin } from '@/lib/new-eligibility/previewAuthGuard';
 import { PDFDocument } from 'pdf-lib';
 import { ELIGIBILITY_CONFIG, resolveConfiguredEligibilityGeminiModel } from '@/lib/eligibility.config';
@@ -3436,55 +3443,92 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           { status: 401 }
         );
       }
-      const env = await storageService.downloadCheckpoint<DurableJobCheckpointEnvelope>(userId, jobId);
-      if (!env) {
+      const lookupRes = await handleDurableJobStatusLookup({
+        storage: storageService,
+        userId,
+        jobId,
+        includeResult: searchParams.get('include_result') === 'true',
+      });
+      return NextResponse.json(lookupRes.body, { status: lookupRes.httpStatus });
+    }
+
+    // ═══ GET DURABLE ASSESSMENT RESULT (POST-EXTRACTION STAGES 5-9) ════════
+    if (subPath === 'tender/job-result' && method === 'GET') {
+      if (!session) {
         return NextResponse.json(
-          { status: 'error', error_type: 'NOT_FOUND', message: `No durable checkpoint found for job ${jobId}.` },
-          { status: 404 }
+          { status: 'error', error_type: 'UNAUTHORIZED', message: 'Authentication required to inspect assessment results.' },
+          { status: 401 }
         );
       }
-      const batches = env.checkpointState?.batches || [];
-      const coverage = env.checkpointState ? evaluateCheckpointCoverage(env.checkpointState) : null;
-      const completedBatches = coverage ? coverage.completedBatches : batches.filter((b) => b.status === 'COMPLETED').length;
-      const failedBatches = coverage ? coverage.failedBatches.length : batches.filter((b) => b.status === 'FAILED' || b.status === 'DEFERRED_FAILED').length;
-      const deferredFailedBatches = coverage?.deferredFailedBatches?.length ?? batches.filter((b) => b.status === 'DEFERRED_FAILED').length;
-      const blockingFailedBatches = coverage?.blockingFailedBatches?.length ?? batches.filter((b) => b.status === 'FAILED').length;
-      const pagesExtractedSuccessfully = coverage?.pagesExtractedSuccessfully ?? coverage?.terminalPagesCount ?? 0;
-      const pagesTotal = coverage?.pagesTotal ?? env.checkpointState?.totalPages ?? 0;
-      const pagesPending = coverage?.pagesPending ?? Math.max(0, pagesTotal - pagesExtractedSuccessfully);
-      const pagesRetryPending = coverage?.pagesRetryPending ?? 0;
-      const pagesFailed = coverage?.pagesFailed ?? 0;
-      const pagesUnresolved = coverage?.pagesUnresolved ?? Math.max(0, pagesTotal - pagesExtractedSuccessfully);
-      return NextResponse.json({
-        status: 'success',
-        job: {
-          job_id: env.jobId,
-          storage_path: env.storagePath,
-          filename: env.filename,
-          tender_title: env.tenderTitle,
-          project_category: env.projectCategory,
-          jv_mode: env.jvMode,
-          jv_partner_id: env.jvPartnerId || '',
-          status: env.status,
-          pause_reason: env.pauseReason,
-          quota_state: env.quotaState,
-          total_pages: pagesTotal,
-          pages_total: pagesTotal,
-          pages_processed: pagesExtractedSuccessfully,
-          pages_extracted_successfully: pagesExtractedSuccessfully,
-          pages_pending: pagesPending,
-          pages_retry_pending: pagesRetryPending,
-          pages_failed: pagesFailed,
-          pages_unresolved: pagesUnresolved,
-          total_batches: batches.length,
-          completed_batches: completedBatches,
-          failed_batches: failedBatches,
-          deferred_failed_batches: deferredFailedBatches,
-          blocking_failed_batches: blockingFailedBatches,
-          resumable: env.status === 'PAUSED_CONTINUE' || env.status === 'PAUSED_QUOTA' || env.status === 'PAUSED_RETRY' || env.status === 'READING',
-          updated_at: env.updatedAt,
-        },
+      const searchParams = req.nextUrl?.searchParams || (req.url ? new URL(req.url, 'http://localhost:3000').searchParams : new URLSearchParams());
+      const jobId = String(searchParams.get('job_id') || '').trim();
+      const storageService = createScopedTenderStorageService();
+      if (!storageService) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'STORAGE_UNAVAILABLE', message: 'Private checkpoint storage is unavailable.' },
+          { status: 503 }
+        );
+      }
+      const userId = extractAuthenticatedUserId(session);
+      if (!userId) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'AUTH_SESSION_INVALID', message: 'Authenticated session is missing employee identity.' },
+          { status: 401 }
+        );
+      }
+      const resultRes = await handleDurableJobResultLookup({
+        storage: storageService,
+        userId,
+        jobId,
       });
+      return NextResponse.json(resultRes.body, { status: resultRes.httpStatus });
+    }
+
+    // ═══ START DURABLE HYBRID BACKGROUND EXTRACTION (PHASE D4.4.47) ═════════
+    if (subPath === 'tender/start-durable-extraction' && method === 'POST') {
+      if (!session) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'UNAUTHORIZED', message: 'Authentication required to start background extraction.' },
+          { status: 401 }
+        );
+      }
+      const userId = extractAuthenticatedUserId(session);
+      if (!userId) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'AUTH_SESSION_INVALID', message: 'Authenticated session is missing employee identity.' },
+          { status: 401 }
+        );
+      }
+
+      const inngestDiag = diagnoseInngestDurableConfig();
+      if (!inngestDiag.configured) {
+        return NextResponse.json(
+          {
+            status: 'error',
+            error_type: 'DURABLE_ORCHESTRATION_NOT_CONFIGURED',
+            message: `Durable background orchestration is not configured on this server (missing: ${inngestDiag.missingVars.join(', ')}).`,
+            missing_vars: inngestDiag.missingVars,
+          },
+          { status: 503 }
+        );
+      }
+
+      const storageService = createScopedTenderStorageService();
+      if (!storageService) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'STORAGE_UNAVAILABLE', message: 'Private checkpoint storage is unavailable.' },
+          { status: 503 }
+        );
+      }
+
+      const startRes = await handleStartDurableExtractionRequest({
+        storage: storageService,
+        inngestDiag,
+        userId,
+        body,
+        sendEvent: event => inngest.send(event),
+      });
+      return NextResponse.json(startRes.body, { status: startRes.httpStatus });
     }
 
     // ═══ TENDER ANALYZE ═══════════════════════════════════════════════════════

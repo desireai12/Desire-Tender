@@ -14,6 +14,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { PageDisposition } from './dbTypes';
 import type { AdaptiveBatchSpec } from './pdfPageTriage';
+import type { IntelligentBatchMode, PdfIntelligenceAnalysisResult } from './pdfIntelligenceAnalyser';
 
 export type CheckpointBatchStatus =
   | 'PENDING'
@@ -26,6 +27,10 @@ export type CheckpointBatchStatus =
 export type BatchExtractionMethod =
   | 'GEMINI_VISION'
   | 'GEMINI_VISION_PARAPHRASED'
+  | 'GEMINI_TEXT_ONLY'
+  | 'GEMINI_TEXT_PARAPHRASED'
+  | 'HYBRID_TEXT_ESCALATED_TO_VISION'
+  | 'LOCAL_INTELLIGENCE_LOW_RELEVANCE'
   | 'LOCAL_PDF_TEXT'
   | 'OCR_FALLBACK'
   | 'CHECKPOINT_REUSED';
@@ -41,6 +46,11 @@ export interface CheckpointBatchRecord {
   attemptCount: number;
   modelUsed?: string | null;
   extractionMethod?: BatchExtractionMethod | null;
+  batchMode?: IntelligentBatchMode;
+  linkedCorrigendaPages?: number[];
+  escalatedFromText?: boolean;
+  escalationReason?: string | null;
+  batchReason?: string | null;
   completedAt?: string | null;
   lastError?: string | null;
   deferredReason?: string | null;
@@ -53,6 +63,12 @@ export interface ExtractionCheckpointState {
   documentSha256: string;
   filename: string;
   totalPages: number;
+  intelligencePlanVersion?: string | null;
+  locallyAccountedLowRelevancePages?: number[];
+  humanReviewRequiredPages?: number[];
+  escalatedToVisionPages?: number[];
+  textBatchCount?: number;
+  visionBatchCount?: number;
   pageDispositions: Record<number, PageDisposition>;
   batches: CheckpointBatchRecord[];
   extractedClauses: Array<Record<string, any>>;
@@ -549,6 +565,11 @@ export function bisectBatchInCheckpoint(
     status: 'PENDING',
     attemptCount: 0,
     modelUsed: null,
+    batchMode: target.batchMode,
+    linkedCorrigendaPages: target.linkedCorrigendaPages ? [...target.linkedCorrigendaPages] : undefined,
+    escalatedFromText: target.escalatedFromText,
+    escalationReason: target.escalationReason ?? null,
+    batchReason: target.batchReason ?? null,
     completedAt: null,
     lastError: null,
     clausesCount: 0,
@@ -565,6 +586,11 @@ export function bisectBatchInCheckpoint(
     status: 'PENDING',
     attemptCount: 0,
     modelUsed: null,
+    batchMode: target.batchMode,
+    linkedCorrigendaPages: target.linkedCorrigendaPages ? [...target.linkedCorrigendaPages] : undefined,
+    escalatedFromText: target.escalatedFromText,
+    escalationReason: target.escalationReason ?? null,
+    batchReason: target.batchReason ?? null,
     completedAt: null,
     lastError: null,
     clausesCount: 0,
@@ -688,5 +714,140 @@ export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): Ch
     deferredFailedBatches,
     blockingFailedBatches,
     reason
+  };
+}
+
+/**
+ * Escalates a TEXT_ONLY_SEMANTIC batch to VISION_MULTIMODAL durably without discarding
+ * completed batches or duplicating extracted clauses.
+ */
+export function escalateBatchToVisionInCheckpoint(
+  state: ExtractionCheckpointState,
+  batchIndex: number,
+  reason: string
+): ExtractionCheckpointState {
+  const target = state.batches.find(b => b.batchIndex === batchIndex);
+  if (!target) {
+    throw new Error(`[CHECKPOINT] Unknown batchIndex ${batchIndex}`);
+  }
+  if (target.status === 'COMPLETED') {
+    return state;
+  }
+
+  const nextDispositions: Record<number, PageDisposition> = { ...state.pageDispositions };
+  for (const pg of target.pageNumbers) {
+    if (
+      nextDispositions[pg] === 'PENDING' ||
+      nextDispositions[pg] === 'PROCESSING' ||
+      nextDispositions[pg] === 'FAILED'
+    ) {
+      nextDispositions[pg] = 'PROCESSING_RETRY';
+    }
+  }
+
+  const escalatedSet = new Set<number>(state.escalatedToVisionPages || []);
+  for (const pg of target.pageNumbers) escalatedSet.add(pg);
+
+  const nextBatches = state.batches.map(b =>
+    b.batchIndex === batchIndex
+      ? {
+          ...b,
+          batchMode: 'VISION_MULTIMODAL' as const,
+          escalatedFromText: true,
+          escalationReason: reason,
+          status: 'RETRY_PENDING' as CheckpointBatchStatus,
+          lastError: reason,
+        }
+      : b
+  );
+
+  return {
+    ...state,
+    escalatedToVisionPages: Array.from(escalatedSet).sort((a, b) => a - b),
+    textBatchCount: nextBatches.filter(b => b.batchMode === 'TEXT_ONLY_SEMANTIC').length,
+    visionBatchCount: nextBatches.filter(b => (b.batchMode ?? 'VISION_MULTIMODAL') === 'VISION_MULTIMODAL').length,
+    pageDispositions: nextDispositions,
+    batches: nextBatches,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Initializes a versioned hybrid checkpoint state directly from a D4.4.45 PdfIntelligenceAnalysisResult.
+ * Low-relevance pages outside the Gemini queue are recorded in `locallyAccountedLowRelevancePages`
+ * with disposition `REVIEWED_NO_CRITERIA`, while all queued Gemini pages (including CONTEXT_REQUIRED,
+ * VISUAL_REVIEW_REQUIRED, and UNREADABLE) begin strictly as `PENDING` until extracted & validated.
+ */
+export function createHybridCheckpointStateFromIntelligencePlan(params: {
+  jobId: string;
+  filename: string;
+  analysis: PdfIntelligenceAnalysisResult;
+}): ExtractionCheckpointState {
+  const now = new Date().toISOString();
+  const { analysis } = params;
+  const lowRelSet = new Set<number>(
+    analysis.ledger
+      .filter(r => r.ledgerStatus === 'LOW_RELEVANCE_REVIEWED')
+      .map(r => r.pageNumber)
+  );
+  const humanReviewPages = analysis.ledger
+    .filter(r => r.reviewDisposition === 'HUMAN_REVIEW_REQUIRED')
+    .map(r => r.pageNumber)
+    .sort((a, b) => a - b);
+
+  const pageDispositions: Record<number, PageDisposition> = {};
+  for (let p = 1; p <= analysis.totalPages; p++) {
+    pageDispositions[p] = lowRelSet.has(p) ? 'REVIEWED_NO_CRITERIA' : 'PENDING';
+  }
+
+  const batches: CheckpointBatchRecord[] = analysis.extractionPlan.batches.map(b => ({
+    batchIndex: b.batchIndex,
+    pageNumbers: [...b.pageNumbers],
+    startPage: b.startPage,
+    endPage: b.endPage,
+    overlapPages: [...b.overlapPages],
+    priority:
+      b.priority === 'P1_CORRIGENDUM_AND_CRITICAL'
+        ? 'CRITICAL'
+        : b.priority === 'P3_CONTEXT_AND_REVIEW'
+          ? 'UNCERTAIN'
+          : 'STANDARD',
+    status: 'PENDING',
+    attemptCount: 0,
+    modelUsed: null,
+    extractionMethod: null,
+    batchMode: b.mode,
+    linkedCorrigendaPages: [...b.linkedCorrigendaPages],
+    escalatedFromText: false,
+    escalationReason: null,
+    batchReason: b.batchReason,
+    completedAt: null,
+    lastError: null,
+    clausesCount: 0,
+    tablesCount: 0,
+  }));
+
+  return {
+    jobId: params.jobId,
+    documentSha256: analysis.documentSha256,
+    filename: params.filename,
+    totalPages: analysis.totalPages,
+    intelligencePlanVersion: analysis.analysisVersion,
+    locallyAccountedLowRelevancePages: Array.from(lowRelSet).sort((a, b) => a - b),
+    humanReviewRequiredPages: humanReviewPages,
+    escalatedToVisionPages: [],
+    textBatchCount: batches.filter(b => b.batchMode === 'TEXT_ONLY_SEMANTIC').length,
+    visionBatchCount: batches.filter(b => b.batchMode === 'VISION_MULTIMODAL').length,
+    pageDispositions,
+    batches,
+    extractedClauses: [],
+    extractedTables: [],
+    extractedAnchors: [],
+    ocrFallbackPages: [],
+    totalPromptTokens: 0,
+    totalOutputTokens: 0,
+    totalThinkingTokens: 0,
+    createdAt: now,
+    updatedAt: now,
   };
 }

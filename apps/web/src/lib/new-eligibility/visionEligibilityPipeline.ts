@@ -17,6 +17,7 @@
 import type { PageDisposition } from './dbTypes';
 import {
   triagePdfPages,
+  type PageTriageRecord,
   type PdfTriageReport,
 } from './pdfPageTriage';
 import {
@@ -24,7 +25,21 @@ import {
   type GeminiVisionOptions,
   type ResumableExtractionOptions,
   type ResumableExtractionResult,
+  type VisionBatchResult,
 } from './geminiVisionClient';
+import {
+  reconstructTablesFromVision,
+  validateTableQuality,
+} from './tableReconstructor';
+import {
+  evaluateCheckpointCoverage,
+  type ExtractionCheckpointState,
+} from './extractionCheckpoint';
+import type { HybridConsolidatedResult } from './hybridExtractionEngine';
+import type {
+  DurableJobCheckpointEnvelope,
+  ScopedTenderStorageService,
+} from './tenderStorageIsolation';
 import {
   verifyCriterionEvidence,
   type VerificationResult,
@@ -123,6 +138,7 @@ export interface VisionEligibilityPipelineOptions
   geminiApiKey?: string;
   pageTexts?: VisionPipelinePageTextInput[];
   precomputedTriage?: PdfTriageReport;
+  precomputedExtractionResult?: ResumableExtractionResult;
   leadCompanyId?: string;
   /** Empty / undefined means DESIRE ALONE (no default partner is ever injected). */
   jvPartnerId?: string;
@@ -250,10 +266,12 @@ export async function runVisionEligibilityPipeline(
     progressTracker: tracker,
   };
 
-  const extractionResult = await extractResumableMultiBatchDocument(
-    pdfBuffer,
-    visionOpts
-  );
+  const extractionResult =
+    options.precomputedExtractionResult ??
+    (await extractResumableMultiBatchDocument(pdfBuffer, visionOpts));
+  if (options.precomputedExtractionResult?.checkpointState) {
+    tracker.hydrateFromCheckpoint(options.precomputedExtractionResult.checkpointState);
+  }
 
   const extractionIsComplete = isExtractionCoverageComplete(extractionResult?.coverage, triage.totalPages);
 
@@ -1162,5 +1180,275 @@ export function formatPipelineResponseForLegacyContract(
     rendered_text: renderedText,
     evaluation_report: evaluationReport,
     report: evaluationReport,
+  };
+}
+
+/**
+ * Converts a completed D4.4.46/D4.4.47 hybrid extraction checkpoint + consolidated
+ * criteria into a `PdfTriageReport` + `ResumableExtractionResult` consumable by
+ * `runVisionEligibilityPipeline()` without re-running Gemini extraction.
+ */
+export function buildResumableExtractionResultFromHybridCheckpoint(
+  state: ExtractionCheckpointState,
+  consolidated: HybridConsolidatedResult
+): {
+  triage: PdfTriageReport;
+  extractionResult: ResumableExtractionResult;
+} {
+  const coverage = evaluateCheckpointCoverage(state);
+  const ocrSet = new Set<number>(state.ocrFallbackPages || []);
+  const visionEscalatedSet = new Set<number>(state.escalatedToVisionPages || []);
+  const clausePages = new Set<number>();
+  for (const c of consolidated.clauses) {
+    if (typeof c.source_page === 'number' && c.source_page >= 1) {
+      clausePages.add(c.source_page);
+    }
+  }
+
+  const scannedPageNumbers = new Set<number>([...ocrSet, ...visionEscalatedSet]);
+  const visionBatchSet = new Set<number>();
+  for (const b of state.batches) {
+    if (b.batchMode === 'VISION_MULTIMODAL') {
+      for (const p of b.pageNumbers) visionBatchSet.add(p);
+    }
+  }
+
+  const pages: PageTriageRecord[] = [];
+  const pageTextMap: Record<number, string> = {};
+  const scannedOut: number[] = [];
+  const criticalOut: number[] = [];
+  const standardOut: number[] = [];
+
+  for (let p = 1; p <= state.totalPages; p++) {
+    const disp = state.pageDispositions[p];
+    const isScanned = scannedPageNumbers.has(p) || disp === 'NEEDS_REVIEW';
+    const isCritical = clausePages.has(p) || visionBatchSet.has(p);
+    if (isScanned) scannedOut.push(p);
+    else if (isCritical) criticalOut.push(p);
+    else standardOut.push(p);
+
+    const matchingTexts = consolidated.clauses
+      .filter(c => c.source_page === p && c.verbatim_quote)
+      .map(c => c.verbatim_quote);
+    const snippet = matchingTexts.join('\n');
+    pageTextMap[p] = snippet;
+
+    pages.push({
+      pageNumber: p,
+      charCount: snippet.length,
+      textPreview: snippet.slice(0, 200),
+      fullPageText: snippet,
+      isScannedOrImageOnly: isScanned,
+      hasTableSignals: consolidated.reconstructedTables.some(
+        t => (t.stitchedFromPages || []).includes(p) || (p >= t.startPage && p <= t.endPage)
+      ),
+      hasQualificationSignals: clausePages.has(p),
+      hasAnnexureOrScheduleSignals: false,
+      hasJvSignals: false,
+      hasCorrigendumSignals: false,
+      triageDisposition: isScanned
+        ? 'SCANNED_NEEDS_VISION'
+        : isCritical
+          ? 'CRITICAL_VISION_REQUIRED'
+          : 'STANDARD_VISION_PENDING',
+      routingReason: disp ? `Hybrid checkpoint disposition: ${disp}` : 'Hybrid checkpoint page',
+    });
+  }
+
+  const triage: PdfTriageReport = {
+    totalPages: state.totalPages,
+    documentSha256: state.documentSha256,
+    pages,
+    pageTextMap,
+    skippedPagesCount: 0,
+    scannedPageNumbers: scannedOut,
+    criticalPageNumbers: criticalOut,
+    uncertainPageNumbers: [],
+    standardPageNumbers: standardOut,
+    adaptiveBatches: state.batches.map(b => ({
+      batchIndex: b.batchIndex,
+      pageNumbers: [...b.pageNumbers],
+      startPage: b.startPage,
+      endPage: b.endPage,
+      overlapPages: [...b.overlapPages],
+      priority: b.priority || 'STANDARD',
+      batchReason: b.batchMode || 'HYBRID_CHECKPOINT_BATCH',
+    })),
+  };
+
+  const visionBatches: VisionBatchResult[] = state.batches.map(b => {
+    const model = b.modelUsed || 'gemini-3.1-flash-lite';
+    return {
+      batchIndex: b.batchIndex,
+      startPage: b.startPage,
+      endPage: b.endPage,
+      pageNumbers: [...b.pageNumbers],
+      modelUsed: model,
+      finishReason: 'STOP',
+      pages_processed: b.pageNumbers.map(pn => {
+        const pageClause = consolidated.clauses.find(c => c.source_page === pn);
+        const cat: 'FINANCIAL' | 'TECHNICAL' | 'OTHERS' | 'UNKNOWN' =
+          pageClause?.criterion_type === 'FINANCIAL' ||
+          pageClause?.criterion_type === 'TECHNICAL' ||
+          pageClause?.criterion_type === 'OTHERS'
+            ? pageClause.criterion_type
+            : 'UNKNOWN';
+        return {
+          page_number: pn,
+          is_scanned_or_degraded: ocrSet.has(pn),
+          detected_category: cat,
+          has_tables: consolidated.reconstructedTables.some(
+            t => (t.stitchedFromPages || []).includes(pn) || (pn >= t.startPage && pn <= t.endPage)
+          ),
+          has_qualification_criteria: clausePages.has(pn),
+        };
+      }),
+      structural_anchors: state.extractedAnchors
+        .filter(a => a._batchIndex === b.batchIndex)
+        .map(a => ({ ...(a as any) })),
+      structured_tables: state.extractedTables
+        .filter(t => t._batchIndex === b.batchIndex)
+        .map(t => ({ ...(t as any) })),
+      extracted_clauses: state.extractedClauses
+        .filter(c => c._batchIndex === b.batchIndex)
+        .map(c => ({ ...(c as any) })),
+      token_metrics: {
+        promptTokenCount: 0,
+        candidatesTokenCount: 0,
+        thinkingTokenCount: 0,
+        totalTokenCount: 0,
+        estimatedMarketValueUsd: 0,
+        payableCostUsd: 0,
+        costUsd: 0,
+        latencyMs: 0,
+      },
+      attempts: [],
+      status: b.status === 'COMPLETED' ? 'SUCCESS' : 'FAILED',
+      extractionMethod: b.extractionMethod || 'GEMINI_VISION',
+      ocrFallbackPages: b.pageNumbers.filter(pn => ocrSet.has(pn)),
+      errorMessage: b.lastError,
+    };
+  });
+
+  const fallbackReconstructed =
+    consolidated.reconstructedTables.length > 0
+      ? consolidated.reconstructedTables
+      : state.extractedTables.length > 0
+        ? reconstructTablesFromVision(state.extractedTables as any)
+        : [];
+  const tableQualitySummary: TableQualitySummary =
+    consolidated.tableQualitySummary ?? {
+      totalTables: fallbackReconstructed.length,
+      reliableTables: fallbackReconstructed.filter(
+        t => (t.qualityReport ?? validateTableQuality(t)).reliabilityStatus === 'RELIABLE'
+      ).length,
+      needsReviewTables: fallbackReconstructed.filter(
+        t => (t.qualityReport ?? validateTableQuality(t)).reliabilityStatus === 'NEEDS_REVIEW'
+      ).length,
+      unreliableTables: fallbackReconstructed.filter(
+        t => (t.qualityReport ?? validateTableQuality(t)).reliabilityStatus === 'UNRELIABLE'
+      ).length,
+      multiPageTables: fallbackReconstructed.filter(t => t.isMultiPage).length,
+    };
+
+  const extractionResult: ResumableExtractionResult = {
+    extraction: {
+      totalPages: state.totalPages,
+      totalBatches: state.batches.length,
+      batches: visionBatches,
+      all_clauses: consolidated.clauses as any,
+      all_anchors: consolidated.anchors as any,
+      all_tables: state.extractedTables as any,
+      reconstructed_tables: fallbackReconstructed,
+      table_quality_summary: tableQualitySummary,
+      page_dispositions: { ...state.pageDispositions },
+      ocr_fallback_pages: [...(state.ocrFallbackPages || [])],
+      total_prompt_tokens: state.totalPromptTokens || 0,
+      total_output_tokens: state.totalOutputTokens || 0,
+      total_thinking_tokens: state.totalThinkingTokens || 0,
+      estimated_market_value_usd: 0,
+      payable_cost_usd: 0,
+      total_cost_usd: 0,
+      total_attempts: state.batches.reduce((acc, b) => acc + Math.max(1, b.attemptCount || 1), 0),
+    },
+    checkpointState: state,
+    coverage,
+    reconstructedTables: fallbackReconstructed,
+    bisectedBatchesCount: state.batches.filter(b => b.batchReason && b.batchReason.includes('bisect')).length,
+  };
+
+  return { triage, extractionResult };
+}
+
+/**
+ * Automatically executes Stages 5-9 deterministic eligibility assessment + optional Free-Tier AI audit
+ * strictly after 100% page coverage is verified on a durable extraction job, and persists the final report
+ * into the employee's private Storage result object (`results/<jobId>.result.json`).
+ */
+export async function runAutomaticAssessmentForDurableJob(params: {
+  storage: ScopedTenderStorageService;
+  envelope: DurableJobCheckpointEnvelope;
+  consolidated: HybridConsolidatedResult;
+  pdfBuffer: Buffer;
+  pageTexts?: VisionPipelinePageTextInput[];
+  geminiApiKey?: string;
+  developerApiProjectTier?: 'FREE' | 'PAID' | 'PAYG' | 'UNKNOWN';
+  enableLiveGeminiSemanticCheck?: boolean;
+  modelName?: string;
+  pipelineDeps?: VisionPipelineDownstreamDeps;
+}): Promise<{
+  assessmentCompleted: boolean;
+  assessmentResultPath: string | null;
+  verdict: string;
+}> {
+  const state = params.envelope.checkpointState;
+  const coverage = evaluateCheckpointCoverage(state);
+  if (!isExtractionCoverageComplete(coverage, state.totalPages)) {
+    throw new Error(
+      `[ASSESSMENT_GATE_BLOCKED] Cannot run automatic eligibility assessment for job ${params.envelope.jobId}: ${coverage.reason}`
+    );
+  }
+
+  const { triage, extractionResult } = buildResumableExtractionResultFromHybridCheckpoint(
+    state,
+    params.consolidated
+  );
+
+  const pipelineRes = await runVisionEligibilityPipeline(params.pdfBuffer, {
+    tenderTitle: params.envelope.tenderTitle || params.envelope.filename,
+    filename: params.envelope.filename,
+    precomputedTriage: triage,
+    precomputedExtractionResult: extractionResult,
+    pageTexts: params.pageTexts,
+    jvPartnerId:
+      params.envelope.jvMode === 'with_jv' && params.envelope.jvPartnerId
+        ? params.envelope.jvPartnerId
+        : undefined,
+    geminiApiKey: params.geminiApiKey,
+    developerApiProjectTier: params.developerApiProjectTier ?? 'UNKNOWN',
+    enableLiveGeminiSemanticCheck: Boolean(params.enableLiveGeminiSemanticCheck),
+    modelName: params.modelName || 'gemini-3.1-flash-lite',
+    pipelineDeps: params.pipelineDeps,
+  });
+
+  const formatted = formatPipelineResponseForLegacyContract(pipelineRes, {
+    tenderId: params.envelope.jobId,
+    filename: params.envelope.filename,
+    projectCategory: params.envelope.projectCategory || 'EPC',
+  });
+
+  let assessmentResultPath: string | null = null;
+  if (typeof params.storage.uploadJobResult === 'function') {
+    assessmentResultPath = await params.storage.uploadJobResult(
+      params.envelope.userId,
+      params.envelope.jobId,
+      formatted as unknown as Record<string, unknown>
+    );
+  }
+
+  return {
+    assessmentCompleted: true,
+    assessmentResultPath,
+    verdict: String(formatted.verdict || ''),
   };
 }

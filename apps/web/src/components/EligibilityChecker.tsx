@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { API_BASE_URL } from '@/lib/api';
 import { getAuthHeaders, clearUserSession, clearAdminSession } from '@/lib/store';
 import {
@@ -49,6 +49,7 @@ import { EligibilityResultTabs } from './EligibilityResultTabs';
 import { ProcessingProgressPanel } from './ProcessingProgressPanel';
 import {
   ProcessingProgressTracker,
+  buildProgressSnapshotFromDurableJob,
   type TenderProcessingProgressSnapshot,
 } from '@/lib/new-eligibility/processingProgressTracker';
 
@@ -422,16 +423,36 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     jv_mode?: EvaluationJvMode;
     jv_partner_id?: string;
     status: string;
+    workflow_status?: string;
     pause_reason?: string | null;
     quota_state?: string;
     total_pages?: number;
     pages_processed?: number;
+    pages_unresolved?: number;
     completed_batches?: number;
     total_batches?: number;
+    assessment_completed?: boolean;
   } | null>(null);
 
   const RESUMABLE_JOB_STORAGE_KEY = 'desire_active_eligibility_job';
   const MAX_TENDER_PDF_BYTES_UI = 35 * 1024 * 1024; // 35 MB D4 maximum
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+
+  const stopPollingDurableJob = () => {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      stopPollingDurableJob();
+    };
+  }, []);
 
   const persistResumableJob = (job: typeof resumableJob) => {
     setResumableJob(job);
@@ -446,7 +467,134 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     } catch {}
   };
 
-  // Restore any paused/in-progress assessment checkpoint on browser refresh (Phase D4)
+  const applyCompletedReport = (data: any, hadStreamProgress = true) => {
+    const rep = data?.evaluation_report || data?.report;
+    if (!rep) return false;
+    if (data.pipeline) rep.pipeline = data.pipeline;
+    if (data.top_card) rep.top_card = data.top_card;
+    if (data.sections) rep.sections = data.sections;
+    if (data.rendered_text) rep.rendered_text = data.rendered_text;
+    if (data.verdict) rep.verdict = data.verdict;
+    if (rep.processing_progress) {
+      setProcessingProgress(rep.processing_progress);
+    } else if (!hadStreamProgress) {
+      setProcessingProgress(null);
+    }
+    if (!selectedJvPartnerId || rep?.jv_evaluation?.poolingPermitted === false) {
+      setActiveAnalysisOption('desire');
+    }
+    persistResumableJob(null);
+    setReport(rep);
+    setIsStoredReport(false);
+    setAnalysisError(null);
+    return true;
+  };
+
+  const startPollingDurableJob = (jobId: string, retryErrors = 0) => {
+    stopPollingDurableJob();
+    if (!isMountedRef.current || !jobId) return;
+
+    pollTimerRef.current = setTimeout(async () => {
+      if (!isMountedRef.current) return;
+      try {
+        const authHeaders = getAuthHeaders();
+        const resp = await fetch(
+          `${API_BASE_URL}/tender/job-status?job_id=${encodeURIComponent(jobId)}&include_result=true`,
+          {
+            credentials: 'include',
+            headers: authHeaders,
+          }
+        );
+
+        if (resp.status === 401) {
+          clearUserSession();
+          clearAdminSession();
+          stopPollingDurableJob();
+          setAnalyzing(false);
+          setAnalysisError('[UNAUTHORIZED] Session expired while tracking background job. Sign in again to restore progress.');
+          return;
+        }
+
+        const payload = await resp.json().catch(() => null);
+        if (!resp.ok || !payload?.job) {
+          if (retryErrors < 5 && isMountedRef.current) {
+            startPollingDurableJob(jobId, retryErrors + 1);
+            return;
+          }
+          stopPollingDurableJob();
+          setAnalyzing(false);
+          setAnalysisError(
+            `[${payload?.error_type || 'JOB_STATUS_ERROR'}] ${payload?.message || `Unable to retrieve durable job status (HTTP ${resp.status}).`}`
+          );
+          return;
+        }
+
+        const job = payload.job;
+        setProcessingProgress(buildProgressSnapshotFromDurableJob(job));
+
+        const wfStatus = String(job.workflow_status || job.status || '').toUpperCase();
+        if (wfStatus === 'EXTRACTION_COMPLETED') {
+          let resultPayload = payload.result || null;
+          if (!resultPayload && job.assessment_result_ready) {
+            const resFetch = await fetch(
+              `${API_BASE_URL}/tender/job-result?job_id=${encodeURIComponent(jobId)}`,
+              { credentials: 'include', headers: authHeaders }
+            );
+            if (resFetch.ok) {
+              const resJson = await resFetch.json().catch(() => null);
+              resultPayload = resJson?.result || null;
+            }
+          }
+          if (resultPayload && applyCompletedReport(resultPayload)) {
+            stopPollingDurableJob();
+            setAnalyzing(false);
+            return;
+          }
+          // Extraction finalized; downstream Stages 5-9 assessment still finalizing — keep polling briefly
+          if (isMountedRef.current) {
+            startPollingDurableJob(jobId, 0);
+          }
+          return;
+        }
+
+        persistResumableJob(job);
+
+        if (
+          wfStatus === 'PAUSED_QUOTA' ||
+          wfStatus === 'RETRY_PENDING' ||
+          wfStatus === 'INCOMPLETE_REVIEW_REQUIRED'
+        ) {
+          stopPollingDurableJob();
+          setAnalyzing(false);
+          setAnalysisError(null);
+          return;
+        }
+
+        if (wfStatus === 'FAILED') {
+          stopPollingDurableJob();
+          setAnalyzing(false);
+          setAnalysisError(
+            `[DURABLE_JOB_FAILED] ${job.pause_reason || 'Background extraction encountered a failure. You can inspect or retry from the saved checkpoint.'}`
+          );
+          return;
+        }
+
+        // QUEUED, RUNNING, WAITING_RATE_LIMIT -> continue background polling
+        if (isMountedRef.current) {
+          startPollingDurableJob(jobId, 0);
+        }
+      } catch {
+        if (retryErrors < 5 && isMountedRef.current) {
+          startPollingDurableJob(jobId, retryErrors + 1);
+          return;
+        }
+        stopPollingDurableJob();
+        setAnalyzing(false);
+      }
+    }, 4000);
+  };
+
+  // Restore any paused/in-progress/completed durable checkpoint on browser refresh (Phase D4)
   useEffect(() => {
     const restorePausedJob = async () => {
       try {
@@ -457,17 +605,35 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
         if (!saved?.job_id) return;
         setResumableJob(saved);
         const authHeaders = getAuthHeaders();
-        const resp = await fetch(`${API_BASE_URL}/tender/job-status?job_id=${encodeURIComponent(saved.job_id)}`, {
-          credentials: 'include',
-          headers: authHeaders,
-        });
+        const resp = await fetch(
+          `${API_BASE_URL}/tender/job-status?job_id=${encodeURIComponent(saved.job_id)}&include_result=true`,
+          {
+            credentials: 'include',
+            headers: authHeaders,
+          }
+        );
         if (resp.ok) {
           const payload = await resp.json().catch(() => null);
           if (payload?.job) {
-            if (payload.job.status === 'COMPLETED') {
+            const job = payload.job;
+            const wfStatus = String(job.workflow_status || job.status || '').toUpperCase();
+            if (wfStatus === 'EXTRACTION_COMPLETED' && payload.result) {
+              applyCompletedReport(payload.result);
+            } else if (job.status === 'COMPLETED' && !job.assessment_result_ready) {
               persistResumableJob(null);
+            } else if (
+              wfStatus === 'QUEUED' ||
+              wfStatus === 'RUNNING' ||
+              wfStatus === 'WAITING_RATE_LIMIT' ||
+              (wfStatus === 'EXTRACTION_COMPLETED' && !payload.result)
+            ) {
+              persistResumableJob(job);
+              setProcessingProgress(buildProgressSnapshotFromDurableJob(job));
+              setAnalyzing(true);
+              startPollingDurableJob(job.job_id, 0);
             } else {
-              persistResumableJob(payload.job);
+              persistResumableJob(job);
+              setProcessingProgress(buildProgressSnapshotFromDurableJob(job));
             }
           }
         }
@@ -520,6 +686,8 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
       return;
     }
 
+    let handoffToDurablePolling = false;
+    stopPollingDurableJob();
     setReport(null);
     setAnalyzing(true);
     setAnalysisError(null);
@@ -530,7 +698,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     clientTracker.startStage(
       'PDF_VALIDATION_AND_COUNTING',
       resumeTarget
-        ? `Resuming saved checkpoint (${resumeTarget.pages_processed ?? 0}/${resumeTarget.total_pages ?? '?'} pages already completed)...`
+        ? `Resuming saved durable job (${resumeTarget.pages_processed ?? 0}/${resumeTarget.total_pages ?? '?'} pages already completed)...`
         : 'Uploading PDF directly to private storage (0.0 / 35.0 MB)...'
     );
     setProcessingProgress(clientTracker.getSnapshot());
@@ -592,7 +760,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                     signedUploadSucceeded = true;
                     clientTracker.startStage(
                       'PDF_VALIDATION_AND_COUNTING',
-                      'PDF uploaded to private storage; starting server validation & Gemini Vision pipeline'
+                      'PDF uploaded to private storage; scheduling durable background workflow...'
                     );
                     setProcessingProgress(clientTracker.getSnapshot());
                     break;
@@ -639,6 +807,81 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
           directFormData.append('tender_title', tenderTitleInput);
           directFormData.append('jv_mode', jvValidation.jvMode);
           directFormData.append('jv_partner_id', jvValidation.effectiveJvPartnerId);
+        }
+      }
+
+      // Primary path: start durable server-side background extraction when private Storage path is ready
+      if (!directFormData && storagePath) {
+        const startRes = await fetch(`${API_BASE_URL}/tender/start-durable-extraction`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders,
+          },
+          body: JSON.stringify({
+            job_id: activeJobId,
+            storage_path: storagePath,
+            filename: activeFilename,
+            project_category: resumeTarget?.project_category || selectedCategory,
+            tender_title: resumeTarget?.tender_title || tenderTitleInput,
+            jv_mode: jvValidation.jvMode,
+            jv_partner_id: jvValidation.effectiveJvPartnerId,
+            retry_deferred_batches: Boolean(
+              resumeTarget &&
+                (resumeTarget.status === 'FAILED' ||
+                  resumeTarget.workflow_status === 'INCOMPLETE_REVIEW_REQUIRED')
+            ),
+          }),
+        });
+
+        const startData = await startRes.json().catch(() => null);
+        if (!startRes.ok || startData?.status === 'error') {
+          if (startRes.status === 401) {
+            clearUserSession();
+            clearAdminSession();
+          }
+          const errType = startData?.error_type || 'DURABLE_START_FAILED';
+          const errMsg =
+            startData?.message ||
+            `Failed to start durable background extraction (HTTP ${startRes.status}).`;
+          const fullMsg = `[${errType}] ${errMsg}`;
+          setAnalysisError(fullMsg);
+          setProcessingProgress(clientTracker.failStage('PDF_VALIDATION_AND_COUNTING', fullMsg, 'FAILED'));
+          setAnalyzing(false);
+          return;
+        }
+
+        const resolvedJobId = String(startData?.job_id || activeJobId || '');
+        if (startData?.already_completed && resolvedJobId) {
+          const doneResp = await fetch(
+            `${API_BASE_URL}/tender/job-status?job_id=${encodeURIComponent(resolvedJobId)}&include_result=true`,
+            { credentials: 'include', headers: authHeaders }
+          );
+          const donePayload = await doneResp.json().catch(() => null);
+          if (donePayload?.result && applyCompletedReport(donePayload.result)) {
+            setAnalyzing(false);
+            return;
+          }
+        }
+
+        const initialJob = startData?.job || {
+          job_id: resolvedJobId,
+          storage_path: storagePath,
+          filename: activeFilename,
+          tender_title: resumeTarget?.tender_title || tenderTitleInput,
+          project_category: resumeTarget?.project_category || selectedCategory,
+          jv_mode: jvValidation.jvMode,
+          jv_partner_id: jvValidation.effectiveJvPartnerId,
+          status: 'QUEUED',
+          workflow_status: 'QUEUED',
+        };
+        persistResumableJob(initialJob);
+        setProcessingProgress(buildProgressSnapshotFromDurableJob(initialJob));
+        if (resolvedJobId) {
+          handoffToDurablePolling = true;
+          startPollingDurableJob(resolvedJobId, 0);
+          return;
         }
       }
 
@@ -860,7 +1103,9 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
         return clientTracker.failStage('GEMINI_VISION_READING', errMsg, 'FAILED');
       });
     } finally {
-      setAnalyzing(false);
+      if (!handoffToDurablePolling) {
+        setAnalyzing(false);
+      }
     }
   };
 
@@ -1297,9 +1542,13 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
               <span className="px-2.5 py-0.5 rounded-full text-[11px] font-mono font-bold uppercase bg-amber-200 dark:bg-amber-900 text-amber-900 dark:text-amber-200">
                 {resumableJob.status === 'PAUSED_QUOTA'
                   ? 'Paused — API Quota'
-                  : resumableJob.status === 'PAUSED_RETRY'
+                  : resumableJob.status === 'PAUSED_RETRY' || resumableJob.workflow_status === 'RETRY_PENDING'
                     ? 'Paused — Retry Required'
-                    : 'Resumable Checkpoint Saved'}
+                    : resumableJob.workflow_status === 'INCOMPLETE_REVIEW_REQUIRED'
+                      ? 'Paused — Manual Review Required'
+                      : resumableJob.status === 'QUEUED' || resumableJob.workflow_status === 'QUEUED'
+                        ? 'Queued — Background Extraction'
+                        : 'Resumable Checkpoint Saved'}
               </span>
               <span className="text-xs font-semibold">{resumableJob.filename}</span>
             </div>

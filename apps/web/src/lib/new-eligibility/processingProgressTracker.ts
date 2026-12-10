@@ -483,3 +483,209 @@ export class ProcessingProgressTracker {
   }
 }
 
+/**
+ * Browser-safe projection from persisted `GET /api/v1/tender/job-status` payload
+ * into the 9-stage `TenderProcessingProgressSnapshot` rendered by `<ProcessingProgressPanel />`.
+ * Strictly prevents reporting 100% / COMPLETED until full extraction AND assessment complete.
+ */
+export function buildProgressSnapshotFromDurableJob(
+  job: Record<string, any>
+): TenderProcessingProgressSnapshot {
+  const filename = String(job?.filename || 'uploaded_document.pdf');
+  const totalPages = Math.max(0, Number(job?.pages_total ?? job?.total_pages ?? 0) || 0);
+  const pagesExtracted = Math.max(
+    0,
+    Number(job?.pages_extracted_successfully ?? job?.pages_processed ?? 0) || 0
+  );
+  const pagesRetryPending = Math.max(0, Number(job?.pages_retry_pending ?? 0) || 0);
+  const pagesFailed = Math.max(0, Number(job?.pages_failed ?? 0) || 0);
+  const pagesUnresolved = Math.max(
+    0,
+    Number(job?.pages_unresolved ?? Math.max(0, totalPages - pagesExtracted)) || 0
+  );
+  const totalBatches = Math.max(0, Number(job?.total_batches ?? 0) || 0);
+  const completedBatches = Math.max(0, Number(job?.completed_batches ?? 0) || 0);
+  const failedBatches = Math.max(0, Number(job?.failed_batches ?? 0) || 0);
+  const wfStatus = String(job?.workflow_status || job?.status || 'QUEUED').toUpperCase();
+  const assessmentCompleted = Boolean(job?.assessment_completed);
+  const extractionFinalized = Boolean(job?.finalized_at) || wfStatus === 'EXTRACTION_COMPLETED';
+  const fullyCompleted =
+    extractionFinalized &&
+    assessmentCompleted &&
+    totalPages > 0 &&
+    pagesExtracted >= totalPages &&
+    pagesUnresolved === 0 &&
+    failedBatches === 0;
+
+  const updatedAt = String(job?.updated_at || new Date().toISOString());
+  const batchModeLabel =
+    job?.current_batch_mode === 'TEXT_ONLY_SEMANTIC'
+      ? 'Text-only Gemini Flash-Lite'
+      : job?.current_batch_mode === 'VISION_MULTIMODAL'
+        ? 'Gemini Vision Multimodal'
+        : 'Hybrid Extraction';
+
+  const isPausedStatus =
+    wfStatus === 'PAUSED_QUOTA' ||
+    wfStatus === 'RETRY_PENDING' ||
+    wfStatus === 'PAUSED_RETRY' ||
+    wfStatus === 'WAITING_RATE_LIMIT' ||
+    wfStatus === 'INCOMPLETE_REVIEW_REQUIRED';
+  const isFailedStatus = wfStatus === 'FAILED';
+
+  const overallStatus: OverallProcessingStatus = fullyCompleted
+    ? 'COMPLETED'
+    : isFailedStatus
+      ? 'FAILED'
+      : isPausedStatus
+        ? wfStatus === 'INCOMPLETE_REVIEW_REQUIRED'
+          ? 'INCOMPLETE'
+          : 'PAUSED'
+        : 'RUNNING';
+
+  const planningReady = totalPages > 0 && totalBatches > 0;
+  const readingDone =
+    totalPages > 0 &&
+    pagesExtracted >= totalPages &&
+    pagesUnresolved === 0 &&
+    failedBatches === 0 &&
+    extractionFinalized;
+
+  let currentStage: ProcessingStageKey = 'PDF_UPLOADED';
+  if (fullyCompleted) {
+    currentStage = 'FINAL_REPORT_GENERATION';
+  } else if (readingDone) {
+    currentStage = 'AI_ELIGIBILITY_VERIFICATION';
+  } else if (planningReady || wfStatus === 'RUNNING' || isPausedStatus || isFailedStatus) {
+    currentStage = planningReady ? 'GEMINI_VISION_READING' : 'PDF_VALIDATION_AND_COUNTING';
+  }
+
+  const stages: ProcessingStageState[] = PROCESSING_STAGE_DEFINITIONS.map((def) => {
+    let status: ProcessingStageStatus = 'PENDING';
+    let detail: string | null = null;
+
+    if (def.key === 'PDF_UPLOADED') {
+      status = 'COMPLETED';
+      detail = `${filename} saved to private storage`;
+    } else if (def.key === 'PDF_VALIDATION_AND_COUNTING' || def.key === 'PAGE_PREPARATION_AND_BATCHING') {
+      if (planningReady) {
+        status = 'COMPLETED';
+        detail =
+          def.key === 'PDF_VALIDATION_AND_COUNTING'
+            ? `Validated ${totalPages} page(s)`
+            : `Planned ${totalBatches} intelligent batch(es)`;
+      } else if (isFailedStatus) {
+        status = 'FAILED';
+        detail = String(job?.pause_reason || 'Failed during PDF planning');
+      } else {
+        status = 'RUNNING';
+        detail = 'Queued in background worker — inspecting PDF structure...';
+      }
+    } else if (def.key === 'GEMINI_VISION_READING') {
+      if (readingDone) {
+        status = 'COMPLETED';
+        detail = `Extracted all ${pagesExtracted}/${totalPages} page(s) (${completedBatches}/${totalBatches} batches)`;
+      } else if (isFailedStatus) {
+        status = 'FAILED';
+        detail = String(job?.pause_reason || `Extraction failed (${pagesExtracted}/${totalPages} pages)`);
+      } else if (isPausedStatus) {
+        status = 'PAUSED';
+        detail = String(
+          job?.pause_reason ||
+            `Paused at ${pagesExtracted}/${totalPages} pages (${completedBatches}/${totalBatches} batches)`
+        );
+      } else if (planningReady) {
+        status = 'RUNNING';
+        detail = `${batchModeLabel}: ${pagesExtracted}/${totalPages} pages (${completedBatches}/${totalBatches} batches)`;
+      } else {
+        status = 'PENDING';
+      }
+    } else {
+      if (fullyCompleted) {
+        status = 'COMPLETED';
+        detail =
+          def.key === 'FINAL_REPORT_GENERATION'
+            ? 'Final Financial → Technical → Others report ready'
+            : 'Completed';
+      } else if (readingDone && !isFailedStatus) {
+        status = def.key === 'AI_ELIGIBILITY_VERIFICATION' ? 'RUNNING' : 'COMPLETED';
+        detail =
+          def.key === 'AI_ELIGIBILITY_VERIFICATION'
+            ? 'Running deterministic rules & company evidence matching...'
+            : 'Completed';
+      } else {
+        status = 'PENDING';
+      }
+    }
+
+    return {
+      key: def.key,
+      order: def.order,
+      label: def.label,
+      status,
+      detail,
+      startedAt: status === 'PENDING' ? null : updatedAt,
+      completedAt: status === 'COMPLETED' ? updatedAt : null,
+    };
+  });
+
+  const documentReadingPercent =
+    totalPages > 0 ? Math.min(100, Math.round((pagesExtracted / totalPages) * 100)) : 0;
+
+  let weightedScore = 0;
+  for (const def of PROCESSING_STAGE_DEFINITIONS) {
+    const st = stages.find((s) => s.key === def.key);
+    if (!st) continue;
+    if (def.key === 'GEMINI_VISION_READING') {
+      const frac = totalPages > 0 ? Math.min(1, pagesExtracted / totalPages) : st.status === 'COMPLETED' ? 1 : 0;
+      weightedScore += def.weight * frac;
+    } else if (st.status === 'COMPLETED') {
+      weightedScore += def.weight;
+    } else if (st.status === 'RUNNING') {
+      weightedScore += def.weight * 0.4;
+    }
+  }
+  const overallAssessmentPercent = fullyCompleted ? 100 : Math.min(99, Math.round(weightedScore));
+
+  const currentStageObj = stages.find((s) => s.key === currentStage);
+  const statusMessage = fullyCompleted
+    ? `Eligibility assessment complete (${totalPages}/${totalPages} pages verified).`
+    : String(
+        job?.pause_reason ||
+          currentStageObj?.detail ||
+          `Background extraction in progress (${pagesExtracted}/${totalPages || '?'} pages)...`
+      );
+
+  return {
+    filename,
+    overallStatus,
+    currentStage,
+    currentStageLabel: currentStageObj?.label || currentStage,
+    totalPages,
+    pagesProcessed: pagesExtracted,
+    pagesPending: pagesUnresolved,
+    pagesExtractedSuccessfully: pagesExtracted,
+    pagesRetryPending,
+    pagesFailed,
+    pagesUnresolved,
+    pagesTotal: totalPages,
+    documentReadingPercent,
+    overallAssessmentPercent,
+    processingPercent:
+      currentStage === 'GEMINI_VISION_READING' && totalPages > 0
+        ? documentReadingPercent
+        : overallAssessmentPercent,
+    totalBatches,
+    completedBatches,
+    failedBatches,
+    retryCount: 0,
+    resumedFromCheckpoint: completedBatches > 0,
+    currentBatchIndex: completedBatches < totalBatches ? completedBatches : null,
+    currentPageRange: null,
+    statusMessage,
+    errorMessage: isFailedStatus ? statusMessage : null,
+    stages,
+    updatedAt,
+  };
+}
+

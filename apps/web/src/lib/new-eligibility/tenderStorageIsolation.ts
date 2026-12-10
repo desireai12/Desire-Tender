@@ -88,6 +88,43 @@ export function buildScopedCheckpointPath(params: {
   return `${envPrefix}/${safeUserId}/checkpoints/${safeJobId}.json`;
 }
 
+export function buildScopedLockPath(params: {
+  userId: string;
+  jobId: string;
+  vercelEnv?: string;
+}): string {
+  const env = resolveTenderStorageEnvironment(params.vercelEnv);
+  const envPrefix = getStoragePrefixForEnvironment(env);
+  const safeUserId = sanitizeStorageSegment(params.userId, '');
+  if (!safeUserId) {
+    throw new Error('Authenticated employee_id is required to build a user-scoped lock path.');
+  }
+  const safeJobId = sanitizeStorageSegment(params.jobId, 'job');
+  return `${envPrefix}/${safeUserId}/locks/${safeJobId}.lock.json`;
+}
+
+export function buildScopedResultPath(params: {
+  userId: string;
+  jobId: string;
+  vercelEnv?: string;
+}): string {
+  const env = resolveTenderStorageEnvironment(params.vercelEnv);
+  const envPrefix = getStoragePrefixForEnvironment(env);
+  const safeUserId = sanitizeStorageSegment(params.userId, '');
+  if (!safeUserId) {
+    throw new Error('Authenticated employee_id is required to build a user-scoped result path.');
+  }
+  const safeJobId = sanitizeStorageSegment(params.jobId, 'job');
+  return `${envPrefix}/${safeUserId}/results/${safeJobId}.result.json`;
+}
+
+/**
+ * Safety window before lease expiry within which `releaseJobLock()` refuses unconditional
+ * `remove()` calls. Because `@supabase/storage-js` lacks `If-Match`/ETag conditional deletion,
+ * skipping deletion near expiry prevents a slow worker from deleting a replacement worker's lock.
+ */
+export const LOCK_RELEASE_SAFETY_MARGIN_MS = 15_000;
+
 export interface StoragePathValidationResult {
   ok: boolean;
   status: number;
@@ -148,6 +185,63 @@ export function validateScopedStoragePath(params: {
   return { ok: true, status: 200, cleanPath };
 }
 
+export type DurableWorkflowLifecycleStatus =
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'WAITING_RATE_LIMIT'
+  | 'PAUSED_QUOTA'
+  | 'RETRY_PENDING'
+  | 'EXTRACTION_COMPLETED'
+  | 'INCOMPLETE_REVIEW_REQUIRED'
+  | 'FAILED';
+
+export type LockAcquisitionStatus =
+  | 'ACQUIRED'
+  | 'ACTIVE_LEASE_HELD'
+  | 'STALE_LOCK_RECOVERY_REQUIRED';
+
+export interface JobLockAcquisitionResult {
+  acquired: boolean;
+  status: LockAcquisitionStatus;
+  existingLease?: JobLeaseRecord | null;
+  message?: string;
+}
+
+export interface JobLeaseRecord {
+  jobId: string;
+  userId: string;
+  environment: TenderStorageEnvironment;
+  workflowId: string;
+  workerToken: string;
+  acquiredAt: string;
+  leaseExpiresAt: string;
+}
+
+export interface DurableWorkflowMetadata {
+  workflowId: string;
+  lifecycleStatus: DurableWorkflowLifecycleStatus;
+  checkpointVersion: number;
+  completedStepIds: string[];
+  currentBatchMode: 'TEXT_ONLY_SEMANTIC' | 'VISION_MULTIMODAL' | null;
+  lastProgressAt: string | null;
+  nextRetryAt: string | null;
+  humanReviewRequiredPages: number[];
+  finalizedAt: string | null;
+  finalizedResultSummary?: {
+    clausesCount: number;
+    financialCount: number;
+    technicalCount: number;
+    othersCount: number;
+    tablesCount: number;
+    corrigendumOverridesCount: number;
+    finalizedOrder: ['Financial', 'Technical', 'Others'];
+  } | null;
+  downstreamAssessmentEligible: boolean;
+  assessmentCompleted?: boolean;
+  assessmentResultPath?: string | null;
+  lastError: string | null;
+}
+
 export interface ScopedTenderStorageService {
   readonly environment: TenderStorageEnvironment;
   readonly envPrefix: 'uploads' | 'preview-uploads';
@@ -164,6 +258,19 @@ export interface ScopedTenderStorageService {
   uploadCheckpoint(userId: string, jobId: string, payload: Record<string, unknown>): Promise<string>;
   downloadCheckpoint<T = Record<string, unknown>>(userId: string, jobId: string): Promise<T | null>;
   removeCheckpoint(userId: string, jobId: string): Promise<void>;
+  uploadJobResult?(userId: string, jobId: string, payload: Record<string, unknown>): Promise<string>;
+  downloadJobResult?<T = Record<string, unknown>>(userId: string, jobId: string): Promise<T | null>;
+  acquireJobLock?(
+    userId: string,
+    jobId: string,
+    lease: JobLeaseRecord
+  ): Promise<JobLockAcquisitionResult>;
+  releaseJobLock?(
+    userId: string,
+    jobId: string,
+    workerToken: string,
+    options?: { safetyMarginMs?: number }
+  ): Promise<{ released: boolean; reason: string } | void>;
 }
 
 export interface TenderStorageConfigDiagnostic {
@@ -206,6 +313,41 @@ export function diagnoseTenderStorageConfig(overrides?: {
     environment,
     missingVars,
   };
+}
+
+function extractStorageHttpStatus(err: unknown): number | null {
+  if (!err || typeof err !== 'object') return null;
+  const raw = (err as Record<string, unknown>).statusCode ?? (err as Record<string, unknown>).status;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string') {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/**
+ * Matches only genuine object-already-exists conflicts (`upsert: false`).
+ * Storage outages (500, 403, 429, network failures) must return false so callers fail loudly.
+ */
+export function isStorageObjectConflictError(err: unknown): boolean {
+  if (!err) return false;
+  const status = extractStorageHttpStatus(err);
+  if (status === 409) return true;
+  const msg = String((err as Record<string, unknown>)?.message ?? (err as Record<string, unknown>)?.error ?? err).toLowerCase();
+  return (
+    msg.includes('already exists') ||
+    msg.includes('resource already exists') ||
+    msg.includes('duplicate')
+  );
+}
+
+function isStorageObjectNotFoundError(err: unknown): boolean {
+  if (!err) return false;
+  const status = extractStorageHttpStatus(err);
+  if (status === 404) return true;
+  const msg = String((err as Record<string, unknown>)?.message ?? (err as Record<string, unknown>)?.error ?? err).toLowerCase();
+  return msg.includes('not found') || msg.includes('does not exist') || msg.includes('no such object');
 }
 
 /**
@@ -354,6 +496,158 @@ export function createScopedTenderStorageService(options?: {
       if (!check.ok) return;
       await bucket().remove([check.cleanPath]);
     },
+
+    async uploadJobResult(userId: string, jobId: string, payload: Record<string, unknown>) {
+      const resultPath = buildScopedResultPath({ userId, jobId, vercelEnv: env });
+      const check = validateScopedStoragePath({ userId, rawPath: resultPath, vercelEnv: env });
+      if (!check.ok) throw new Error(check.reason || 'Forbidden result path.');
+
+      const bytes = Buffer.from(JSON.stringify(payload), 'utf8');
+      const { error } = await bucket().upload(check.cleanPath, bytes, {
+        contentType: 'application/json',
+        upsert: true,
+      });
+      if (error) {
+        throw new Error(`Failed to persist assessment result ${jobId}: ${error.message}`);
+      }
+      return check.cleanPath;
+    },
+
+    async downloadJobResult<T = Record<string, unknown>>(userId: string, jobId: string): Promise<T | null> {
+      const resultPath = buildScopedResultPath({ userId, jobId, vercelEnv: env });
+      const check = validateScopedStoragePath({ userId, rawPath: resultPath, vercelEnv: env });
+      if (!check.ok) return null;
+
+      const { data, error } = await bucket().download(check.cleanPath);
+      if (error) {
+        if (isStorageObjectNotFoundError(error)) return null;
+        throw new Error(`Failed reading assessment result ${jobId}: ${error.message || String(error)}`);
+      }
+      if (!data) return null;
+      try {
+        return JSON.parse(await data.text()) as T;
+      } catch {
+        return null;
+      }
+    },
+
+    async acquireJobLock(userId: string, jobId: string, lease: JobLeaseRecord): Promise<JobLockAcquisitionResult> {
+      const lockPath = buildScopedLockPath({ userId, jobId, vercelEnv: env });
+      const check = validateScopedStoragePath({ userId, rawPath: lockPath, vercelEnv: env });
+      if (!check.ok) throw new Error(check.reason || 'Forbidden lock path.');
+
+      const readExisting = async (): Promise<JobLeaseRecord | null> => {
+        const { data, error } = await bucket().download(check.cleanPath);
+        if (error) {
+          if (isStorageObjectNotFoundError(error)) return null;
+          throw new Error(
+            `[STORAGE_LOCK_READ_ERROR] Failed reading existing lock ${jobId}: ${error.message || String(error)}`
+          );
+        }
+        if (!data) return null;
+        try {
+          return JSON.parse(await data.text()) as JobLeaseRecord;
+        } catch {
+          return null;
+        }
+      };
+
+      const bytes = Buffer.from(JSON.stringify(lease), 'utf8');
+      const firstAttempt = await bucket().upload(check.cleanPath, bytes, {
+        contentType: 'application/json',
+        upsert: false,
+      });
+      if (!firstAttempt.error) {
+        return { acquired: true, status: 'ACQUIRED' };
+      }
+
+      if (!isStorageObjectConflictError(firstAttempt.error)) {
+        const httpStatus = extractStorageHttpStatus(firstAttempt.error);
+        throw new Error(
+          `[STORAGE_LOCK_ERROR] Failed to acquire job lock ${jobId}${httpStatus ? ` (HTTP ${httpStatus})` : ''}: ${firstAttempt.error.message || String(firstAttempt.error)}`
+        );
+      }
+
+      // Genuine 409 / object-already-exists conflict: inspect current lease without deleting it.
+      // NOTE: `@supabase/storage-js` (`remove()`) does not support conditional If-Match / ETag deletion,
+      // so expired leases MUST fail closed instead of executing a non-atomic download -> remove -> upload race.
+      const existing = await readExisting();
+      if (
+        existing &&
+        Number.isFinite(Date.parse(existing.leaseExpiresAt)) &&
+        Date.parse(existing.leaseExpiresAt) > Date.now()
+      ) {
+        return {
+          acquired: false,
+          status: 'ACTIVE_LEASE_HELD',
+          existingLease: existing,
+          message: `Active lease is held by worker ${existing.workerToken} until ${existing.leaseExpiresAt}.`,
+        };
+      }
+
+      return {
+        acquired: false,
+        status: 'STALE_LOCK_RECOVERY_REQUIRED',
+        existingLease: existing,
+        message:
+          'Lock object exists with an expired or unreadable lease; refusing non-atomic deletion without Storage If-Match/ETag CAS support.',
+      };
+    },
+
+    async releaseJobLock(
+      userId: string,
+      jobId: string,
+      workerToken: string,
+      options?: { safetyMarginMs?: number }
+    ) {
+      const lockPath = buildScopedLockPath({ userId, jobId, vercelEnv: env });
+      const check = validateScopedStoragePath({ userId, rawPath: lockPath, vercelEnv: env });
+      if (!check.ok) return { released: false, reason: 'FORBIDDEN_LOCK_PATH' };
+
+      const { data, error } = await bucket().download(check.cleanPath);
+      if (error) {
+        if (isStorageObjectNotFoundError(error)) {
+          return { released: false, reason: 'LOCK_ALREADY_ABSENT' };
+        }
+        throw new Error(
+          `[STORAGE_LOCK_RELEASE_ERROR] Failed verifying lock ownership for ${jobId}: ${error.message || String(error)}`
+        );
+      }
+      if (!data) return { released: false, reason: 'LOCK_ALREADY_ABSENT' };
+
+      let existing: JobLeaseRecord;
+      try {
+        existing = JSON.parse(await data.text()) as JobLeaseRecord;
+      } catch {
+        // Leave unreadable lock untouched
+        return { released: false, reason: 'LOCK_UNREADABLE' };
+      }
+
+      if (existing?.workerToken !== workerToken) {
+        return { released: false, reason: 'LOCK_OWNED_BY_ANOTHER_WORKER' };
+      }
+
+      const expiresMs = Date.parse(existing.leaseExpiresAt);
+      const remainingMs = expiresMs - Date.now();
+      if (!Number.isFinite(expiresMs) || remainingMs <= 0) {
+        // Lease has already expired; do not issue an unconditional remove() that could race a replacement lock.
+        return { released: false, reason: 'LEASE_EXPIRED_BEFORE_RELEASE' };
+      }
+
+      const safetyMarginMs = Math.max(0, options?.safetyMarginMs ?? LOCK_RELEASE_SAFETY_MARGIN_MS);
+      if (remainingMs < safetyMarginMs) {
+        // Fail-closed near expiry: Supabase Storage remove() has no If-Match/ETag CAS, so skip deletion when close to expiry.
+        return { released: false, reason: 'LEASE_TOO_CLOSE_TO_EXPIRY_SKIPPED_REMOVE' };
+      }
+
+      const removeRes = await bucket().remove([check.cleanPath]);
+      if (removeRes?.error) {
+        throw new Error(
+          `[STORAGE_LOCK_RELEASE_ERROR] Failed removing owned lock for ${jobId}: ${removeRes.error.message || String(removeRes.error)}`
+        );
+      }
+      return { released: true, reason: 'RELEASED' };
+    },
   };
 }
 
@@ -371,14 +665,17 @@ export interface DurableJobCheckpointEnvelope {
     | 'QUEUED'
     | 'READING'
     | 'ASSESSING'
+    | 'WAITING_RATE_LIMIT'
     | 'PAUSED_CONTINUE'
     | 'PAUSED_QUOTA'
     | 'PAUSED_RETRY'
+    | 'INCOMPLETE_REVIEW_REQUIRED'
     | 'COMPLETED'
     | 'FAILED';
   pauseReason: string | null;
   quotaState: 'OK' | 'RATE_LIMITED' | 'QUOTA_EXHAUSTED' | 'BILLING_BLOCKED';
   checkpointState: ExtractionCheckpointState;
+  workflowMetadata?: DurableWorkflowMetadata;
   updatedAt: string;
 }
 
@@ -433,8 +730,10 @@ export class SupabaseStorageCheckpointStore implements ExtractionCheckpointStore
     state: ExtractionCheckpointState,
     status: DurableJobCheckpointEnvelope['status'],
     pauseReason: string | null,
-    quotaState: DurableJobCheckpointEnvelope['quotaState'] = 'OK'
+    quotaState: DurableJobCheckpointEnvelope['quotaState'] = 'OK',
+    workflowMetadata?: DurableWorkflowMetadata
   ): Promise<DurableJobCheckpointEnvelope> {
+    const resolvedMetadata = workflowMetadata ?? this.cachedEnvelope?.workflowMetadata;
     const envelope: DurableJobCheckpointEnvelope = {
       jobId: state.jobId,
       userId: this.userId,
@@ -449,6 +748,7 @@ export class SupabaseStorageCheckpointStore implements ExtractionCheckpointStore
       pauseReason,
       quotaState,
       checkpointState: state,
+      ...(resolvedMetadata ? { workflowMetadata: resolvedMetadata } : {}),
       updatedAt: new Date().toISOString(),
     };
     await this.storage.uploadCheckpoint(this.userId, state.jobId, envelope as unknown as Record<string, unknown>);
