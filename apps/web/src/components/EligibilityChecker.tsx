@@ -46,6 +46,7 @@ import {
   type EvaluationJvMode,
 } from '@/lib/new-eligibility/eligibilityUiAdapter';
 import { EligibilityResultTabs } from './EligibilityResultTabs';
+import { EligibilityExcelResultView } from './EligibilityExcelResultView';
 import { ProcessingProgressPanel } from './ProcessingProgressPanel';
 import {
   ProcessingProgressTracker,
@@ -436,6 +437,9 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
 
   const RESUMABLE_JOB_STORAGE_KEY = 'desire_active_eligibility_job';
   const MAX_TENDER_PDF_BYTES_UI = 35 * 1024 * 1024; // 35 MB D4 maximum
+  const [resultPresentationMode, setResultPresentationMode] = useState<'excel' | 'tabs'>('excel');
+  const [isExportingExcel, setIsExportingExcel] = useState<boolean>(false);
+  const [excelExportError, setExcelExportError] = useState<string | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMountedRef = useRef<boolean>(true);
 
@@ -1363,7 +1367,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
 
   const perspective = getPerspectiveData();
 
-  // Printable PDF Export Handler
+  // Printable PDF Export Handler (UNCHANGED)
   const handleDownloadPdf = () => {
     if (!report || !perspective) return;
 
@@ -1376,6 +1380,60 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     const html = buildPrintableEligibilityReportHtml(report, perspective, getBuildStamp());
     printWindow.document.write(html);
     printWindow.document.close();
+  };
+
+  // Real Excel (.xlsx) Export Handler — generated server-side from the exact same structured assessment data
+  const handleDownloadExcel = async () => {
+    if (!report || !perspective || isExportingExcel) return;
+    setIsExportingExcel(true);
+    setExcelExportError(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/tender/export-excel`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAuthHeaders(),
+        },
+        body: JSON.stringify({
+          report,
+          perspective,
+          job_id: resumableJob?.job_id || report?.tender_id || undefined,
+        }),
+      });
+
+      if (!response.ok) {
+        let errMessage = `Excel export failed (HTTP ${response.status}).`;
+        try {
+          const errJson = await response.json();
+          if (errJson?.message) errMessage = errJson.message;
+        } catch {}
+        setExcelExportError(errMessage);
+        return;
+      }
+
+      const blob = await response.blob();
+      const disposition = response.headers.get('Content-Disposition') || '';
+      const filenameMatch = disposition.match(/filename="?([^"]+)"?/i);
+      const fallbackSlug = String(report.filename || report.tender_title || 'Tender')
+        .replace(/\.pdf$/i, '')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .slice(0, 64);
+      const downloadName = filenameMatch?.[1] || `${fallbackSlug || 'Tender'}_Eligibility_Result.xlsx`;
+
+      const url = window.URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = downloadName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err: any) {
+      setExcelExportError(err?.message || 'Unable to download Excel workbook. Please try again.');
+    } finally {
+      setIsExportingExcel(false);
+    }
   };
 
   return (
@@ -1864,13 +1922,76 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
               </div>
             )}
 
-          {/* 4-TAB CRITERION-BY-CRITERION REVIEW, RECONSTRUCTED TABLES, DUAL EVALUATION & FINAL REPORT */}
-          <EligibilityResultTabs
-            report={report}
-            perspective={perspective}
-            jvResolution={jvResolution}
-            onDownloadPdf={handleDownloadPdf}
-          />
+          {/* RESULT PRESENTATION SWITCHER (EXCEL WORKBOOK DEFAULT + DETAILED 4-TAB REVIEW) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-[#0e1930] p-1 border border-slate-200 dark:border-slate-700">
+              <button
+                type="button"
+                onClick={() => setResultPresentationMode('excel')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  resultPresentationMode === 'excel'
+                    ? 'bg-[#1F3864] text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>Excel Workbook View</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setResultPresentationMode('tabs')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  resultPresentationMode === 'tabs'
+                    ? 'bg-[#1F3864] text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Detailed 4-Tab Review</span>
+              </button>
+            </div>
+
+            {resultPresentationMode === 'tabs' && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadExcel}
+                  disabled={isExportingExcel}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white transition-colors cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>{isExportingExcel ? 'Generating Excel...' : 'Download Excel (.xlsx)'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadPdf}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-white transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download PDF</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {resultPresentationMode === 'excel' ? (
+            <EligibilityExcelResultView
+              report={report}
+              perspective={perspective}
+              onDownloadExcel={handleDownloadExcel}
+              onDownloadPdf={handleDownloadPdf}
+              isExportingExcel={isExportingExcel}
+              excelExportError={excelExportError}
+            />
+          ) : (
+            /* 4-TAB CRITERION-BY-CRITERION REVIEW, RECONSTRUCTED TABLES, DUAL EVALUATION & FINAL REPORT */
+            <EligibilityResultTabs
+              report={report}
+              perspective={perspective}
+              jvResolution={jvResolution}
+              onDownloadPdf={handleDownloadPdf}
+            />
+          )}
 
           {/* HISTORICAL REFERENCE CONTEXT (NON-EVALUATIVE ONLY) */}
           {(perspective as any).isVisionReport && (perspective as any).referenceHints?.length > 0 && (

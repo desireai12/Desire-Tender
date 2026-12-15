@@ -42,6 +42,8 @@ import { PDFDocument } from 'pdf-lib';
 import { ELIGIBILITY_CONFIG, resolveConfiguredEligibilityGeminiModel } from '@/lib/eligibility.config';
 import { handleCostingRun } from '@/lib/costing/api/costingRoute';
 import { handleSorComparisonRoute } from '@/lib/boq-sor-comparison/api/route';
+import { buildEligibilityExcelViewModel } from '@/lib/new-eligibility/eligibilityExcelModel';
+import { generateEligibilityExcelBuffer } from '@/lib/new-eligibility/eligibilityExcelExporter';
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
@@ -3531,6 +3533,72 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
       return NextResponse.json(startRes.body, { status: startRes.httpStatus });
     }
 
+    // ═══ EXPORT ELIGIBILITY RESULT AS REAL EXCEL (.xlsx) ═════════════════════
+    if (subPath === 'tender/export-excel' && method === 'POST') {
+      if (!session) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'UNAUTHORIZED', message: 'Authentication required to export eligibility results.' },
+          { status: 401 }
+        );
+      }
+      const userId = extractAuthenticatedUserId(session);
+      if (!userId) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'AUTH_SESSION_INVALID', message: 'Authenticated session is missing employee identity.' },
+          { status: 401 }
+        );
+      }
+
+      let reportPayload = body?.report;
+      const perspectivePayload = body?.perspective;
+
+      // Optional job_id fallback: load persisted finalized report from employee-scoped storage
+      if (!reportPayload && body?.job_id) {
+        const storageService = createScopedTenderStorageService();
+        if (storageService) {
+          const resultRes = await handleDurableJobResultLookup({
+            storage: storageService,
+            userId,
+            jobId: String(body.job_id).trim(),
+          });
+          if (resultRes.httpStatus === 200 && (resultRes.body as any)?.report) {
+            reportPayload = (resultRes.body as any).report;
+          }
+        }
+      }
+
+      if (!reportPayload || typeof reportPayload !== 'object') {
+        return NextResponse.json(
+          { status: 'error', error_type: 'INVALID_PAYLOAD', message: 'Structured eligibility report payload is required for Excel export.' },
+          { status: 400 }
+        );
+      }
+
+      try {
+        const viewModel = buildEligibilityExcelViewModel(reportPayload, perspectivePayload);
+        const xlsxBuffer = await generateEligibilityExcelBuffer(viewModel);
+        const downloadFilename = `${viewModel.filenameSlug}_Eligibility_Result.xlsx`;
+
+        return new NextResponse(new Uint8Array(xlsxBuffer), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'Content-Disposition': `attachment; filename="${downloadFilename}"`,
+            'Cache-Control': 'no-store',
+          },
+        });
+      } catch (excelErr: any) {
+        return NextResponse.json(
+          {
+            status: 'error',
+            error_type: 'EXCEL_EXPORT_FAILED',
+            message: `Failed to generate Excel workbook: ${excelErr?.message || 'Unknown error'}`,
+          },
+          { status: 500 }
+        );
+      }
+    }
+
     // ═══ TENDER ANALYZE ═══════════════════════════════════════════════════════
     if ((subPath === 'tender/analyze' || subPath === 'tender/analyze-full') && method === 'POST') {
       const requestStartedAt = Date.now();
@@ -3759,55 +3827,55 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           searchParams.get('retry_deferred_batches') === 'true';
         const remainingUncoveredBatches = cpStateForTriage
           ? cpStateForTriage.batches.filter(
-              (b) =>
-                b.status !== 'COMPLETED' &&
-                (retryDeferredBatches || b.status !== 'DEFERRED_FAILED') &&
-                !(b.pageNumbers.length > 0 && b.pageNumbers.every((p) => completedPagesInCp.has(p)))
-            ).length
+            (b) =>
+              b.status !== 'COMPLETED' &&
+              (retryDeferredBatches || b.status !== 'DEFERRED_FAILED') &&
+              !(b.pageNumbers.length > 0 && b.pageNumbers.every((p) => completedPagesInCp.has(p)))
+          ).length
           : 0;
         const initialFastDeterministicTriage =
           !cpStateForTriage &&
-          actualPageCount > 0 &&
-          actualDocumentSha256 &&
-          typeof maxBatchesPerInvocation === 'number'
+            actualPageCount > 0 &&
+            actualDocumentSha256 &&
+            typeof maxBatchesPerInvocation === 'number'
             ? (() => {
-                const candidatePlan = createFastDeterministicBatchPlan({
-                  totalPages: actualPageCount,
-                  documentSha256: actualDocumentSha256,
-                });
-                return candidatePlan.adaptiveBatches.length > maxBatchesPerInvocation
-                  ? candidatePlan
-                  : undefined;
-              })()
+              const candidatePlan = createFastDeterministicBatchPlan({
+                totalPages: actualPageCount,
+                documentSha256: actualDocumentSha256,
+              });
+              return candidatePlan.adaptiveBatches.length > maxBatchesPerInvocation
+                ? candidatePlan
+                : undefined;
+            })()
             : undefined;
         const intermediatePrecomputedTriage =
           cpStateForTriage &&
-          cpStateForTriage.totalPages > 0 &&
-          cpStateForTriage.totalPages === actualPageCount &&
-          cpStateForTriage.documentSha256 === actualDocumentSha256 &&
-          cpStateForTriage.batches.length > 0 &&
-          typeof maxBatchesPerInvocation === 'number' &&
-          remainingUncoveredBatches > maxBatchesPerInvocation
+            cpStateForTriage.totalPages > 0 &&
+            cpStateForTriage.totalPages === actualPageCount &&
+            cpStateForTriage.documentSha256 === actualDocumentSha256 &&
+            cpStateForTriage.batches.length > 0 &&
+            typeof maxBatchesPerInvocation === 'number' &&
+            remainingUncoveredBatches > maxBatchesPerInvocation
             ? {
-                totalPages: cpStateForTriage.totalPages,
-                documentSha256: cpStateForTriage.documentSha256,
-                pages: [],
-                pageTextMap: {},
-                skippedPagesCount: 0 as const,
-                scannedPageNumbers: cpStateForTriage.ocrFallbackPages || [],
-                criticalPageNumbers: [],
-                uncertainPageNumbers: [],
-                standardPageNumbers: [],
-                adaptiveBatches: cpStateForTriage.batches.map((b) => ({
-                  batchIndex: b.batchIndex,
-                  pageNumbers: b.pageNumbers,
-                  startPage: b.startPage,
-                  endPage: b.endPage,
-                  overlapPages: b.overlapPages || [],
-                  priority: b.priority,
-                  batchReason: 'Resumed from durable checkpoint',
-                })),
-              }
+              totalPages: cpStateForTriage.totalPages,
+              documentSha256: cpStateForTriage.documentSha256,
+              pages: [],
+              pageTextMap: {},
+              skippedPagesCount: 0 as const,
+              scannedPageNumbers: cpStateForTriage.ocrFallbackPages || [],
+              criticalPageNumbers: [],
+              uncertainPageNumbers: [],
+              standardPageNumbers: [],
+              adaptiveBatches: cpStateForTriage.batches.map((b) => ({
+                batchIndex: b.batchIndex,
+                pageNumbers: b.pageNumbers,
+                startPage: b.startPage,
+                endPage: b.endPage,
+                overlapPages: b.overlapPages || [],
+                priority: b.priority,
+                batchReason: 'Resumed from durable checkpoint',
+              })),
+            }
             : initialFastDeterministicTriage;
 
         if (wantsNdjsonStream) {
