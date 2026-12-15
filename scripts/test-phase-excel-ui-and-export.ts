@@ -407,7 +407,17 @@ async function main() {
     );
 
     assert.ok(checkerSrc.includes("import { EligibilityExcelResultView } from './EligibilityExcelResultView'"));
-    assert.ok(checkerSrc.includes("import { EligibilityResultTabs } from './EligibilityResultTabs'"));
+    assert.ok(checkerSrc.includes('<EligibilityExcelResultView'), 'Excel Workbook View is rendered');
+    assert.ok(!checkerSrc.includes('EligibilityResultTabs'), 'Detailed 4-Tab Review component removed from EligibilityChecker');
+    assert.ok(!checkerSrc.includes('Detailed 4-Tab Review'), 'Detailed 4-Tab Review toggle removed');
+    assert.ok(
+      !checkerSrc.includes('Extraction Completeness, Verification & Conflict Notices'),
+      'Extraction Completeness, Verification & Conflict Notices panel removed from UI'
+    );
+    assert.ok(
+      !checkerSrc.includes('Historical Tender Reference Hints'),
+      'Historical Tender Reference Hints panel removed from UI'
+    );
     assert.ok(checkerSrc.includes('handleDownloadExcel'), 'handleDownloadExcel present');
     assert.ok(checkerSrc.includes('handleDownloadPdf'), 'handleDownloadPdf preserved');
     assert.ok(checkerSrc.includes('/tender/export-excel'), 'Calls /tender/export-excel');

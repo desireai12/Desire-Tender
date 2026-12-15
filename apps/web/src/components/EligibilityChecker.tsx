@@ -45,7 +45,6 @@ import {
   validateEligibilitySubmissionJvConfig,
   type EvaluationJvMode,
 } from '@/lib/new-eligibility/eligibilityUiAdapter';
-import { EligibilityResultTabs } from './EligibilityResultTabs';
 import { EligibilityExcelResultView } from './EligibilityExcelResultView';
 import { ProcessingProgressPanel } from './ProcessingProgressPanel';
 import {
@@ -437,7 +436,6 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
 
   const RESUMABLE_JOB_STORAGE_KEY = 'desire_active_eligibility_job';
   const MAX_TENDER_PDF_BYTES_UI = 35 * 1024 * 1024; // 35 MB D4 maximum
-  const [resultPresentationMode, setResultPresentationMode] = useState<'excel' | 'tabs'>('excel');
   const [isExportingExcel, setIsExportingExcel] = useState<boolean>(false);
   const [excelExportError, setExcelExportError] = useState<string | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1892,130 +1890,15 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
             </div>
           </div>
 
-          {/* VISION EXTRACTION WARNINGS / INCOMPLETE EXTRACTION / UNRESOLVED CONFLICTS */}
-          {(perspective as any).isVisionReport &&
-            ((perspective as any).auditWarnings?.length > 0 ||
-              (perspective as any).completenessBlocked ||
-              (perspective as any).hasUnresolvedConflicts) && (
-              <div className="glass-card p-5 rounded-2xl border-2 border-amber-400 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/40 space-y-2">
-                <div className="flex items-center space-x-2 text-amber-950 dark:text-amber-200 font-bold text-xs font-mono uppercase tracking-wider">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>Extraction Completeness, Verification & Conflict Notices</span>
-                </div>
-                {(perspective as any).missingPages?.length > 0 && (
-                  <p className="text-xs font-mono text-amber-900 dark:text-amber-200">
-                    Missing / Unprocessed Pages: {(perspective as any).missingPages.join(', ')}
-                  </p>
-                )}
-                {(perspective as any).unreadablePages?.length > 0 && (
-                  <p className="text-xs font-mono text-amber-900 dark:text-amber-200">
-                    Unreadable Pages: {(perspective as any).unreadablePages.join(', ')}
-                  </p>
-                )}
-                {(perspective as any).auditWarnings?.length > 0 && (
-                  <ul className="list-disc pl-5 space-y-1 text-xs text-amber-950 dark:text-amber-100">
-                    {(perspective as any).auditWarnings.map((w: string, i: number) => (
-                      <li key={i}>{w}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-
-          {/* RESULT PRESENTATION SWITCHER (EXCEL WORKBOOK DEFAULT + DETAILED 4-TAB REVIEW) */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-            <div className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-[#0e1930] p-1 border border-slate-200 dark:border-slate-700">
-              <button
-                type="button"
-                onClick={() => setResultPresentationMode('excel')}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                  resultPresentationMode === 'excel'
-                    ? 'bg-[#1F3864] text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5" />
-                <span>Excel Workbook View</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setResultPresentationMode('tabs')}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                  resultPresentationMode === 'tabs'
-                    ? 'bg-[#1F3864] text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span>Detailed 4-Tab Review</span>
-              </button>
-            </div>
-
-            {resultPresentationMode === 'tabs' && (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleDownloadExcel}
-                  disabled={isExportingExcel}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white transition-colors cursor-pointer"
-                >
-                  <FileSpreadsheet className="w-3.5 h-3.5" />
-                  <span>{isExportingExcel ? 'Generating Excel...' : 'Download Excel (.xlsx)'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDownloadPdf}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-white transition-colors cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download PDF</span>
-                </button>
-              </div>
-            )}
-          </div>
-
-          {resultPresentationMode === 'excel' ? (
-            <EligibilityExcelResultView
-              report={report}
-              perspective={perspective}
-              onDownloadExcel={handleDownloadExcel}
-              onDownloadPdf={handleDownloadPdf}
-              isExportingExcel={isExportingExcel}
-              excelExportError={excelExportError}
-            />
-          ) : (
-            /* 4-TAB CRITERION-BY-CRITERION REVIEW, RECONSTRUCTED TABLES, DUAL EVALUATION & FINAL REPORT */
-            <EligibilityResultTabs
-              report={report}
-              perspective={perspective}
-              jvResolution={jvResolution}
-              onDownloadPdf={handleDownloadPdf}
-            />
-          )}
-
-          {/* HISTORICAL REFERENCE CONTEXT (NON-EVALUATIVE ONLY) */}
-          {(perspective as any).isVisionReport && (perspective as any).referenceHints?.length > 0 && (
-            <div className="glass-card p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#0e1930] space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
-                <span className="text-xs font-mono font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider">
-                  Historical Tender Reference Hints ({(perspective as any).referenceHints.length})
-                </span>
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-bold">
-                  NON-EVALUATIVE REFERENCE ONLY (DOES NOT GRANT PASS)
-                </span>
-              </div>
-              <ul className="space-y-1.5 text-xs text-slate-700 dark:text-slate-300">
-                {(perspective as any).referenceHints.map((h: any, idx: number) => (
-                  <li key={idx} className="font-mono text-[11px]">
-                    <strong>[{h.sourceDataset}]</strong> {h.title}
-                    {h.state ? ` • State: ${h.state}` : ''}
-                    {h.valueCr !== null && h.valueCr !== undefined ? ` • Value: ₹${h.valueCr} Cr` : ''}
-                    {' — '}{h.advisoryNote}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+          {/* EXCEL WORKBOOK RESULT VIEW (SOLE RESULT PRESENTATION) */}
+          <EligibilityExcelResultView
+            report={report}
+            perspective={perspective}
+            onDownloadExcel={handleDownloadExcel}
+            onDownloadPdf={handleDownloadPdf}
+            isExportingExcel={isExportingExcel}
+            excelExportError={excelExportError}
+          />
 
           {/* 5. REPORT BUILD AUDIT & COMPANY REGISTRATION FOOTER */}
           <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0c1629] flex flex-col sm:flex-row sm:items-center justify-between text-xs text-slate-500 dark:text-slate-400 gap-3 font-mono">
