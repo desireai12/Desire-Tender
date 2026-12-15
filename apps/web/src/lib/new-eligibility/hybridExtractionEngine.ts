@@ -424,7 +424,8 @@ CRITICAL RULES:
 2. Classify every requirement strictly into "FINANCIAL", "TECHNICAL", or "OTHERS".
 3. Preserve EXACT unrounded numeric values, currency/measurement units ("Cr", "Lakhs", "INR", "%", "MLD", "km", "Years"), clause numbers, and periods.
 4. NEVER invent missing table cells, figures, or requirements not present in the provided text.
-5. Set "needs_vision_escalation": true (and list affected pages in "escalation_pages") if ANY page has broken table layout, garbled/non-Unicode font encoding, illegible fragments, missing table columns, or visual ambiguity${wasInputTruncated ? ' (note: text exceeded single-prompt safety cap and was bounded)' : ''}.
+5. GRANULAR KEYS & ALTERNATIVES: Assign a distinct, specific "parameter_key" per independent criterion ("annual_turnover", "net_worth", "net_cash_accrual", "net_working_capital", "bid_capacity", "similar_work_value", "physical_metallic_pipeline", "physical_non_metallic_pipeline", "physical_pumping_machinery", "physical_wtp", "physical_esr", "physical_storage_sump", "physical_intake_well", "om_experience", "assured_pipe_supply_mou", "contractor_registration", "key_personnel", "jv_policy"). NEVER collapse separate physical criteria under "similar_work" or "physical_qualification". When a clause gives mutually alternative routes (e.g. 1x60% OR 2x35% OR 3x25%), emit EACH alternative separately sharing the same "alternative_group_id". Extract Bid Capacity, every physical/O&M criterion, and Manufacturer MOU / Assured Pipe Supply forms (e.g. Form-23/24) separately.
+6. Set "needs_vision_escalation": true (and list affected pages in "escalation_pages") if ANY page has broken table layout, garbled/non-Unicode font encoding, illegible fragments, missing table columns, or visual ambiguity${wasInputTruncated ? ' (note: text exceeded single-prompt safety cap and was bounded)' : ''}.
 
 Return ONE valid JSON object matching this exact schema:
 {
@@ -462,7 +463,7 @@ Return ONE valid JSON object matching this exact schema:
       "summary": <string: concise requirement description>,
       "requirement_status": <"MANDATORY" | "OPTIONAL" | "NOT_SPECIFIED">,
       "materiality": <"MANDATORY" | "EVALUATED_SCORE" | "INFORMATIONAL" | "DISQUALIFYING">,
-      "parameter_key": <string or null e.g. "annual_turnover" | "similar_work" | "gst_registration">,
+      "parameter_key": <string or null e.g. "annual_turnover" | "bid_capacity" | "similar_work_value" | "physical_metallic_pipeline" | "physical_pumping_machinery" | "om_experience" | "assured_pipe_supply_mou">,
       "alternative_group_id": <string or null>,
       "extracted_numeric_value": <number or null>,
       "extracted_unit": <string or null>,

@@ -62,6 +62,18 @@ export interface CategoryEvaluationResult {
   explanation: string;
 }
 
+export type ExtractedTableRole = 'BIDDER_PROFORMA_FORM' | 'QUALIFICATION_TABLE';
+
+export interface BidderProformaFormAuditSummary {
+  tableIdentifier: string;
+  title?: string;
+  category: string;
+  role: 'BIDDER_PROFORMA_FORM';
+  startPage: number;
+  endPage: number;
+  reason: string;
+}
+
 export interface UnreliableTableAuditSummary {
   tableIdentifier: string;
   title?: string;
@@ -95,6 +107,7 @@ export interface CompletenessAuditReport {
   unreviewedQualificationSections: SectionAnchorAuditItem[];
   missingOrUnresolvedCategories: CriterionType[];
   unreliableQualificationTables: UnreliableTableAuditSummary[];
+  bidderProformaForms?: BidderProformaFormAuditSummary[];
   unresolvedConflicts: DetectedConflictRecord[];
   detectedCorrigendaContradictions: Array<{
     parameterKey: string;
@@ -148,6 +161,112 @@ const TERMINAL_DISPOSITIONS = new Set<PageDisposition>([
   'UNREADABLE',
   'FAILED'
 ]);
+
+/**
+ * Conservatively classifies whether a reconstructed table is a blank bidder-fillable
+ * proforma submission template (`BIDDER_PROFORMA_FORM`) vs. an actual tender
+ * `QUALIFICATION_TABLE`.
+ *
+ * Strict safety rules (Phase D4.4.53):
+ *  - Requires explicit bidder-proforma form identity (e.g. FORM-2, FORM-5, FORM-6,
+ *    FORM-16, FORM-20, Proforma, List of works already completed, Work-wise details).
+ *  - Rejects classification as `BIDDER_PROFORMA_FORM` if ANY cell has scan degradation
+ *    (`UNCLEAR_SCAN` / `PARTIAL_CUTOFF`) or if ANY non-header data cell contains
+ *    populated eligibility thresholds / quantities / currency amounts.
+ *  - Blank bidder forms are never counted as extracted qualification criteria and do
+ *    not independently trigger `INCOMPLETE EXTRACTION`.
+ */
+export function classifyExtractedTableRole(
+  tbl: StructuredTablePayload
+): { role: ExtractedTableRole; reason: string } {
+  const idAndTitle = `${tbl.tableIdentifier || ''} ${tbl.title || ''}`.trim();
+  const isProformaIdentity =
+    tbl.category === 'BID_SUBMISSION' ||
+    /(?:^|[^a-z0-9])(?:form[-_\s]*\d+[a-z]?|proforma|format[-_\s]*\d+[a-z]?|work[-_\s]*wise[-_\s]*details|list\s+of\s+works?\s+(?:already\s+)?completed|details\s+of\s+(?:experience\s+for\s+physical\s+qualification|personnel|works?\s+(?:already\s+)?completed)|key\s+technical,?\s*administrative\s+personnel)(?![a-z0-9])/i.test(
+      idAndTitle
+    );
+
+  if (!isProformaIdentity) {
+    return { role: 'QUALIFICATION_TABLE', reason: 'Standard tender table (not a bidder proforma template).' };
+  }
+
+  const dataRows = (tbl.rows || []).filter(r => !r.isHeaderRow);
+
+  // Never exempt tables with scan/cutoff degradation from reliability auditing
+  const hasScanDegradation = (tbl.rows || []).some(r =>
+    (r.cells || []).some(
+      c => c.uncertaintyFlag === 'UNCLEAR_SCAN' || c.uncertaintyFlag === 'PARTIAL_CUTOFF'
+    )
+  );
+  if (hasScanDegradation) {
+    return {
+      role: 'QUALIFICATION_TABLE',
+      reason: 'Form table has UNCLEAR_SCAN or PARTIAL_CUTOFF flags and must remain subject to reliability audit.',
+    };
+  }
+
+  // Blank header-only form (0 data rows) -> clearly a bidder-fillable proforma
+  if (dataRows.length === 0) {
+    return {
+      role: 'BIDDER_PROFORMA_FORM',
+      reason: `Blank bidder-fillable proforma "${tbl.tableIdentifier}" contains header template only (0 data rows).`,
+    };
+  }
+
+  // Inspect non-header cells: if ANY cell contains an actual populated tender threshold,
+  // currency value, percentage, or physical quantity (excluding serial numbers, FY labels,
+  // or blank/underscore placeholders), treat it as a populated QUALIFICATION_TABLE!
+  const POPULATED_THRESHOLD_REGEX =
+    /(?:₹|rs\.?|inr)\s*\d|\b\d+(?:\.\d+)?\s*(?:cr(?:ore)?s?|lakhs?|lacs?|%|mld|ml\b|kl\b|kw\b|mw\b|km\b|mm\b|years?|yrs?|months?|days?)\b|(?:>=|<=|≥|≤|min(?:imum)?\s+\d)/i;
+  const FY_OR_SERIAL_ONLY_REGEX =
+    /^(?:\(?[ivxlcdm]+\)?\.?|\d+[a-z]?\.?|sr\.?\s*no\.?|(?:fy\s*)?20\d{2}\s*[-–]\s*(?:20)?\d{2}|[-_.\s/]*)$/i;
+
+  for (const row of dataRows) {
+    for (const cell of row.cells || []) {
+      const val = String(cell.value || '').trim();
+      if (!val || cell.isEmptyStructural || FY_OR_SERIAL_ONLY_REGEX.test(val)) continue;
+      if (POPULATED_THRESHOLD_REGEX.test(val)) {
+        return {
+          role: 'QUALIFICATION_TABLE',
+          reason: `Populated form "${tbl.tableIdentifier}" contains explicit threshold/numeric evidence ("${val.slice(0, 48)}").`,
+        };
+      }
+    }
+  }
+
+  // Verify the form actually has blank/fillable structure (empty cells or placeholder rows)
+  let totalCells = 0;
+  let emptyOrLabelCells = 0;
+  for (const row of dataRows) {
+    const cells = row.cells || [];
+    totalCells += cells.length;
+    cells.forEach((c, idx) => {
+      const val = String(c.value || '').trim();
+      if (
+        !val ||
+        c.isEmptyStructural ||
+        FY_OR_SERIAL_ONLY_REGEX.test(val) ||
+        /^[_.\-:\s]+$/.test(val) ||
+        idx === 0 ||
+        (idx === 1 && cells.length >= 2)
+      ) {
+        emptyOrLabelCells++;
+      }
+    });
+  }
+
+  if (totalCells === 0 || emptyOrLabelCells / totalCells >= 0.6) {
+    return {
+      role: 'BIDDER_PROFORMA_FORM',
+      reason: `Blank bidder-fillable submission template "${tbl.tableIdentifier}" (no populated tender qualification thresholds).`,
+    };
+  }
+
+  return {
+    role: 'QUALIFICATION_TABLE',
+    reason: `Form "${tbl.tableIdentifier}" has densely populated data cells and remains audited as a qualification table.`,
+  };
+}
 
 /**
  * Runs a comprehensive completeness audit across pages, anchors, verified clauses,
@@ -341,8 +460,28 @@ export function auditExtractionCompleteness(
   }
 
   // 5. Audit Reconstructed Qualification Tables for UNRELIABLE Quality
+  // (Blank bidder-fillable proforma forms like FORM-2, FORM-5, FORM-6, FORM-16, FORM-20
+  //  are classified as BIDDER_PROFORMA_FORM and do NOT independently trigger INCOMPLETE EXTRACTION.)
   const unreliableQualificationTables: UnreliableTableAuditSummary[] = [];
+  const bidderProformaForms: BidderProformaFormAuditSummary[] = [];
   for (const tbl of options?.tables || []) {
+    const tableRole = classifyExtractedTableRole(tbl);
+    if (tableRole.role === 'BIDDER_PROFORMA_FORM') {
+      bidderProformaForms.push({
+        tableIdentifier: tbl.tableIdentifier,
+        title: tbl.title,
+        category: tbl.category,
+        role: 'BIDDER_PROFORMA_FORM',
+        startPage: tbl.startPage,
+        endPage: tbl.endPage,
+        reason: tableRole.reason,
+      });
+      auditNotes.push(
+        `Bidder proforma template "${tbl.title || tbl.tableIdentifier}" (pp. ${tbl.startPage}-${tbl.endPage}) classified as BIDDER_PROFORMA_FORM (excluded from unreliable qualification table gate).`
+      );
+      continue;
+    }
+
     const qc = tbl.qualityReport || validateTableQuality(tbl);
     const isQualCat = ['FINANCIAL', 'TECHNICAL', 'OTHERS', 'OTHER_ELIGIBILITY'].includes(tbl.category);
     const overlapsQualAnchor = qualAnchors.some(
@@ -434,6 +573,7 @@ export function auditExtractionCompleteness(
     unreviewedAnchors.length === 0 &&
     unreliableQualificationTables.length === 0 &&
     unresolvedConflicts.length === 0 &&
+    missingPages.length === 0 &&
     missingOrFailedBatches.length === 0 &&
     failedPageNumbers.length === 0 &&
     !hasUnreadableInCriticalSection;
@@ -445,6 +585,7 @@ export function auditExtractionCompleteness(
     if (
       missingOrUnresolvedCategories.length > 0 ||
       unreliableQualificationTables.length > 0 ||
+      missingPages.length > 0 ||
       missingOrFailedBatches.length > 0 ||
       failedPageNumbers.length > 0 ||
       unreviewedAnchors.length > 0 ||
@@ -517,6 +658,7 @@ export function auditExtractionCompleteness(
     unreviewedQualificationSections: unreviewedAnchors,
     missingOrUnresolvedCategories,
     unreliableQualificationTables,
+    bidderProformaForms,
     unresolvedConflicts,
     detectedCorrigendaContradictions: contradictions,
     auditNotes

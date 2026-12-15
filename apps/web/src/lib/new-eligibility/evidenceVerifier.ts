@@ -88,8 +88,78 @@ function classifyUnit(unit?: string | null, hasCurrencyPrefix: boolean = false):
   }
   if (u === '%' || u === 'percent' || u === 'percentage') return 'PERCENT';
   if (/^(?:year|years|yr|yrs|month|months|mos|day|days)$/.test(u)) return 'DURATION';
-  if (/^(?:km|mtr|meter|meters|m|mm|mld|hp|kwp|mw|kv|nos?|ohm)$/.test(u)) return 'PHYSICAL';
+  if (/^(?:km|mtr|meter|meters|m|mm|mld|ml|kl|kld|hp|kw|kwp|mw|kv|nos?|ohm)$/.test(u)) return 'PHYSICAL';
   return hasCurrencyPrefix ? 'CURRENCY' : 'COUNT';
+}
+
+const NUMBER_WORDS_MAP: Record<string, number> = {
+  zero: 0,
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+  thirteen: 13,
+  fourteen: 14,
+  fifteen: 15,
+  sixteen: 16,
+  seventeen: 17,
+  eighteen: 18,
+  nineteen: 19,
+  twenty: 20,
+  thirty: 30,
+  forty: 40,
+  fifty: 50,
+  sixty: 60,
+  seventy: 70,
+  eighty: 80,
+  ninety: 90,
+  hundred: 100,
+};
+
+/**
+ * Normalizes malformed Indian currency punctuation where a period accidentally replaces
+ * a comma before `,XX,XXX` Indian grouping (e.g. `Rs 5.34,89,370.00` -> `Rs 5,34,89,370.00`)
+ * without altering true decimal figures like `5.34 Cr` or `34.85 km`.
+ */
+export function normalizeIndianCurrencyFormatting(text: string): string {
+  if (!text) return '';
+  return text
+    // Fix dot-before-Indian-comma-groupings: e.g. 5.34,89,370.00 -> 5,34,89,370.00 or 1.25,000 -> 1,25,000
+    .replace(/\b(\d{1,2})\.(\d{2}),(\d{2}),(\d{3}(?:\.\d+)?)\b/g, '$1,$2,$3,$4')
+    .replace(/\b(\d{1,2})\.(\d{2}),(\d{3}(?:\.\d+)?)\b/g, '$1,$2,$3')
+    // Strip redundant duplicate currency symbols (e.g. "Rs. ₹ 53,48,93,663.00" -> "Rs. 53,48,93,663.00")
+    .replace(/\b(?:Rs\.?|INR)\s*₹\s*/gi, 'Rs. ');
+}
+
+/**
+ * Converts supported English number words (e.g. "Six days", "Five years", "Two candidates",
+ * "Twenty-one days") into digits for numerical alignment without altering surrounding units.
+ */
+export function normalizeNumberWordsToDigits(text: string): string {
+  if (!text) return '';
+  // First convert hyphenated/spaced tens+ones compounds (e.g. "twenty-one" -> "21", "thirty six" -> "36")
+  let out = text.replace(
+    /\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s-]+(one|two|three|four|five|six|seven|eight|nine)\b/gi,
+    (_, tens: string, ones: string) =>
+      String((NUMBER_WORDS_MAP[tens.toLowerCase()] || 0) + (NUMBER_WORDS_MAP[ones.toLowerCase()] || 0))
+  );
+  // Convert standalone number words (e.g. "Six" -> "6", "Five" -> "5", "Two" -> "2")
+  out = out.replace(
+    /\b(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\b/gi,
+    (word: string) => {
+      const val = NUMBER_WORDS_MAP[word.toLowerCase()];
+      return val !== undefined ? String(val) : word;
+    }
+  );
+  return out;
 }
 
 function normalizeUnitFamily(unit?: string | null): string {
@@ -102,23 +172,32 @@ function normalizeUnitFamily(unit?: string | null): string {
   if (/^(?:year|years|yr|yrs)$/.test(u)) return 'YEAR';
   if (/^(?:month|months|mos)$/.test(u)) return 'MONTH';
   if (/^(?:day|days)$/.test(u)) return 'DAY';
+  if (/^(?:kw|kwp)$/.test(u)) return 'KW';
+  if (/^(?:mld)$/.test(u)) return 'MLD';
+  if (/^(?:ml)$/.test(u)) return 'ML';
+  if (/^(?:km)$/.test(u)) return 'KM';
+  if (/^(?:mm)$/.test(u)) return 'MM';
+  if (/^(?:candidates?|nos?\.?|units?|positions?)$/.test(u)) return 'COUNT';
   return u.toUpperCase();
 }
 
 /**
  * Extracts ALL numerical + unit candidates from text (supporting multi-number quotes,
- * Indian comma notation, Crores, Lakhs, INR, percentages, durations, and physical units).
+ * Indian comma notation & dot-separator typos, English number words like Six/Five/Two,
+ * Crores, Lakhs, INR, percentages, durations, and physical units).
  */
 export function extractAllNumericCandidates(text: string): ExtractedNumericCandidate[] {
   if (!text || typeof text !== 'string') return [];
 
   // Mask out calendar dates (DD/MM/YYYY) and FY ranges (2021-22) so year tokens aren't treated as metrics
-  const sanitized = text
-    .replace(/\b\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/g, ' ')
-    .replace(/\b20\d{2}\s*[-–]\s*(?:20)?\d{2}\b/g, ' ');
+  const sanitized = normalizeNumberWordsToDigits(
+    normalizeIndianCurrencyFormatting(text)
+      .replace(/\b\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/g, ' ')
+      .replace(/\b20\d{2}\s*[-–]\s*(?:20)?\d{2}\b/g, ' ')
+  );
 
   const rx =
-    /(?:(INR|Rs\.?|₹)\s*)?([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]+)?)\s*(Cr(?:ore)?s?|Lakh?s?|Lacs?|Thousand|MLD|km|Mtr|HP|kWp|MW|kV|Nos?|Years?|Yrs?|Months?|Days?|%|\/-\b)?/gi;
+    /(?:(INR|Rs\.?|₹)\s*)?([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]+)?)\s*(Cr(?:ore)?s?|Lakh?s?|Lacs?|Thousand|MLD|ML\b|KL\b|KLD|km|mm|Mtr|HP|kWp|kW|MW|kV|Nos?|Candidates?|Years?|Yrs?|Months?|Days?|%|\/-\b)?/gi;
 
   const out: ExtractedNumericCandidate[] = [];
   let m: RegExpExecArray | null;
@@ -314,7 +393,10 @@ export function verifyCriterionEvidence(
   associatedTable?: StructuredTablePayload,
   options?: { isScannedOrImageOnly?: boolean }
 ): VerificationResult {
-  const isScanned = Boolean(options?.isScannedOrImageOnly || criterion.isScannedPage);
+  const trimmedPageText = String(sourcePageText || '').trim();
+  const hasSelectableDigitalText = trimmedPageText.length >= 40;
+  // D4.4.54: Do not classify a digital page with a real selectable text layer as "scanned/image-only"
+  const isScanned = Boolean(options?.isScannedOrImageOnly || criterion.isScannedPage) && !hasSelectableDigitalText;
 
   // 1. Verify Table Association and Cell Coordinate (if table is claimed)
   let tableVerified = true;
@@ -408,6 +490,21 @@ export function verifyCriterionEvidence(
   }
 
   // 3. Text-layer page branch: verify verbatim quote exists in extracted page text
+  // D4.4.54: Never treat missing/empty source page text as verified evidence or mislabel as scanned
+  if (trimmedPageText.length === 0) {
+    return {
+      status: 'NEEDS_REVIEW',
+      isVerified: false,
+      sourcePage: criterion.sourcePage,
+      verbatimExactMatch: false,
+      verbatimNormalizedMatch: false,
+      numericalVerified: false,
+      tableAssociationVerified: tableVerified,
+      reviewReason: `Source page text unavailable for page ${criterion.sourcePage}; cannot verify quote without extracted page text.`,
+      confidenceScore: 0.0
+    };
+  }
+
   const { exactMatch, normalizedMatch } = verifyQuoteInPageText(criterion.verbatimQuote, sourcePageText);
 
   if (!exactMatch && !normalizedMatch) {

@@ -139,17 +139,74 @@ function clusterDistinctValues(clauses: ConflictClauseInput[]): ConflictClauseIn
 }
 
 /**
+ * Classifies measurement unit dimension so incompatible physical/monetary requirements
+ * (e.g. INR similar-work value vs km pipeline length vs kW pumping vs MLD WTP) are never
+ * flagged as contradicting each other even if they share a coarse parameterKey.
+ */
+function classifyUnitDimension(unit?: string | null): string {
+  const u = String(unit || '').trim().toLowerCase();
+  if (!u) return 'NONE';
+  if (/^(?:inr|rs\.?|₹|cr(?:ore)?s?\.?|lakh(?:s)?|lac(?:s)?)$/.test(u)) return 'CURRENCY';
+  if (/^(?:km|m|mm|meter|meters|metre|metres|rmt)$/.test(u)) return 'LENGTH';
+  if (/^(?:kw|mw|hp|kva)$/.test(u)) return 'POWER';
+  if (/^(?:mld|kld|lpd|m3\/d)$/.test(u)) return 'FLOW_CAPACITY';
+  if (/^(?:ml|kl|lakh\s*litres?|litres?)$/.test(u)) return 'VOLUME';
+  if (/^(?:years?|yrs?|months?|days?)$/.test(u)) return 'DURATION';
+  if (/^(?:%|percent|percentage)$/.test(u)) return 'PERCENTAGE';
+  return `UNIT_${u}`;
+}
+
+function isJvClauseProhibition(c: ConflictClauseInput): boolean {
+  const txt = `${c.summary || ''} ${c.verbatimQuote || ''}`.toLowerCase();
+  return (
+    /\b(?:jv|joint\s*venture|consortium)\b[^.]{0,80}\b(?:not\s*(?:allowed|permitted|eligible|accepted)|prohibited|banned|disallowed)\b/i.test(txt) ||
+    /\b(?:no|not\s*allowing)\s+(?:jv|joint\s*venture|consortium)\b/i.test(txt) ||
+    /\b(?:single[- ]entity\s*(?:bid(?:der)?s?)?\s*only|only\s*single[- ]entity)\b/i.test(txt)
+  );
+}
+
+function isJvClausePermission(c: ConflictClauseInput): boolean {
+  if (isJvClauseProhibition(c)) return false;
+  const txt = `${c.summary || ''} ${c.verbatimQuote || ''}`.toLowerCase();
+  return (
+    /\b(?:jv|joint\s*venture|consortium)\b[^.]{0,90}\b(?:allowed|permitted|eligible|shall\s*be\s*allowed|may\s*participate)\b/i.test(txt) ||
+    /\b(?:maximum|max\.?)\s*(?:\d+|two|three|four|five|six)\s*(?:firms?|members?|partners?|companies)\b/i.test(txt) ||
+    /\b(?:minimum|min\.?)\s*share\s*of\s*lead\s*(?:member|partner)\b/i.test(txt) ||
+    /\bfinancial\s*strengths?\s*of\s*(?:all|each\s*of)\s*the\s*(?:jv|joint\s*venture)\s*members?\b/i.test(txt)
+  );
+}
+
+/**
  * Analyzes verified or extracted clauses across all pages to detect cross-page conflicts,
  * corrigendum overrides, and alternative scenarios without auto-resolving base contradictions.
  */
 export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossPageConflictReport {
-  const grouped = new Map<string, ConflictClauseInput[]>();
+  const rawGrouped = new Map<string, ConflictClauseInput[]>();
 
   for (const c of clauses) {
     const key = String(c.parameterKey || '').trim().toLowerCase();
     if (!key) continue;
-    if (!grouped.has(key)) grouped.set(key, []);
-    grouped.get(key)!.push(c);
+    if (!rawGrouped.has(key)) rawGrouped.set(key, []);
+    rawGrouped.get(key)!.push(c);
+  }
+
+  // Partition by incompatible unit dimensions when multiple explicit dimensions exist under one key
+  // (e.g., INR currency value vs km length are distinct cumulative criteria, never a contradiction)
+  const grouped = new Map<string, { displayKey: string; items: ConflictClauseInput[] }>();
+  for (const [key, items] of rawGrouped.entries()) {
+    const explicitDims = new Set(
+      items.map(c => classifyUnitDimension(c.extractedUnit)).filter(d => d !== 'NONE')
+    );
+    if (explicitDims.size <= 1) {
+      grouped.set(key, { displayKey: key, items });
+    } else {
+      for (const c of items) {
+        const dim = classifyUnitDimension(c.extractedUnit);
+        const dimKey = `${key}::${dim}`;
+        if (!grouped.has(dimKey)) grouped.set(dimKey, { displayKey: key, items: [] });
+        grouped.get(dimKey)!.items.push(c);
+      }
+    }
   }
 
   const unresolvedConflicts: DetectedConflictRecord[] = [];
@@ -157,8 +214,47 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
   const preservedAlternatives: DetectedConflictRecord[] = [];
   const auditNotes: string[] = [];
 
-  for (const [paramKey, items] of grouped.entries()) {
+  for (const { displayKey: paramKey, items: rawItems } of grouped.values()) {
+    if (rawItems.length < 2) continue;
+
+    // P1-1 (D4.4.57): Null-valued supporting forms (e.g. FORM-4 turnover reporting template)
+    // must NOT conflict with numeric qualification thresholds under the same parameterKey.
+    const numericItems = rawItems.filter(
+      c => typeof c.extractedNumericValue === 'number' && Number.isFinite(c.extractedNumericValue)
+    );
+    const items = numericItems.length >= 1 ? numericItems : rawItems;
     if (items.length < 2) continue;
+
+    // P1-1 (D4.4.57): Complementary JV policy clauses across different pages (e.g. Clause 34 p.46
+    // + Clause 3.8(g) p.58) only conflict when one explicitly PROHIBITS JV and another explicitly
+    // PERMITS JV (without a superseding corrigendum). Complementary permission/rule clauses are preserved.
+    if (paramKey === 'jv_policy' && numericItems.length === 0) {
+      const addendaJv = items.filter(isCorrigendumClause);
+      const baseJv = items.filter(c => !isCorrigendumClause(c));
+      const scopeJv = addendaJv.length > 0 ? addendaJv : baseJv;
+      const hasProhibit = scopeJv.some(isJvClauseProhibition);
+      const hasPermit = scopeJv.some(isJvClausePermission);
+      if (!(hasProhibit && hasPermit)) {
+        if (addendaJv.length > 0 && baseJv.length > 0) {
+          const effectiveClause = addendaJv[addendaJv.length - 1];
+          const supersededClauses = baseJv.filter(b => isJvClauseProhibition(b) !== isJvClauseProhibition(effectiveClause));
+          if (supersededClauses.length > 0) {
+            corrigendumOverrides.push({
+              conflictId: `corr_${paramKey}_p${effectiveClause.sourcePage}`,
+              parameterKey: paramKey,
+              criterionType: effectiveClause.criterionType,
+              status: 'CORRIGENDUM_SUPERSEDED',
+              clauses: items,
+              pages: Array.from(new Set(items.map(c => c.sourcePage))).sort((a, b) => a - b),
+              effectiveClause,
+              supersededClauses,
+              explanation: `Corrigendum on page ${effectiveClause.sourcePage} supersedes prior JV policy clause(s).`,
+            });
+          }
+        }
+        continue;
+      }
+    }
 
     const addenda = items.filter(isCorrigendumClause);
     const baseItems = items.filter(c => !isCorrigendumClause(c));

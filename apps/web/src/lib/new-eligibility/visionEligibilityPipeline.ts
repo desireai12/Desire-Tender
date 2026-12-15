@@ -540,12 +540,15 @@ export async function runVisionEligibilityPipeline(
 
     const pt = pageTextMap.get(c.source_page);
     const triageInfo = triagePageMap.get(c.source_page);
-    const hasProvidedText = Boolean(pt && pt.text.trim().length > 0);
-    const isScanned = Boolean(
+    const triageMapText = triage.pageTextMap?.[c.source_page] || '';
+    const pageText = pt?.text || triageInfo?.fullPageText || triageMapText || '';
+    const hasSelectableDigitalText = pageText.trim().length >= 40;
+    // D4.4.54: Never classify a page with selectable digital text (>= 40 chars) as scanned/image-only
+    const rawIsScanned = Boolean(
       pt?.isScannedOrImageOnly ??
-      (hasProvidedText ? false : triageInfo?.isScannedOrImageOnly ?? false)
+      (pt && pt.text.trim().length > 0 ? false : triageInfo?.isScannedOrImageOnly ?? false)
     );
-    const pageText = pt?.text || triageInfo?.fullPageText || '';
+    const isScanned = rawIsScanned && !hasSelectableDigitalText;
 
     const associatedTable = c.table_identifier
       ? extractionResult.reconstructedTables.find(
@@ -1221,16 +1224,17 @@ export function buildResumableExtractionResultFromHybridCheckpoint(
 
   for (let p = 1; p <= state.totalPages; p++) {
     const disp = state.pageDispositions[p];
-    const isScanned = scannedPageNumbers.has(p) || disp === 'NEEDS_REVIEW';
+    const matchingTexts = consolidated.clauses
+      .filter(c => c.source_page === p && c.verbatim_quote)
+      .map(c => c.verbatim_quote);
+    const snippet = matchingTexts.join('\n');
+    // D4.4.54: Only flag as scanned if explicitly in scannedPageNumbers (not merely NEEDS_REVIEW on a digital page)
+    const isScanned = scannedPageNumbers.has(p);
     const isCritical = clausePages.has(p) || visionBatchSet.has(p);
     if (isScanned) scannedOut.push(p);
     else if (isCritical) criticalOut.push(p);
     else standardOut.push(p);
 
-    const matchingTexts = consolidated.clauses
-      .filter(c => c.source_page === p && c.verbatim_quote)
-      .map(c => c.verbatim_quote);
-    const snippet = matchingTexts.join('\n');
     pageTextMap[p] = snippet;
 
     pages.push({
@@ -1289,8 +1293,8 @@ export function buildResumableExtractionResultFromHybridCheckpoint(
         const pageClause = consolidated.clauses.find(c => c.source_page === pn);
         const cat: 'FINANCIAL' | 'TECHNICAL' | 'OTHERS' | 'UNKNOWN' =
           pageClause?.criterion_type === 'FINANCIAL' ||
-          pageClause?.criterion_type === 'TECHNICAL' ||
-          pageClause?.criterion_type === 'OTHERS'
+            pageClause?.criterion_type === 'TECHNICAL' ||
+            pageClause?.criterion_type === 'OTHERS'
             ? pageClause.criterion_type
             : 'UNKNOWN';
         return {

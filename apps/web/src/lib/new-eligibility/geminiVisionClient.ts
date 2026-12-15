@@ -673,6 +673,8 @@ STRICT EXTRACTION RULES:
 3. NEVER drop structurally blank cells — emit { "value": "", "is_empty_structural": true, "col_span": 1, "row_span": 1 } so values stay in their true columns.
 4. Preserve exact unrounded numbers, units, percentages, dates, and currency labels ("Cr", "Lakhs", "INR", "MLD", "km", "%"), plus "required_period", "reference_period", "measurement_conditions", every table footnote / qualifying note marker (*, Note 1, Note 2) and any Corrigendum / Addendum amendment reference.
 5. Extract each genuinely distinct eligibility/submission/contract requirement separately with exact clause number, page number, and word-for-word quotation; avoid emitting duplicate criteria when the identical condition repeats across sections. Never infer or mark a requirement as PASS.
+6. GRANULAR PARAMETER KEYS & ALTERNATIVES (CRITICAL): Assign a distinct, specific "parameter_key" to EVERY independent criterion (e.g. "annual_turnover", "net_worth", "net_cash_accrual", "net_working_capital", "bid_capacity", "similar_work_value", "physical_metallic_pipeline", "physical_non_metallic_pipeline", "physical_pumping_machinery", "physical_wtp", "physical_esr", "physical_storage_sump", "physical_intake_well", "om_experience", "assured_pipe_supply_mou", "contractor_registration", "key_personnel", "jv_policy"). NEVER collapse multiple physical criteria under a generic key like "similar_work" or "physical_qualification".
+7. When a clause provides mutually alternative qualification routes (e.g. "1 work >= 60% OR 2 works >= 35% each OR 3 works >= 25% each"), emit EACH alternative as its own extracted_clauses entry sharing the SAME "alternative_group_id" (e.g. "similar_work_value_options") so no option is dropped. Extract Bid Capacity formulas, all individual physical/O&M criteria, and mandatory Manufacturer MOU / Assured Pipe Supply declarations (e.g. Form-23/Form-24) as separate entries.
 6. If a digit, cell, or column alignment is blurry or uncertain, set "uncertainty_flag" to "UNCLEAR_SCAN" or "AMBIGUOUS_VALUE" with a brief "uncertainty_reason" — never guess a verified figure.
 7. Every "verbatim_quote" must appear word-for-word on that page (${startPage}..${endPage}). Group order: Financial first, Technical second, Others third.`;
 }
@@ -1678,33 +1680,160 @@ export async function extractBatchWithGeminiVision(
   return failedBatch;
 }
 
+// ─── GRANULAR PARAMETER KEY REFINEMENT (PHASE D4.4.52) ──────────────────────
+
+const GENERIC_COARSE_PARAM_KEYS = new Set([
+  '',
+  'similar_work',
+  'similar_works',
+  'physical_qualification',
+  'physical_criteria',
+  'technical_qualification',
+  'technical_criteria',
+  'financial_qualification',
+  'financial_criteria',
+  'eligibility',
+  'qualification',
+  'other',
+  'others',
+  'general',
+  'document',
+  'submission',
+]);
+
+/**
+ * Deterministically assigns a granular, non-colliding `parameter_key` whenever an extracted
+ * clause has a missing or overly coarse key (such as "similar_work" or "physical_qualification").
+ * Prevents unrelated physical criteria (metallic pipeline, non-metallic pipeline, pumping, WTP,
+ * ESR, sump, intake well, O&M experience) and monetary similar-work value from colliding in
+ * reconciliation or cross-page conflict detection.
+ */
+export function normalizeGranularParameterKey(clause: Pick<
+  ExtractedClauseItem,
+  'parameter_key' | 'clause_number' | 'summary' | 'verbatim_quote' | 'extracted_unit' | 'criterion_type'
+>): string | null {
+  const existing = String(clause.parameter_key || '').trim().toLowerCase();
+  const text = `${clause.clause_number || ''} ${clause.summary || ''} ${clause.verbatim_quote || ''}`.toLowerCase();
+  const unit = String(clause.extracted_unit || '').trim().toLowerCase();
+  const isCurrencyUnit = /^(?:inr|rs\.?|₹|cr(?:ore)?s?\.?|lakh(?:s)?|lac(?:s)?)$/.test(unit);
+
+  // Only override when key is absent, coarse/generic, or clearly conflating monetary & physical dimensions
+  const needsRefinement =
+    GENERIC_COARSE_PARAM_KEYS.has(existing) ||
+    (existing === 'similar_work' && !isCurrencyUnit);
+
+  if (!needsRefinement) {
+    return existing || null;
+  }
+
+  // 1. Bid Capacity (e.g. Clause 4.1.6)
+  if (/\b(?:available\s*)?bid(?:ding)?\s*capacity\b/.test(text)) return 'bid_capacity';
+
+  // 2. Specific Financial Metrics
+  if (/\bnet\s*cash\s*accrual/i.test(text)) return 'net_cash_accrual';
+  if (/\b(?:net\s*)?working\s*capital\b/i.test(text)) return 'net_working_capital';
+  if (/\bnet\s*worth\b/i.test(text)) return 'net_worth';
+  if (/\bbank\s*solvency|solvency\s*cert/i.test(text)) return 'bank_solvency';
+  if (/\b(?:annual|average|peak)\s*(?:financial\s*)?turnover\b/i.test(text)) return 'annual_turnover';
+
+  // 3. Assured Pipe Supply / Manufacturer MOU (e.g. Clause 3.7(d), Form-23, Form-24)
+  if (/\bassured\s*pipe\s*supply|pipe\s*manufacturer.*mou|\bmou\b.*pipe\s*manufacturer|form[-–\s]*23|form[-–\s]*24/i.test(text)) {
+    return 'assured_pipe_supply_mou';
+  }
+
+  // 4. Granular Physical / Technical Criteria (each gets its own non-colliding key)
+  if (/\bnon[- ]?metallic\s*pipe|\b(?:hdpe|pvc|o-?pvc|upvc|grp)\s*pipe/i.test(text)) {
+    return 'physical_non_metallic_pipeline';
+  }
+  if (/\bmetallic\s*pipe|\b(?:di|ms|ci|ductile\s*iron|mild\s*steel)[- ]?(?:k\d+)?\s*(?:rising\s*main\s*)?pipe/i.test(text)) {
+    return 'physical_metallic_pipeline';
+  }
+  if (/\bpump(?:ing)?\s*machinery|\belectro[- ]?mechanical\s*works?\b.*\b(?:kw|mw|hp)\b/i.test(text)) {
+    return 'physical_pumping_machinery';
+  }
+  if (/\bwater\s*treatment\s*plant\b|\bwtp\b/i.test(text)) {
+    return 'physical_wtp';
+  }
+  if (/\belevated\s*(?:water\s*)?storage\s*reservoir|\besr\b|\boht\b|\boverhead\s*tank\b/i.test(text)) {
+    return 'physical_esr';
+  }
+  if (/\bstorage\s*sump|\bground\s*(?:level\s*)?(?:storage\s*)?(?:sump|reservoir)|\bglsr\b|\brcc\s*sump\b/i.test(text)) {
+    return 'physical_storage_sump';
+  }
+  if (/\bintake\s*well|\bintake\s*structure/i.test(text)) {
+    return 'physical_intake_well';
+  }
+  if (/\b(?:operation\s*(?:&|and)\s*maintenance|o\s*&\s*m)\b.*\b(?:experience|completed|executed|annual\s*o\s*&\s*m)\b/i.test(text)) {
+    return 'om_experience';
+  }
+
+  // 5. Monetary Similar Work Value (e.g. Clause 4.1.5 — strictly separated from physical pipeline km/dia)
+  if (
+    /\bsimilar\s*(?:nature\s*(?:of\s*)?)?(?:work|contract)|completed.*(?:one|two|three)\s*contract/i.test(text) &&
+    (isCurrencyUnit || /\b(?:rs\.?|₹|crore|cr|lakh|lac|%|estimated\s*cost)\b/i.test(text))
+  ) {
+    return 'similar_work_value';
+  }
+
+  return existing || null;
+}
+
 // ─── DEDUPLICATION & OVERLAP RECONCILIATION ─────────────────────────────────
 
 /**
  * Deduplicates identical clauses on the same page OR exact duplicate requirements repeated
- * across tender sections while keeping genuinely distinct criteria intact.
+ * across tender sections while keeping genuinely distinct criteria, alternative tiers
+ * (e.g. 1x60% / 2x35% / 3x25% under the same clause number), and distinct physical
+ * sub-criteria intact.
  */
 export function reconcileClauses(
   existingClauses: ExtractedClauseItem[],
   newClauses: ExtractedClauseItem[]
 ): ExtractedClauseItem[] {
-  const result = [...existingClauses];
+  const result: ExtractedClauseItem[] = existingClauses.map(c => ({
+    ...c,
+    parameter_key: normalizeGranularParameterKey(c),
+  }));
 
-  for (const nc of newClauses) {
+  for (const rawNc of newClauses) {
+    const nc: ExtractedClauseItem = {
+      ...rawNc,
+      parameter_key: normalizeGranularParameterKey(rawNc),
+    };
     const normQuote = normalizeTextForSearch(nc.verbatim_quote);
+    const normSummary = normalizeTextForSearch(nc.summary);
+    const normUnit = String(nc.extracted_unit || '').trim().toLowerCase();
+
     const isDuplicate = result.some(ec => {
       const ecQuote = normalizeTextForSearch(ec.verbatim_quote);
+      const ecSummary = normalizeTextForSearch(ec.summary);
+      const ecUnit = String(ec.extracted_unit || '').trim().toLowerCase();
+      const sameParam = !nc.parameter_key || !ec.parameter_key || nc.parameter_key === ec.parameter_key;
+      const sameVal = ec.extracted_numeric_value === nc.extracted_numeric_value;
+      const sameUnit = !normUnit || !ecUnit || normUnit === ecUnit;
+
       if (ec.source_page === nc.source_page) {
-        if (normQuote === ecQuote) return true;
-        if (nc.clause_number && ec.clause_number && nc.clause_number === ec.clause_number) return true;
+        // Exact same quote AND same value/param -> true duplicate
+        if (normQuote === ecQuote && sameParam && sameVal && sameUnit) return true;
+        // Same clause_number on same page is ONLY a duplicate when parameter, value, unit, and summary also match
+        // (preserves Clause 4.1.5 1x60%/2x35%/3x25% alternatives and multi-item physical clauses under one section)
+        if (
+          nc.clause_number &&
+          ec.clause_number &&
+          nc.clause_number === ec.clause_number &&
+          sameParam &&
+          sameVal &&
+          sameUnit &&
+          normSummary === ecSummary
+        ) {
+          return true;
+        }
         return false;
       }
 
       // Cross-section duplicate check: only deduplicate when requirement is genuinely identical
       if (normQuote.length >= 35 && normQuote === ecQuote) {
-        const sameParam = !nc.parameter_key || !ec.parameter_key || nc.parameter_key === ec.parameter_key;
-        const sameVal = ec.extracted_numeric_value === nc.extracted_numeric_value;
-        if (sameParam && sameVal) return true;
+        if (sameParam && sameVal && sameUnit) return true;
       }
       if (
         nc.clause_number &&
@@ -1713,8 +1842,9 @@ export function reconcileClauses(
         nc.parameter_key &&
         ec.parameter_key &&
         nc.parameter_key === ec.parameter_key &&
-        ec.extracted_numeric_value === nc.extracted_numeric_value &&
-        normalizeTextForSearch(nc.summary) === normalizeTextForSearch(ec.summary)
+        sameVal &&
+        sameUnit &&
+        normSummary === ecSummary
       ) {
         return true;
       }

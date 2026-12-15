@@ -69,8 +69,11 @@ export interface GenericFinancialRule {
     | 'THREE_YEAR_AVG_TURNOVER'
     | 'PEAK_TURNOVER'
     | 'NET_WORTH'
+    | 'NET_CASH_ACCRUAL'
+    | 'NET_WORKING_CAPITAL'
     | 'SOLVENCY'
-    | 'BID_CAPACITY';
+    | 'BID_CAPACITY'
+    | 'UNCLASSIFIED_FINANCIAL';
   requiredAmountCr: number | null;
   requiredYearsCount?: number;
   windowYearsCount?: number;
@@ -93,15 +96,21 @@ export interface GenericTechnicalRule {
   title: string;
   ruleKind:
     | 'SIMILAR_WORK'
+    | 'PHYSICAL_QUANTITY'
+    | 'YEARS_IN_BUSINESS'
     | 'WORK_COMPLETION_CERT_AUTHORITY'
     | 'REGISTRATION'
     | 'ISO_OR_LICENCE'
     | 'EQUIPMENT'
-    | 'PERSONNEL';
+    | 'PERSONNEL'
+    | 'UNCLASSIFIED_TECHNICAL';
   similarWorkMode?: 'SINGLE_WORK' | 'TWO_WORKS' | 'THREE_WORKS' | 'CUMULATIVE_VALUE';
   minWorkValueCr?: number | null;
   minWorksCount?: number;
   minDurationYears?: number | null;
+  requiredPhysicalValue?: number | null;
+  requiredPhysicalUnit?: string | null;
+  requiredMinDiameterMm?: number | null;
   requiredKeywords?: string[];
   /** Defaults to true (subcontracted works excluded unless explicitly permitted). */
   excludeSubcontracted?: boolean;
@@ -149,11 +158,16 @@ export interface GenericTenderJvPolicy {
   status: JvPolicyStatus;
   reason: string;
   sourcePage?: number | null;
+  sourcePages?: number[];
   sourceQuote?: string;
   financialFormula: FinancialCombinationFormula;
   technicalFormula: TechnicalCombinationFormula;
+  maxMembers?: number | null;
   leadMinFinancialSharePct?: number | null;
   partnerMinFinancialSharePct?: number | null;
+  financialProportionateRule?: boolean;
+  physicalFulfillmentRule?: 'ANY_ONE_MEMBER_INDIVIDUALLY' | 'COMBINED' | 'LEAD_ONLY' | 'NOT_SPECIFIED';
+  hasConflictingPolicy?: boolean;
   nonPoolableCredentials?: string[];
 }
 
@@ -379,8 +393,61 @@ function evaluateFinancialRule(
     };
   }
 
+  // D4.4.51: Never substitute annual turnover for Net Cash Accrual, Net Working Capital, or unclassified financial rules
+  if (rule.ruleKind === 'NET_CASH_ACCRUAL' || rule.ruleKind === 'NET_WORKING_CAPITAL') {
+    const metricLabel = rule.ruleKind === 'NET_CASH_ACCRUAL' ? 'Net Cash Accrual' : 'Net Working Capital';
+    const reqDisplay =
+      rule.requiredAmountCr !== null && rule.requiredAmountCr > 0
+        ? `${metricLabel} >= ₹${rule.requiredAmountCr} Cr`
+        : rule.title;
+    return {
+      ...baseItem,
+      status: 'CANNOT_CHECK',
+      requirementSummary: reqDisplay,
+      companyEvidenceSummary: `No verified ${metricLabel} record in company knowledge bundle.`,
+      reasoning: `Cannot determine: Verified ${metricLabel} data is not available in company records; annual turnover must not be used as a substitute.`,
+      companyEvidenceRefs: [],
+    };
+  }
+
+  if (rule.ruleKind === 'UNCLASSIFIED_FINANCIAL') {
+    return {
+      ...baseItem,
+      status: 'CANNOT_CHECK',
+      requirementSummary: rule.title,
+      companyEvidenceSummary: 'Unclassified financial requirement; no matching deterministic financial rule.',
+      reasoning: 'Cannot determine: Unrecognized financial clause is not defaulted to annual turnover.',
+      companyEvidenceRefs: [],
+    };
+  }
+
+  // D4.4.51: Never coerce a missing/null numeric threshold into ₹0 and auto-PASS
+  const requiresPositiveThreshold =
+    rule.ruleKind === 'ANNUAL_TURNOVER_N_OF_M' ||
+    rule.ruleKind === 'THREE_YEAR_AVG_TURNOVER' ||
+    rule.ruleKind === 'PEAK_TURNOVER' ||
+    rule.ruleKind === 'NET_WORTH' ||
+    rule.ruleKind === 'SOLVENCY';
+
+  if (
+    requiresPositiveThreshold &&
+    (rule.requiredAmountCr === null ||
+      rule.requiredAmountCr === undefined ||
+      !Number.isFinite(rule.requiredAmountCr) ||
+      rule.requiredAmountCr <= 0)
+  ) {
+    return {
+      ...baseItem,
+      status: 'CANNOT_CHECK',
+      requirementSummary: rule.title,
+      companyEvidenceSummary: 'Numeric threshold not specified in extracted tender clause.',
+      reasoning: 'Cannot determine: Missing or non-positive financial threshold is never converted to ₹0 for automatic PASS.',
+      companyEvidenceRefs: [],
+    };
+  }
+
   if (rule.ruleKind === 'ANNUAL_TURNOVER_N_OF_M') {
-    const reqCr = rule.requiredAmountCr ?? 0;
+    const reqCr = rule.requiredAmountCr as number;
     const reqYears = rule.requiredYearsCount ?? 1;
     const fyList = getEffectiveTurnoverByFy(lead, partner, jvPolicy);
     const windowYears = rule.windowYearsCount ? fyList.slice(-rule.windowYearsCount) : fyList;
@@ -430,7 +497,7 @@ function evaluateFinancialRule(
   }
 
   if (rule.ruleKind === 'THREE_YEAR_AVG_TURNOVER') {
-    const reqCr = rule.requiredAmountCr ?? 0;
+    const reqCr = rule.requiredAmountCr as number;
     const lRec = lead.financials.threeYearAverageTurnover;
     if (!lRec.isVerified || typeof lRec.amountCr !== 'number') {
       return {
@@ -488,7 +555,7 @@ function evaluateFinancialRule(
   }
 
   if (rule.ruleKind === 'PEAK_TURNOVER') {
-    const reqCr = rule.requiredAmountCr ?? 0;
+    const reqCr = rule.requiredAmountCr as number;
     const pRec = lead.financials.peakTurnover;
     if (!pRec.isVerified || typeof pRec.amountCr !== 'number') {
       return {
@@ -523,7 +590,7 @@ function evaluateFinancialRule(
   }
 
   if (rule.ruleKind === 'NET_WORTH') {
-    const reqCr = rule.requiredAmountCr ?? 0;
+    const reqCr = rule.requiredAmountCr as number;
     const targetRec = rule.targetFinancialYear
       ? lead.financials.netWorthRecords.find((n) => n.financialYear === rule.targetFinancialYear)
       : lead.financials.latestVerifiedNetWorth;
@@ -575,7 +642,7 @@ function evaluateFinancialRule(
   }
 
   if (rule.ruleKind === 'SOLVENCY') {
-    const reqCr = rule.requiredAmountCr ?? 0;
+    const reqCr = rule.requiredAmountCr as number;
     const sol = lead.solvency;
     const ref: GenericCompanyEvidenceRef = toCompanyEvidenceRef(sol, sol.amountCr);
 
@@ -670,6 +737,541 @@ function evaluateTechnicalRule(
       companyEvidenceSummary: 'Tender clause/table evidence unverified.',
       reasoning: 'Cannot determine: Technical requirement evidence requires verification before evaluation.',
       companyEvidenceRefs: [],
+    };
+  }
+
+  // D4.4.51: Unclassified technical clauses must never default to SIMILAR_WORK
+  if (rule.ruleKind === 'UNCLASSIFIED_TECHNICAL') {
+    return {
+      ...baseItem,
+      status: 'CANNOT_CHECK',
+      requirementSummary: rule.title,
+      companyEvidenceSummary: 'Unclassified technical requirement; requires explicit verification against tender scope.',
+      reasoning: 'Cannot determine: Unrecognized technical clause is not defaulted to similar-work experience.',
+      companyEvidenceRefs: [],
+    };
+  }
+
+  // D4.4.51: Physical quantity / diameter / capacity criteria require explicit matching physical evidence
+  if (rule.ruleKind === 'PHYSICAL_QUANTITY') {
+    const reqVal = rule.requiredPhysicalValue;
+    const reqUnit = String(rule.requiredPhysicalUnit || rule.extractedUnit || '').trim();
+    const reqDia = rule.requiredMinDiameterMm ?? null;
+    const specSummary =
+      reqVal !== null && reqVal !== undefined && Number.isFinite(reqVal)
+        ? `${rule.title} (>= ${reqVal}${reqUnit ? ` ${reqUnit}` : ''}${reqDia ? `, dia >= ${reqDia}mm` : ''})`
+        : rule.title;
+
+    if (reqVal === null || reqVal === undefined || !Number.isFinite(reqVal) || reqVal <= 0) {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: specSummary,
+        companyEvidenceSummary: 'Physical threshold quantity/unit missing from extracted clause.',
+        reasoning: 'Cannot determine: Physical specification threshold is missing or non-positive.',
+        companyEvidenceRefs: [],
+      };
+    }
+
+    const canPoolPartner =
+      partner !== null &&
+      jvPolicy.status === 'PERMITTED' &&
+      jvPolicy.technicalFormula !== 'LEAD_ONLY' &&
+      jvPolicy.technicalFormula !== 'FORMULA_NOT_SPECIFIED' &&
+      !(jvPolicy.nonPoolableCredentials || []).includes('technical_work_experience');
+    const candidatePool = canPoolPartner
+      ? [...lead.similarWorks, ...partner.similarWorks]
+      : [...lead.similarWorks];
+
+    const unitNorm = reqUnit.toLowerCase();
+    const textLower = `${rule.title} ${rule.verbatimQuote}`.toLowerCase();
+    const isPipeline = /pipe|pipeline/i.test(textLower) || unitNorm === 'km' || unitNorm === 'm';
+    const isPumping = /pump|electromechanical/i.test(textLower) || unitNorm === 'kw' || unitNorm === 'mw';
+    const isWtp = /water\s*treatment|\bwtp\b/i.test(textLower);
+    const isIntake = /intake\s*well|intake\s*structure/i.test(textLower);
+    const isStorage = /sump|reservoir|\besr\b|\boht\b/i.test(textLower);
+
+    // D4.4.58: Dedicated pumping machinery / electromechanical kW evaluation with
+    // scope-equivalence guard, single-contract enforcement, eligible-period check,
+    // JV shareholding treatment, and approved manufacturer MOU alternative route.
+    if (isPumping && !isPipeline) {
+      const evalYear =
+        Number(String(lead.evaluationDateIso || '').slice(0, 4)) || new Date().getFullYear();
+
+      // 1. Parse eligible project period (explicit year range or lookback years)
+      let minEligibleYear: number | null = null;
+      let maxEligibleYear: number | null = null;
+      const fyRangeMatch = textLower.match(
+        /(?:from\s*)?(20\d{2})(?:-(\d{2,4}))?\s*(?:to|-|–)\s*(20\d{2})(?:-(\d{2,4}))?/i
+      );
+      if (fyRangeMatch) {
+        minEligibleYear = Number(fyRangeMatch[1]);
+        const endStartYear = Number(fyRangeMatch[3]);
+        maxEligibleYear = fyRangeMatch[4] ? endStartYear + 1 : endStartYear;
+      } else {
+        const wordToNum: Record<string, number> = {
+          three: 3,
+          five: 5,
+          seven: 7,
+          ten: 10,
+        };
+        const lookbackMatch = textLower.match(
+          /(?:last|preceding|past)\s*(?:0?(\d+)|three|five|seven|ten)\s*(?:financial\s*)?years?/i
+        );
+        let lookbackYears: number | null = null;
+        if (lookbackMatch) {
+          if (lookbackMatch[1]) {
+            lookbackYears = Number(lookbackMatch[1]);
+          } else {
+            const word = lookbackMatch[0].match(/three|five|seven|ten/i)?.[0]?.toLowerCase();
+            if (word && wordToNum[word]) lookbackYears = wordToNum[word];
+          }
+        } else if (
+          typeof rule.minDurationYears === 'number' &&
+          Number.isFinite(rule.minDurationYears) &&
+          rule.minDurationYears > 0
+        ) {
+          lookbackYears = rule.minDurationYears;
+        }
+        if (lookbackYears !== null && Number.isFinite(lookbackYears) && lookbackYears > 0) {
+          minEligibleYear = evalYear - lookbackYears;
+          maxEligibleYear = evalYear;
+        }
+      }
+
+      // 2. Check approved manufacturer MOU alternative route
+      const allowsManufacturerMou =
+        /\b(?:mou|memorandum\s*of\s*understanding)\b/i.test(textLower) &&
+        /\b(?:manufacturer|vendor|oem|pump\s*maker)\b/i.test(textLower);
+      const requiresCategoryA =
+        /\bcategory\s*['"]?a['"]?\b|\b['"]?a['"]?\s*category\b/i.test(textLower);
+
+      const mouSourceBundles = canPoolPartner && partner ? [lead, partner] : [lead];
+      const verifiedMous: VerifiedCredentialBase[] = [];
+      const unverifiedMous: VerifiedCredentialBase[] = [];
+      const seenMouIds = new Set<string>();
+
+      if (allowsManufacturerMou) {
+        for (const bundle of mouSourceBundles) {
+          const allCandidates: VerifiedCredentialBase[] = [
+            ...bundle.isoAndLicences,
+            ...bundle.registrations,
+            ...bundle.categoryKnowledge,
+            ...bundle.allRecords,
+          ];
+          for (const rec of allCandidates) {
+            if (seenMouIds.has(rec.recordId)) continue;
+            const recAny = rec as unknown as Record<string, unknown>;
+            const recHay = [
+              rec.label,
+              rec.sourceDocument,
+              rec.sourcePageOrRef,
+              rec.notes || '',
+              typeof recAny.title === 'string' ? recAny.title : '',
+              typeof recAny.issuingBody === 'string' ? recAny.issuingBody : '',
+              typeof recAny.domainCategory === 'string' ? recAny.domainCategory : '',
+              typeof recAny.registrationCategory === 'string' ? recAny.registrationCategory : '',
+            ]
+              .join(' ')
+              .toLowerCase();
+
+            const isMouRecord =
+              /\b(?:mou|memorandum\s*of\s*understanding)\b/i.test(recHay) &&
+              /\b(?:pump|manufacturer|vendor|oem|electromechanical)\b/i.test(recHay);
+            if (!isMouRecord) continue;
+
+            seenMouIds.add(rec.recordId);
+            const isExplicitLowerCategory =
+              requiresCategoryA &&
+              /\bcategory\s*['"]?[b-z]['"]?\b|\b['"]?[b-z]['"]?\s*category\b/i.test(recHay) &&
+              !/\bcategory\s*['"]?a['"]?\b|\b['"]?a['"]?\s*category\b/i.test(recHay);
+            if (isExplicitLowerCategory) continue;
+
+            if (rec.isVerified && !rec.isExpired) {
+              verifiedMous.push(rec);
+            } else {
+              unverifiedMous.push(rec);
+            }
+          }
+        }
+      }
+
+      // 3. Evaluate candidate single-contract pumping projects
+      const tenderRequestsSolarPumping =
+        /\bsolar\b|\bphotovoltaic\b|\b(?:pm[- ]?kusum|kusum)\b/i.test(textLower);
+      const fullJvCreditAllowed =
+        /\b(?:full\s*capacity\s*credit|irrespective\s*of\s*(?:jv\s*)?share)\b/i.test(textLower);
+
+      type PumpingCandidate = {
+        work: (typeof candidatePool)[number];
+        rawValue: number;
+        effectiveValue: number;
+        sharePct: number;
+        outOfPeriod: boolean;
+        scopeStatus: 'VERIFIED_MATCH' | 'UNVERIFIED_SCOPE_EQUIVALENCE';
+        scopeNote: string;
+      };
+
+      const pumpingCandidates: PumpingCandidate[] = [];
+      for (const w of candidatePool) {
+        if (!w.isVerified) continue;
+        const q = (w.quantities || {}) as Record<string, any>;
+        const rawKw = Number(q.pumping_capacity_kw ?? q.capacity_kw ?? NaN);
+        if (!Number.isFinite(rawKw)) continue;
+
+        const rawVal = unitNorm === 'mw' ? Number((rawKw / 1000).toFixed(4)) : rawKw;
+        const sharePct =
+          typeof w.entitySharePct === 'number' &&
+          Number.isFinite(w.entitySharePct) &&
+          w.entitySharePct > 0 &&
+          w.entitySharePct <= 100
+            ? w.entitySharePct
+            : 100;
+        const effectiveVal =
+          sharePct < 100 && !fullJvCreditAllowed
+            ? Number(((rawVal * sharePct) / 100).toFixed(2))
+            : rawVal;
+
+        const compYear =
+          typeof w.completionYear === 'number' && Number.isFinite(w.completionYear)
+            ? w.completionYear
+            : null;
+        const outOfPeriod =
+          compYear !== null &&
+          ((minEligibleYear !== null && compYear < minEligibleYear) ||
+            (maxEligibleYear !== null && compYear > maxEligibleYear));
+
+        const projText = `${w.projectName} ${w.projectCategory} ${w.scopeSummary} ${(w.scopeTags || []).join(' ')}`.toLowerCase();
+        const isDistributedSolarPumping =
+          (/\boff[- ]?grid\b.*\bsolar\b|\bsolar\s*(?:pv|photovoltaic)?\s*water\s*pump|\bpm[- ]?kusum\b|\bkusum\b|\bmini\s*schemes?\b|\bsolar\s*pump/i.test(
+            projText
+          ) ||
+            (typeof q.solar_pumps === 'number' && q.solar_pumps > 0)) &&
+          !/\bpumping\s*station\b|\bgrid[- ]?connected\b|\bcentralized\b|\belectromechanical\s*(?:works?|pumping\s*station)\b/i.test(
+            projText
+          );
+
+        const hasCentralizedElectromechScope =
+          Number.isFinite(Number(q.pumping_capacity_kw)) ||
+          /\bpumping\s*station\b|\belectromechanical\b|\bpumping\s*machinery\b|\bsubmersible\s*pump|\bcentrifugal\s*pump|\bvertical\s*turbine|\braw\s*water\s*pump|\bclear\s*water\s*pump|\bbooster\s*pump|\brising\s*main/i.test(
+            projText
+          );
+
+        let scopeStatus: PumpingCandidate['scopeStatus'] = 'VERIFIED_MATCH';
+        let scopeNote = '';
+        if (isDistributedSolarPumping && !tenderRequestsSolarPumping) {
+          scopeStatus = 'UNVERIFIED_SCOPE_EQUIVALENCE';
+          scopeNote =
+            'Distributed/off-grid solar agricultural pumping capacity cannot be assumed equivalent to centralized water-supply electromechanical pumping machinery without explicit technical equivalence verification.';
+        } else if (!hasCentralizedElectromechScope && !tenderRequestsSolarPumping) {
+          scopeStatus = 'UNVERIFIED_SCOPE_EQUIVALENCE';
+          scopeNote =
+            'Project capacity record does not establish centralized electromechanical pumping machinery scope.';
+        }
+
+        pumpingCandidates.push({
+          work: w,
+          rawValue: rawVal,
+          effectiveValue: effectiveVal,
+          sharePct,
+          outOfPeriod,
+          scopeStatus,
+          scopeNote,
+        });
+      }
+
+      const toPumpRef = (c: PumpingCandidate): GenericCompanyEvidenceRef => ({
+        recordId: c.work.recordId,
+        label: c.work.label,
+        sourceDocument: c.work.sourceDocument,
+        sourcePageOrRef: c.work.sourcePageOrRef,
+        verificationStatus: c.work.verificationStatus,
+        valueUsed: c.effectiveValue,
+      });
+
+      // Decision 1: Verified single-contract centralized pumping match within period & >= threshold
+      const qualifyingPumping = pumpingCandidates.filter(
+        (c) => c.scopeStatus === 'VERIFIED_MATCH' && !c.outOfPeriod && c.effectiveValue >= reqVal
+      );
+      if (qualifyingPumping.length > 0) {
+        const best = [...qualifyingPumping].sort((a, b) => b.effectiveValue - a.effectiveValue)[0];
+        const jvNote =
+          best.sharePct < 100 && !fullJvCreditAllowed
+            ? ` (${best.rawValue} ${reqUnit} × ${best.sharePct}% JV share = ${best.effectiveValue} ${reqUnit})`
+            : '';
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: specSummary,
+          companyEvidenceSummary: `${best.work.projectId}: ${best.effectiveValue} ${reqUnit}${jvNote} (completed ${best.work.completionYear})`,
+          reasoning: `Verified single-contract electromechanical pumping project ${best.work.projectId} (${best.effectiveValue} ${reqUnit}${jvNote}) meets required >= ${reqVal} ${reqUnit} within the eligible period.`,
+          companyEvidenceRefs: qualifyingPumping.map(toPumpRef),
+        };
+      }
+
+      // Decision 2: Verified approved pump manufacturer MOU alternative route
+      if (allowsManufacturerMou && verifiedMous.length > 0) {
+        const mou = verifiedMous[0];
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: specSummary,
+          companyEvidenceSummary: `Verified Manufacturer MOU: ${mou.label} (${mou.sourceDocument})`,
+          reasoning: `Satisfied via the tender's approved pump manufacturer MOU alternative route using verified record "${mou.label}".`,
+          companyEvidenceRefs: verifiedMous.map((m) => ({
+            recordId: m.recordId,
+            label: m.label,
+            sourceDocument: m.sourceDocument,
+            sourcePageOrRef: m.sourcePageOrRef,
+            verificationStatus: m.verificationStatus,
+            valueUsed: m.relevantValue ?? m.label,
+          })),
+        };
+      }
+
+      // Decision 3: Unverified scope-equivalence candidates (e.g. DES-PRJ-01 distributed solar pumps)
+      // that numerically reach threshold in-period -> CANNOT_CHECK / NEEDS_REVIEW (do NOT false-PASS or auto-FAIL)
+      const scopeReviewCandidates = pumpingCandidates.filter(
+        (c) =>
+          c.scopeStatus === 'UNVERIFIED_SCOPE_EQUIVALENCE' &&
+          !c.outOfPeriod &&
+          c.effectiveValue >= reqVal
+      );
+      if (scopeReviewCandidates.length > 0) {
+        const top = [...scopeReviewCandidates].sort((a, b) => b.effectiveValue - a.effectiveValue)[0];
+        const jvDetail =
+          top.sharePct < 100 && !fullJvCreditAllowed
+            ? ` (${top.rawValue} ${reqUnit} total; ${top.sharePct}% JV share = ${top.effectiveValue} ${reqUnit})`
+            : '';
+        const mouSuffix = allowsManufacturerMou
+          ? unverifiedMous.length > 0
+            ? ' An unverified/expired manufacturer MOU is present and cannot grant PASS without verification.'
+            : ' No verified approved pump manufacturer MOU is currently on file; bidder may alternatively satisfy this clause via an eligible manufacturer MOU.'
+          : '';
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          requirementSummary: specSummary,
+          companyEvidenceSummary: `${top.work.projectId}: ${top.effectiveValue} ${reqUnit}${jvDetail} — scope equivalence unverified (${top.work.projectCategory}).`,
+          reasoning: `NEEDS REVIEW: ${top.scopeNote}${mouSuffix}`,
+          companyEvidenceRefs: scopeReviewCandidates.map(toPumpRef),
+        };
+      }
+
+      // Decision 4: Unverified/expired manufacturer MOU present when no centralized project qualifies
+      if (allowsManufacturerMou && unverifiedMous.length > 0) {
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          requirementSummary: specSummary,
+          companyEvidenceSummary: `Manufacturer MOU "${unverifiedMous[0].label}" is ${unverifiedMous[0].verificationStatus} and cannot establish PASS.`,
+          reasoning:
+            'Cannot determine: Approved pump manufacturer MOU is unverified or expired; verified MOU or qualifying centralized electromechanical pumping project is required.',
+          companyEvidenceRefs: unverifiedMous.map((m) => ({
+            recordId: m.recordId,
+            label: m.label,
+            sourceDocument: m.sourceDocument,
+            sourcePageOrRef: m.sourcePageOrRef,
+            verificationStatus: m.verificationStatus,
+            valueUsed: m.relevantValue ?? m.label,
+          })),
+        };
+      }
+
+      // Decision 5: Verified centralized pumping candidates exist, but fail on capacity,
+      // single-contract non-summation, JV shareholding, or eligible period -> genuine FAIL
+      const verifiedScopeCandidates = pumpingCandidates.filter(
+        (c) => c.scopeStatus === 'VERIFIED_MATCH'
+      );
+      if (verifiedScopeCandidates.length > 0) {
+        const inPeriod = verifiedScopeCandidates.filter((c) => !c.outOfPeriod);
+        const mouNote = allowsManufacturerMou
+          ? ' No verified approved pump manufacturer MOU is on file (alternative MOU route remains available prior to bid submission).'
+          : '';
+
+        if (inPeriod.length === 0) {
+          const latest = [...verifiedScopeCandidates].sort(
+            (a, b) => (b.work.completionYear || 0) - (a.work.completionYear || 0)
+          )[0];
+          return {
+            ...baseItem,
+            status: 'FAIL',
+            requirementSummary: specSummary,
+            companyEvidenceSummary: `${latest.work.projectId}: ${latest.effectiveValue} ${reqUnit} completed in ${latest.work.completionYear} (outside eligible period ${minEligibleYear}–${maxEligibleYear}).`,
+            reasoning: `Verified pumping project ${latest.work.projectId} (${latest.work.completionYear}) falls outside the required eligible period (${minEligibleYear}–${maxEligibleYear}).${mouNote}`,
+            companyEvidenceRefs: verifiedScopeCandidates.map(toPumpRef),
+          };
+        }
+
+        const best = [...inPeriod].sort((a, b) => b.effectiveValue - a.effectiveValue)[0];
+        const sumEffective = Number(
+          inPeriod.reduce((acc, c) => acc + c.effectiveValue, 0).toFixed(2)
+        );
+        const jvShortfall =
+          best.sharePct < 100 && !fullJvCreditAllowed && best.rawValue >= reqVal && best.effectiveValue < reqVal;
+        const multiContractNote =
+          inPeriod.length > 1 && sumEffective >= reqVal
+            ? ` Multiple contracts (${inPeriod.length} projects summing to ${sumEffective} ${reqUnit}) cannot be summed under a single-contract requirement.`
+            : '';
+        const jvReason = jvShortfall
+          ? ` Full contract capacity (${best.rawValue} ${reqUnit}) is reduced by ${best.sharePct}% JV shareholding to ${best.effectiveValue} ${reqUnit}, which is below ${reqVal} ${reqUnit}.`
+          : '';
+
+        return {
+          ...baseItem,
+          status: 'FAIL',
+          requirementSummary: specSummary,
+          companyEvidenceSummary: `Best single in-period contract ${best.work.projectId}: ${best.effectiveValue} ${reqUnit}${best.sharePct < 100 && !fullJvCreditAllowed ? ` (${best.rawValue} ${reqUnit} × ${best.sharePct}% JV share)` : ''}`,
+          reasoning: `Verified single-contract pumping capacity (${best.effectiveValue} ${reqUnit}) is below required >= ${reqVal} ${reqUnit}.${jvReason}${multiContractNote}${mouNote}`,
+          companyEvidenceRefs: inPeriod.map(toPumpRef),
+        };
+      }
+
+      // Decision 6: No matching verified pumping capacity or MOU evidence -> CANNOT_CHECK
+      const mouMissingNote = allowsManufacturerMou
+        ? ' No verified approved pump manufacturer MOU is present in company evidence.'
+        : '';
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: specSummary,
+        companyEvidenceSummary: `No verified electromechanical pumping machinery project (${reqUnit || 'kW'}) or eligible manufacturer MOU found.`,
+        reasoning: `Cannot determine: Pumping machinery qualification cannot PASS without verified qualifying single-contract electromechanical capacity.${mouMissingNote}`,
+        companyEvidenceRefs: [],
+      };
+    }
+
+    const measuredCandidates: Array<{
+      work: typeof candidatePool[number];
+      measuredValue: number;
+      diameterOk: boolean;
+    }> = [];
+
+    for (const w of candidatePool) {
+      if (!w.isVerified) continue;
+      const q = (w.quantities || {}) as Record<string, any>;
+      let val: number | null = null;
+      let diaOk = true;
+
+      if (isPipeline) {
+        const lenKm = Number(q.metallic_pipeline_km ?? q.pipeline_length_km ?? q.pipe_length_km ?? NaN);
+        const lenM = Number(q.pipeline_length_m ?? q.pipe_length_m ?? NaN);
+        if (unitNorm === 'km' && Number.isFinite(lenKm)) val = lenKm;
+        else if (unitNorm === 'km' && Number.isFinite(lenM)) val = Number((lenM / 1000).toFixed(3));
+        else if (unitNorm === 'm' && Number.isFinite(lenM)) val = lenM;
+        if (reqDia !== null) {
+          const maxDia = Number(q.max_diameter_mm ?? q.pipe_diameter_mm ?? q.diameter_mm ?? NaN);
+          diaOk = Number.isFinite(maxDia) && maxDia >= reqDia;
+        }
+      } else if (isPumping) {
+        const kw = Number(q.pumping_capacity_kw ?? q.capacity_kw ?? NaN);
+        if (Number.isFinite(kw)) val = unitNorm === 'mw' ? kw / 1000 : kw;
+      } else if (isWtp) {
+        const mld = Number(q.wtp_capacity_mld ?? NaN);
+        if (Number.isFinite(mld)) val = mld;
+      } else if (isIntake) {
+        const mld = Number(q.intake_well_mld ?? NaN);
+        if (Number.isFinite(mld)) val = mld;
+      } else if (isStorage) {
+        const ml = Number(q.storage_capacity_ml ?? q.sump_capacity_ml ?? q.esr_capacity_ml ?? NaN);
+        if (Number.isFinite(ml)) val = ml;
+      }
+
+      if (val !== null && Number.isFinite(val)) {
+        measuredCandidates.push({ work: w, measuredValue: val, diameterOk: diaOk });
+      }
+    }
+
+    const qualifying = measuredCandidates.filter((c) => c.diameterOk && c.measuredValue >= reqVal);
+    if (qualifying.length > 0) {
+      return {
+        ...baseItem,
+        status: 'PASS',
+        requirementSummary: specSummary,
+        companyEvidenceSummary: qualifying
+          .map((c) => `${c.work.projectId}: ${c.measuredValue} ${reqUnit}`)
+          .join('; '),
+        reasoning: `Verified project physical quantity (${qualifying[0].measuredValue} ${reqUnit}) meets required >= ${reqVal} ${reqUnit}${reqDia ? ` with diameter >= ${reqDia}mm` : ''}.`,
+        companyEvidenceRefs: qualifying.map((c) => ({
+          recordId: c.work.recordId,
+          label: c.work.label,
+          sourceDocument: c.work.sourceDocument,
+          sourcePageOrRef: c.work.sourcePageOrRef,
+          verificationStatus: c.work.verificationStatus,
+          valueUsed: c.measuredValue,
+        })),
+      };
+    }
+
+    if (measuredCandidates.length > 0) {
+      const best = measuredCandidates.sort((a, b) => b.measuredValue - a.measuredValue)[0];
+      return {
+        ...baseItem,
+        status: 'FAIL',
+        requirementSummary: specSummary,
+        companyEvidenceSummary: `Best verified project ${best.work.projectId}: ${best.measuredValue} ${reqUnit}${!best.diameterOk ? ' (diameter requirement not met)' : ''}`,
+        reasoning: `Verified physical execution (${best.measuredValue} ${reqUnit}) does not meet required >= ${reqVal} ${reqUnit}${reqDia ? ` (dia >= ${reqDia}mm)` : ''}.`,
+        companyEvidenceRefs: measuredCandidates.map((c) => ({
+          recordId: c.work.recordId,
+          label: c.work.label,
+          sourceDocument: c.work.sourceDocument,
+          sourcePageOrRef: c.work.sourcePageOrRef,
+          verificationStatus: c.work.verificationStatus,
+          valueUsed: c.measuredValue,
+        })),
+      };
+    }
+
+    return {
+      ...baseItem,
+      status: 'CANNOT_CHECK',
+      requirementSummary: specSummary,
+      companyEvidenceSummary: `No verified project record contains matching ${reqUnit || 'physical'} quantity${reqDia ? ` (>= ${reqDia}mm)` : ''} measurements.`,
+      reasoning: 'Cannot determine: Physical technical criterion cannot PASS without verified matching physical quantity, diameter, and unit evidence.',
+      companyEvidenceRefs: [],
+    };
+  }
+
+  // D4.4.51: Years-in-business evaluated from verified incorporation year (CIN), never from an unrelated electrical licence
+  if (rule.ruleKind === 'YEARS_IN_BUSINESS') {
+    const minYears = rule.minExperienceYears ?? (typeof rule.extractedValue === 'number' ? rule.extractedValue : null);
+    const cinVal = String(lead.identifiers?.cin || '');
+    const companyNameVal = lead.companyName || 'Lead Company';
+    const cinMatch = cinVal.match(/^[A-Z]\d{5}[A-Z]{2}(\d{4})[A-Z]{3}\d{6}$/i);
+    const incYear = cinMatch ? Number(cinMatch[1]) : null;
+    const evalYear = Number(String(lead.evaluationDateIso || '').slice(0, 4)) || new Date().getFullYear();
+
+    if (minYears === null || !Number.isFinite(minYears) || minYears <= 0 || incYear === null) {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: minYears ? `Minimum ${minYears} years in business` : rule.title,
+        companyEvidenceSummary: incYear ? `Incorporated ${incYear} (CIN: ${cinVal})` : 'Verified incorporation year unavailable.',
+        reasoning: 'Cannot determine: Missing verified incorporation year or minimum years-in-business threshold.',
+        companyEvidenceRefs: [],
+      };
+    }
+
+    const yearsActive = evalYear - incYear;
+    const passed = yearsActive >= minYears;
+    return {
+      ...baseItem,
+      status: passed ? 'PASS' : 'FAIL',
+      requirementSummary: `Minimum ${minYears} years in business`,
+      companyEvidenceSummary: `${companyNameVal} incorporated ${incYear} (CIN: ${cinVal}) — ${yearsActive} years as of ${evalYear}`,
+      reasoning: passed
+        ? `Verified incorporation year ${incYear} (${yearsActive} years) satisfies >= ${minYears} years standing.`
+        : `Verified incorporation year ${incYear} (${yearsActive} years) is below required ${minYears} years.`,
+      companyEvidenceRefs: [
+        {
+          recordId: `${lead.companyId}:CIN`,
+          label: `Corporate Identity Number (${cinVal})`,
+          sourceDocument: lead.identifiers.sourceDocument,
+          sourcePageOrRef: lead.identifiers.sourcePageOrRef,
+          verificationStatus: lead.identifiers.verificationStatus,
+          valueUsed: `${incYear} (${yearsActive} yrs)`,
+        },
+      ],
     };
   }
 
@@ -1235,7 +1837,40 @@ function evaluateOtherRule(
     };
   }
 
-  // CHECKLIST_DOCUMENT / LITIGATION
+  // P1-2 (D4.4.57): Bidder disqualification declarations (bankruptcy/insolvency, prior poor-performance termination, litigation)
+  // Never auto-PASS without verified evidence; preserve genuine FAIL if verified adverse disqualification exists.
+  if (rule.ruleKind === 'LITIGATION') {
+    const adverseVerified = Boolean(lead.blacklisting.isBlacklisted || partner?.blacklisting.isBlacklisted);
+    if (adverseVerified) {
+      return {
+        ...baseItem,
+        status: 'FAIL',
+        requirementSummary: rule.title,
+        companyEvidenceSummary: `${lead.companyName}: verified adverse disqualification record on file.`,
+        reasoning: 'Verified company disqualification/debarment record violates tender eligibility condition.',
+        companyEvidenceRefs: [
+          {
+            recordId: `${lead.companyId}:BLACKLIST`,
+            label: 'Adverse Disqualification Record',
+            sourceDocument: lead.blacklisting.sourceDocument,
+            sourcePageOrRef: lead.blacklisting.sourcePageOrRef,
+            verificationStatus: lead.blacklisting.verificationStatus,
+            valueUsed: 'DISQUALIFIED',
+          },
+        ],
+      };
+    }
+    return {
+      ...baseItem,
+      status: 'CANNOT_CHECK',
+      requirementSummary: rule.title,
+      companyEvidenceSummary: 'No verified bankruptcy / non-termination / litigation declaration on file in company bundle.',
+      reasoning: 'Cannot determine: Bidder disqualification declaration requires verified CA/affidavit evidence before PASS.',
+      companyEvidenceRefs: [],
+    };
+  }
+
+  // CHECKLIST_DOCUMENT
   return {
     ...baseItem,
     status: 'CANNOT_CHECK',
@@ -1518,59 +2153,214 @@ export function evaluateGenericTender(
   };
 }
 
-function parseJvPolicyFromVerifiedCriteria(criteria: VerifiedEvidenceCriterion[]): GenericTenderJvPolicy {
+const JV_SMALL_WORD_NUMBERS: Record<string, number> = {
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+};
+
+function isJvCorrigendumCriterion(c: VerifiedEvidenceCriterion): boolean {
+  return /\b(?:corrigendum|addendum|amendment)\b/i.test(
+    `${c.clauseNumber || ''} ${c.summary} ${c.verbatimQuote}`
+  );
+}
+
+function isExplicitJvProhibition(txt: string): boolean {
+  return (
+    /\b(?:jv|joint\s*venture|consortium)\b[^.]{0,80}\b(?:not\s*(?:allowed|permitted|eligible|accepted)|prohibited|banned|disallowed)\b/i.test(txt) ||
+    /\b(?:no|not\s*allowing)\s+(?:jv|joint\s*venture|consortium)\b/i.test(txt) ||
+    /\b(?:single[- ]entity\s*(?:bid(?:der)?s?)?\s*only|only\s*single[- ]entity)\b/i.test(txt) ||
+    /\b(?:jv|joint\s*venture|consortium)\s*[:\-]\s*(?:not\s*allowed|prohibited|no)\b/i.test(txt)
+  );
+}
+
+function isExplicitJvPermission(txt: string): boolean {
+  if (isExplicitJvProhibition(txt)) return false;
+  return (
+    /\b(?:jv|joint\s*venture|consortium)\b[^.]{0,90}\b(?:allowed|permitted|eligible|shall\s*be\s*allowed|may\s*participate)\b/i.test(txt) ||
+    /\b(?:maximum|max\.?)\s*(?:\d+|two|three|four|five|six)\s*(?:firms?|members?|partners?|companies)\b/i.test(txt) ||
+    /\b(?:minimum|min\.?)\s*share\s*of\s*lead\s*(?:member|partner)\b/i.test(txt) ||
+    /\blead\s*(?:member|partner)\s*[^\d%]{0,30}\d{1,2}\s*%/i.test(txt) ||
+    /\bfinancial\s*strengths?\s*of\s*(?:all|each\s*of)\s*the\s*(?:jv|joint\s*venture)\s*members?\b/i.test(txt) ||
+    /\b(?:either\s*of\s*the\s*(?:jv|joint\s*venture)\s*members?|all\s*the\s*members?\s*of\s*the\s*(?:jv|joint\s*venture))\s*shall\b/i.test(txt)
+  );
+}
+
+/**
+ * Deterministically parses Joint Venture policy (PERMITTED | PROHIBITED | NOT_SPECIFIED),
+ * member limits, shareholding thresholds, proportionate financial rules, and physical
+ * fulfillment rules across ALL relevant verified clauses (e.g. Clause 34 p.46 + Clause 3.8(g) p.58).
+ *
+ * Strict safety rules (Phase D4.4.55):
+ *  - Merely mentioning "JV" or "consortium" incidentally (e.g. "if applicable", blacklisting)
+ *    NEVER infers PERMITTED -> remains NOT_SPECIFIED.
+ *  - Corrigenda supersede base-tender clauses when present.
+ *  - Conflicting base-tender PROHIBITED vs PERMITTED clauses fail closed (block pooling).
+ */
+export function parseJvPolicyFromVerifiedCriteria(criteria: VerifiedEvidenceCriterion[]): GenericTenderJvPolicy {
   const jvCriteria = criteria.filter(
     (c) =>
-      /jv|joint venture|consortium|single[- ]entity/i.test(
+      /\b(?:jv|joint\s*venture|consortium|single[- ]entity)\b/i.test(
         `${c.parameterKey || ''} ${c.summary} ${c.verbatimQuote}`
       )
   );
 
-  for (const jc of jvCriteria) {
-    const txt = `${jc.summary} ${jc.verbatimQuote}`.toLowerCase();
-    if (
-      /not\s*(?:allowed|permitted|eligible)|prohibited|no\s*joint\s*venture|single[- ]entity|omission/i.test(
-        txt
-      )
-    ) {
-      return {
-        status: 'PROHIBITED',
-        reason: `JV Prohibited per extracted clause (p.${jc.sourcePage}): "${jc.verbatimQuote}"`,
-        sourcePage: jc.sourcePage,
-        sourceQuote: jc.verbatimQuote,
-        financialFormula: 'LEAD_ONLY',
-        technicalFormula: 'LEAD_ONLY',
-      };
-    }
+  if (jvCriteria.length === 0) {
+    return {
+      status: 'NOT_SPECIFIED',
+      reason:
+        'JV / Consortium participation is NOT_SPECIFIED in extracted tender clauses; automatic credential pooling is blocked.',
+      financialFormula: 'FORMULA_NOT_SPECIFIED',
+      technicalFormula: 'FORMULA_NOT_SPECIFIED',
+      physicalFulfillmentRule: 'NOT_SPECIFIED',
+    };
   }
 
-  for (const jc of jvCriteria) {
-    const txt = `${jc.summary} ${jc.verbatimQuote}`.toLowerCase();
-    if (/joint\s*venture|consortium/.test(txt) && /(?:allowed|permitted|eligible|lead\s*partner)/.test(txt)) {
-      const leadMatch = txt.match(/lead\s*(?:partner|member)?\s*[^\d%]{0,25}(\d{1,2})%/i);
-      const partnerMatch = txt.match(/(?:other|each)\s*(?:partner|member)\s*[^\d%]{0,25}(\d{1,2})%/i);
+  // Separate corrigendum clauses from base-tender clauses to preserve amendment precedence
+  const addenda = jvCriteria.filter(isJvCorrigendumCriterion);
+  const baseClauses = jvCriteria.filter((c) => !isJvCorrigendumCriterion(c));
 
-      let finFormula: FinancialCombinationFormula = 'FORMULA_NOT_SPECIFIED';
-      if (/weighted|equity\s*share|proportion/.test(txt)) finFormula = 'WEIGHTED_SUM';
-      else if (/arithmetic\s*sum|combined\s*turnover|added\s*together/.test(txt)) finFormula = 'ARITHMETIC_POOL';
-      else if (/lead\s*(?:partner|member)\s*alone/.test(txt)) finFormula = 'LEAD_ONLY';
-
-      let techFormula: TechnicalCombinationFormula = 'FORMULA_NOT_SPECIFIED';
-      if (/lead\s*(?:partner|member)\s*alone|not\s*be\s*pooled/.test(txt)) techFormula = 'LEAD_ONLY';
-      else if (/combined\s*experience|jointly\s*meet/.test(txt)) techFormula = 'COMBINED_EXPERIENCE';
-
-      return {
-        status: 'PERMITTED',
-        reason: `JV Permitted per extracted clause (p.${jc.sourcePage})`,
-        sourcePage: jc.sourcePage,
-        sourceQuote: jc.verbatimQuote,
-        financialFormula: finFormula,
-        technicalFormula: techFormula,
-        leadMinFinancialSharePct: leadMatch ? Number(leadMatch[1]) / 100 : null,
-        partnerMinFinancialSharePct: partnerMatch ? Number(partnerMatch[1]) / 100 : null,
-        nonPoolableCredentials: techFormula === 'LEAD_ONLY' ? ['technical_work_experience'] : [],
-      };
+  const inspectScope = (list: VerifiedEvidenceCriterion[]) => {
+    const prohibited: VerifiedEvidenceCriterion[] = [];
+    const permitted: VerifiedEvidenceCriterion[] = [];
+    for (const jc of list) {
+      const txt = `${jc.summary} ${jc.verbatimQuote}`;
+      if (isExplicitJvProhibition(txt)) prohibited.push(jc);
+      else if (isExplicitJvPermission(txt)) permitted.push(jc);
     }
+    return { prohibited, permitted };
+  };
+
+  const addendaResult = inspectScope(addenda);
+  const baseResult = inspectScope(baseClauses);
+
+  // Precedence: if corrigenda explicitly set a clear JV policy (PROHIBITED or PERMITTED without internal conflict), apply it
+  const useAddenda =
+    addendaResult.prohibited.length > 0 || addendaResult.permitted.length > 0;
+  const effectiveProhibited = useAddenda ? addendaResult.prohibited : baseResult.prohibited;
+  const effectivePermitted = useAddenda ? addendaResult.permitted : baseResult.permitted;
+
+  // Conflict check: both PROHIBITED and PERMITTED asserted at the same precedence level -> fail closed!
+  if (effectiveProhibited.length > 0 && effectivePermitted.length > 0) {
+    const allPages = Array.from(
+      new Set([...effectiveProhibited, ...effectivePermitted].map((c) => c.sourcePage))
+    ).sort((a, b) => a - b);
+    return {
+      status: 'PROHIBITED',
+      reason: `Conflicting JV clauses detected across pages [${allPages.join(', ')}] (both PROHIBITED and PERMITTED stated); credential pooling blocked pending human review.`,
+      sourcePage: effectiveProhibited[0].sourcePage,
+      sourcePages: allPages,
+      sourceQuote: effectiveProhibited[0].verbatimQuote,
+      financialFormula: 'LEAD_ONLY',
+      technicalFormula: 'LEAD_ONLY',
+      physicalFulfillmentRule: 'NOT_SPECIFIED',
+      hasConflictingPolicy: true,
+    };
+  }
+
+  if (effectiveProhibited.length > 0) {
+    const primary = effectiveProhibited[0];
+    const pages = Array.from(new Set(effectiveProhibited.map((c) => c.sourcePage))).sort((a, b) => a - b);
+    return {
+      status: 'PROHIBITED',
+      reason: `JV Prohibited per extracted clause (p.${primary.sourcePage}): "${primary.verbatimQuote}"`,
+      sourcePage: primary.sourcePage,
+      sourcePages: pages,
+      sourceQuote: primary.verbatimQuote,
+      financialFormula: 'LEAD_ONLY',
+      technicalFormula: 'LEAD_ONLY',
+      physicalFulfillmentRule: 'LEAD_ONLY',
+    };
+  }
+
+  if (effectivePermitted.length > 0) {
+    // Aggregate rules across ALL explicit JV permission clauses (e.g. Clause 34 p.46 + Clause 3.8(g) p.58)
+    const combinedList = useAddenda ? [...baseResult.permitted, ...effectivePermitted] : effectivePermitted;
+    const combinedTxt = combinedList.map((c) => `${c.summary} ${c.verbatimQuote}`).join(' \n ');
+    const combinedLower = combinedTxt.toLowerCase();
+    const sourcePages = Array.from(new Set(combinedList.map((c) => c.sourcePage))).sort((a, b) => a - b);
+    const primary = effectivePermitted[0];
+
+    // 1. Maximum member count (digits or number words like "Maximum Three firms / members")
+    let maxMembers: number | null = null;
+    const maxMatch = combinedLower.match(
+      /\b(?:maximum|max\.?|not\s*(?:exceed|more\s*than)|up\s*to)\s*(?:of\s*)?(\d+|two|three|four|five|six)\s*(?:firms?|members?|partners?|companies|entities)\b/i
+    );
+    if (maxMatch) {
+      const rawToken = maxMatch[1].toLowerCase();
+      maxMembers = JV_SMALL_WORD_NUMBERS[rawToken] ?? (Number.isFinite(Number(rawToken)) ? Number(rawToken) : null);
+    }
+
+    // 2. Lead member minimum share %
+    const leadMatch =
+      combinedLower.match(/(?:minimum|min\.?)\s*share\s*of\s*lead\s*(?:member|partner)[^\d%]{0,30}(\d{1,2}(?:\.\d+)?)\s*%/i) ||
+      combinedLower.match(/lead\s*(?:partner|member)\s*[^\d%]{0,30}(\d{1,2}(?:\.\d+)?)\s*%/i);
+
+    // 3. Other member minimum share %
+    const partnerMatch =
+      combinedLower.match(/share\s*of\s*(?:other|each)\s*(?:members?|partners?)[^\d%]{0,40}(\d{1,2}(?:\.\d+)?)\s*%/i) ||
+      combinedLower.match(/(?:other|each)\s*(?:partner|member)s?\s*[^\d%]{0,35}(\d{1,2}(?:\.\d+)?)\s*%/i);
+
+    // 4. Financial combination formula (proportionate / weighted / arithmetic / lead-only)
+    const financialProportionateRule =
+      /\bproportion(?:ate(?:ly)?)?\s*to\s*(?:their\s*)?(?:financial\s*)?(?:stakes?|shares?|equity)\b/i.test(combinedLower) ||
+      /\bfinancial\s*strengths?\s*of\s*(?:all|each\s*of)\s*the\s*jv\s*members?[^.]{0,80}proportion/i.test(combinedLower);
+
+    let finFormula: FinancialCombinationFormula = 'FORMULA_NOT_SPECIFIED';
+    if (financialProportionateRule || /weighted|equity\s*share|proportion/i.test(combinedLower)) {
+      finFormula = 'WEIGHTED_SUM';
+    } else if (/arithmetic\s*sum|combined\s*turnover|added\s*together|collectively\s*satisfy/i.test(combinedLower)) {
+      finFormula = 'ARITHMETIC_POOL';
+    } else if (/lead\s*(?:partner|member)\s*alone/i.test(combinedLower)) {
+      finFormula = 'LEAD_ONLY';
+    }
+
+    // 5. Physical / technical fulfillment rule
+    let physicalFulfillmentRule: GenericTenderJvPolicy['physicalFulfillmentRule'] = 'NOT_SPECIFIED';
+    let techFormula: TechnicalCombinationFormula = 'FORMULA_NOT_SPECIFIED';
+
+    if (
+      /\b(?:either\s*of\s*the\s*(?:jv|joint\s*venture)\s*members?|any\s*one\s*(?:jv\s*)?member)\s*shall\s*individually\s*fulfi[l]{1,2}\b/i.test(
+        combinedLower
+      ) ||
+      /\bphysical\s*criteria[^.]{0,80}(?:either|any\s*one)[^.]{0,40}individually\b/i.test(combinedLower)
+    ) {
+      physicalFulfillmentRule = 'ANY_ONE_MEMBER_INDIVIDUALLY';
+      techFormula = 'COMBINED_EXPERIENCE';
+    } else if (/lead\s*(?:partner|member)\s*alone|not\s*be\s*pooled/i.test(combinedLower)) {
+      physicalFulfillmentRule = 'LEAD_ONLY';
+      techFormula = 'LEAD_ONLY';
+    } else if (/technical\s*strengths?\s*of\s*all\s*the\s*members?\s*shall\s*be\s*grouped|combined\s*experience|jointly\s*meet|collectively\s*satisfy/i.test(combinedLower)) {
+      physicalFulfillmentRule = 'COMBINED';
+      techFormula = 'COMBINED_EXPERIENCE';
+    }
+
+    const details: string[] = [];
+    if (maxMembers !== null) details.push(`max ${maxMembers} members`);
+    if (leadMatch) details.push(`lead >= ${leadMatch[1]}%`);
+    if (partnerMatch) details.push(`other >= ${partnerMatch[1]}%`);
+    if (financialProportionateRule) details.push('financial proportionate to stake');
+    if (physicalFulfillmentRule === 'ANY_ONE_MEMBER_INDIVIDUALLY') {
+      details.push('physical criteria fulfilled individually by any one member');
+    }
+
+    return {
+      status: 'PERMITTED',
+      reason: `JV Permitted per extracted clause(s) (pp. ${sourcePages.join(', ')})${details.length > 0 ? ` — ${details.join('; ')}` : ''}`,
+      sourcePage: primary.sourcePage,
+      sourcePages,
+      sourceQuote: primary.verbatimQuote,
+      financialFormula: finFormula,
+      technicalFormula: techFormula,
+      maxMembers,
+      leadMinFinancialSharePct: leadMatch ? Number(leadMatch[1]) / 100 : null,
+      partnerMinFinancialSharePct: partnerMatch ? Number(partnerMatch[1]) / 100 : null,
+      financialProportionateRule,
+      physicalFulfillmentRule,
+      nonPoolableCredentials: techFormula === 'LEAD_ONLY' ? ['technical_work_experience'] : [],
+    };
   }
 
   return {
@@ -1579,6 +2369,7 @@ function parseJvPolicyFromVerifiedCriteria(criteria: VerifiedEvidenceCriterion[]
       'JV / Consortium participation is NOT_SPECIFIED in extracted tender clauses; automatic credential pooling is blocked.',
     financialFormula: 'FORMULA_NOT_SPECIFIED',
     technicalFormula: 'FORMULA_NOT_SPECIFIED',
+    physicalFulfillmentRule: 'NOT_SPECIFIED',
   };
 }
 
@@ -1630,13 +2421,102 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
       altGroupBuckets.set(crit.alternativeGroupId, bucket);
     }
 
-    if (crit.criterionType === 'FINANCIAL') {
-      let ruleKind: GenericFinancialRule['ruleKind'] = 'ANNUAL_TURNOVER_N_OF_M';
-      if (/solvency|bank\s*solvency/i.test(`${keyLower} ${textLower}`)) ruleKind = 'SOLVENCY';
-      else if (/net\s*worth/i.test(`${keyLower} ${textLower}`)) ruleKind = 'NET_WORTH';
-      else if (/average|avg/i.test(textLower)) ruleKind = 'THREE_YEAR_AVG_TURNOVER';
-      else if (/peak/i.test(textLower)) ruleKind = 'PEAK_TURNOVER';
-      else if (/bid\s*capacity/i.test(`${keyLower} ${textLower}`)) ruleKind = 'BID_CAPACITY';
+    // D4.4.51: Detect pure non-qualification contract/commercial conditions first -> INFO (never false PASS/FAIL)
+    const combinedAllText = `${keyLower} ${textLower}`;
+    const isExplicitQualificationThreshold =
+      keyLower === 'similar_work_value' ||
+      /\b(?:annual\s*(?:financial\s*)?turnover|average\s*(?:annual\s*)?turnover|peak\s*turnover|net\s*worth|net\s*cash\s*accrual|net\s*working\s*capital|bid\s*capacity|solvency|similar\s+(?:[a-z/&-]+\s+){0,4}(?:work|works|contract|contracts)|physical\s*(?:qualification|criteria)|class[- ]*['"]?a)\b/i.test(
+        combinedAllText
+      );
+    const isContractInfoCondition =
+      !isExplicitQualificationThreshold &&
+      (/\b(?:estimated\s*(?:project\s*)?cost|estimated\s*contract\s*value|cost\s*put\s*to\s*tender)\b/i.test(combinedAllText) ||
+        /\b(?:defect\s*liability\s*period|defects?\s*liability|\bdlp\b)\b/i.test(combinedAllText) ||
+        /\b(?:completion\s*period|project\s*completion\s*timeline|time\s*(?:limit|period)\s*for\s*completion)\b/i.test(combinedAllText) ||
+        (/\b(?:comprehensive\s*o\s*&\s*m|operation\s*(?:and|&)\s*maintenance\s*of\s*(?:the\s*)?(?:entire\s*)?(?:project|scope))\b/i.test(combinedAllText) &&
+          !/\b(?:experience|completed|executed|performed|similar)\b/i.test(combinedAllText)) ||
+        /\b(?:bid\s*validity|tender\s*validity)\b/i.test(combinedAllText) ||
+        /\b(?:revision\s*of\s*rates?|rate\s*revision|fixed\/?firm\s*basis|prices?\s*must\s*be\s*in\s*inr|labor\s*registration\s*fee|supply\s*timeline|pipe\s*supply\s*must\s*be\s*completed|overall\s*completeness\s*and\s*compliance|bidder\s*qualification\s*is\s*determined)\b/i.test(
+          combinedAllText
+        ));
+
+    if (isContractInfoCondition) {
+      otherRules.push({
+        ruleId: crit.criterionId,
+        title: crit.summary,
+        ruleKind: 'INFORMATIONAL',
+        sourcePage: crit.sourcePage,
+        clauseNumber: crit.clauseNumber,
+        verbatimQuote: crit.verbatimQuote,
+        evidenceVerified: crit.isVerified,
+        tenderVerificationStatus: crit.verificationStatus,
+        extractedValue: crit.extractedNumericValue ?? crit.normalizedNumericValue ?? null,
+        extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
+      });
+      continue;
+    }
+
+    // D4.4.51 / D4.4.57: Route "Similar Nature of Work" monetary value clauses (e.g. Clause 4.1.5) to TECHNICAL SIMILAR_WORK, never Turnover
+    const isSimilarWorkValueClause =
+      crit.criterionType === 'FINANCIAL' &&
+      (keyLower === 'similar_work_value' ||
+        /\bsimilar\s+(?:[a-z/&-]+\s+){0,4}(?:work|works|contract|contracts|project|projects)\b|\bcompleted\s*(?:similar|single)\s*(?:work|contract)\b/i.test(
+          combinedAllText
+        ));
+
+    if (crit.criterionType === 'FINANCIAL' && !isSimilarWorkValueClause) {
+      // D4.4.51: Never default unrecognized Financial clauses to ANNUAL_TURNOVER_N_OF_M
+      const isChecklistFeeOrEmd =
+        /\b(?:tender\s*fee|bid\s*document\s*fee|bid\s*security|\bemd\b|earnest\s*money|audited\s*balance\s*sheets?\s*and\s*p\s*&\s*l|provide\s*annual\s*turnover\s*data|report\s*maximum\s*gross\s*income)\b/i.test(
+          combinedAllText
+        ) &&
+        !/\b(?:minimum\s*annual\s*(?:financial\s*)?turnover|achieved\s*a?\s*minimum\s*annual|average\s*annual\s*turnover)\b/i.test(
+          combinedAllText
+        );
+
+      if (isChecklistFeeOrEmd) {
+        otherRules.push({
+          ruleId: crit.criterionId,
+          title: crit.summary,
+          ruleKind: 'CHECKLIST_DOCUMENT',
+          readinessDomain: 'PROPOSAL_READINESS',
+          sourcePage: crit.sourcePage,
+          clauseNumber: crit.clauseNumber,
+          verbatimQuote: crit.verbatimQuote,
+          evidenceVerified: crit.isVerified,
+          tenderVerificationStatus: crit.verificationStatus,
+          extractedValue: crit.extractedNumericValue ?? crit.normalizedNumericValue ?? null,
+          extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
+        });
+        continue;
+      }
+
+      if (/\bbankrupt|insolvenc/i.test(combinedAllText)) {
+        otherRules.push({
+          ruleId: crit.criterionId,
+          title: crit.summary,
+          ruleKind: 'CHECKLIST_DOCUMENT',
+          readinessDomain: 'PROPOSAL_READINESS',
+          sourcePage: crit.sourcePage,
+          clauseNumber: crit.clauseNumber,
+          verbatimQuote: crit.verbatimQuote,
+          evidenceVerified: crit.isVerified,
+          tenderVerificationStatus: crit.verificationStatus,
+          extractedValue: crit.extractedNumericValue ?? crit.normalizedNumericValue ?? null,
+          extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
+        });
+        continue;
+      }
+
+      let ruleKind: GenericFinancialRule['ruleKind'] = 'UNCLASSIFIED_FINANCIAL';
+      if (/solvency|bank\s*solvency/i.test(combinedAllText)) ruleKind = 'SOLVENCY';
+      else if (/net\s*cash\s*accrual/i.test(combinedAllText)) ruleKind = 'NET_CASH_ACCRUAL';
+      else if (/net\s*working\s*capital|working\s*capital/i.test(combinedAllText)) ruleKind = 'NET_WORKING_CAPITAL';
+      else if (/net\s*worth/i.test(combinedAllText)) ruleKind = 'NET_WORTH';
+      else if (/bid\s*capacity/i.test(combinedAllText)) ruleKind = 'BID_CAPACITY';
+      else if (/average|avg/i.test(textLower) && /turnover/i.test(combinedAllText)) ruleKind = 'THREE_YEAR_AVG_TURNOVER';
+      else if (/peak/i.test(textLower) && /turnover/i.test(combinedAllText)) ruleKind = 'PEAK_TURNOVER';
+      else if (/turnover/i.test(combinedAllText)) ruleKind = 'ANNUAL_TURNOVER_N_OF_M';
 
       const threeOfFive = /3\s*(?:financial\s*)?years?\s*(?:out\s*of|in)\s*(?:last\s*)?5/i.test(textLower);
       const fyMatch = `${crit.summary} ${crit.verbatimQuote}`.match(/\bFY\s*20\d{2}-\d{2}\b/i);
@@ -1661,16 +2541,77 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         extractedValue: crit.extractedNumericValue ?? crit.normalizedNumericValue ?? null,
         extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
       });
-    } else if (crit.criterionType === 'TECHNICAL') {
+    } else if (crit.criterionType === 'TECHNICAL' || isSimilarWorkValueClause) {
       const combinedTechText = `${keyLower} ${textLower}`;
+
+      // Route non-technical procedural/JV/termination clauses that landed in TECHNICAL to OTHER rules
+      if (/\b(?:jv\s*shareholding|joint\s*venture\s*details|provide\s*jv\s*details)\b/i.test(combinedTechText)) {
+        otherRules.push({
+          ruleId: crit.criterionId,
+          title: crit.summary,
+          ruleKind: 'JV_POLICY',
+          sourcePage: crit.sourcePage,
+          clauseNumber: crit.clauseNumber,
+          verbatimQuote: crit.verbatimQuote,
+          evidenceVerified: crit.isVerified,
+          tenderVerificationStatus: crit.verificationStatus,
+          extractedValue: crit.extractedNumericValue ?? crit.normalizedNumericValue ?? null,
+          extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
+        });
+        continue;
+      }
+      if (/\b(?:previous\s*contract\s*terminat|poor\s*performance.*ineligible|year-?wise\s*breakup|submit\s*form[- ]?\d+|work\s*plan,\s*methodology|verification\s*of\s*(?:contractor-provided|performance))\b/i.test(combinedTechText)) {
+        otherRules.push({
+          ruleId: crit.criterionId,
+          title: crit.summary,
+          ruleKind: 'CHECKLIST_DOCUMENT',
+          readinessDomain: 'PROPOSAL_READINESS',
+          sourcePage: crit.sourcePage,
+          clauseNumber: crit.clauseNumber,
+          verbatimQuote: crit.verbatimQuote,
+          evidenceVerified: crit.isVerified,
+          tenderVerificationStatus: crit.verificationStatus,
+          extractedValue: crit.extractedNumericValue ?? crit.normalizedNumericValue ?? null,
+          extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
+        });
+        continue;
+      }
+
       const isCertAuthorityOnly =
         valCr === null &&
         /(?:experience|completion|work\s+completion|performance)\s*cert/i.test(combinedTechText) &&
         /(?:executive\s*engineer|not\s*below\s*(?:the\s*)?rank\s*of|issuing\s*authority|signatory)/i.test(combinedTechText);
 
-      let ruleKind: GenericTechnicalRule['ruleKind'] = 'SIMILAR_WORK';
+      const isPhysicalSpec =
+        !isSimilarWorkValueClause &&
+        valCr === null &&
+        (/\b(?:metallic\s*pipe|non[- ]?metallic\s*pipe|pumping\s*machinery|water\s*treatment\s*plant|\bwtp\b|elevated\s*(?:water\s*)?storage|\besr\b|storage\s*sump|intake\s*well)\b/i.test(
+          combinedTechText
+        ) ||
+          /^(?:km|m|mm|kw|mw|mld|ml|kl|kld)$/i.test(rawUnitStr));
+
+      const isPersonnelClause =
+        /\b(?:o&m|site|project|maintenance)\s+(?:manager|engineer)\b|\b(?:key\s*personnel|technical\s*staff|manpower|chemist|operator|supervisors?|technical\s*assistants?|qualified\s*candidates?)\b/i.test(
+          combinedTechText
+        ) && !/not\s*below\s*(?:the\s*)?rank\s*of/i.test(combinedTechText);
+
+      const isYearsInBusiness =
+        /\b(?:well[- ]?established.*contractor.*years?|years?\s*in\s*business|civil\s*engineering\s*contractor\s*with\s*at\s*least\s*\d+\s*years)\b/i.test(
+          combinedTechText
+        );
+
+      // D4.4.51: Never default unrecognized Technical clauses to SIMILAR_WORK
+      let ruleKind: GenericTechnicalRule['ruleKind'] = 'UNCLASSIFIED_TECHNICAL';
       if (isCertAuthorityOnly) {
         ruleKind = 'WORK_COMPLETION_CERT_AUTHORITY';
+      } else if (isSimilarWorkValueClause) {
+        ruleKind = 'SIMILAR_WORK';
+      } else if (isPhysicalSpec) {
+        ruleKind = 'PHYSICAL_QUANTITY';
+      } else if (isPersonnelClause) {
+        ruleKind = 'PERSONNEL';
+      } else if (isYearsInBusiness) {
+        ruleKind = 'YEARS_IN_BUSINESS';
       } else if (/similar[_\s]|similar\s+work|executed.*project|work\s*order|completion\s*cert/i.test(combinedTechText)) {
         ruleKind = 'SIMILAR_WORK';
       } else if (/registration|class[- ]*['"]?a|wrd|r&b|phed|pwd/i.test(combinedTechText)) {
@@ -1679,16 +2620,10 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         ruleKind = 'ISO_OR_LICENCE';
       } else if (/equipment|machinery|excavator|crane|vehicle|truck|pump/i.test(combinedTechText)) {
         ruleKind = 'EQUIPMENT';
-      } else if (
-        /\b(?:o&m|site|project|maintenance)\s+(?:manager|engineer)\b|\b(?:personnel|staff|manpower|chemist|operator)\b/i.test(
-          combinedTechText
-        ) &&
-        !/not\s*below\s*(?:the\s*)?rank\s*of/i.test(combinedTechText)
-      ) {
-        ruleKind = 'PERSONNEL';
       }
 
-      const expYearsMatch = textLower.match(/(\d+)\s*years?\s*(?:of\s*)?(?:relevant\s*)?experience/);
+      const expYearsMatch = textLower.match(/(\d+)\s*\+?\s*years?\s*(?:of\s*)?(?:relevant\s*)?experience/);
+      const diaMatch = textLower.match(/(?:>=|≥|min(?:imum)?|at\s*least)?\s*(\d+)\s*mm\s*(?:dia|diameter)?/i);
       const qtyMatch = textLower.match(/(?:min(?:imum)?|at\s*least)?\s*(\d+)\s*(?:nos\.?|units?|numbers?|excavators?|trucks?|vehicles?)/i);
       const keywords: string[] = [];
       for (const candidateKw of [
@@ -1721,12 +2656,32 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
             ? 'GOVT_OR_PSU'
             : 'ANY';
 
+      // P1-3 (D4.4.57): Parse explicit work count for multi-work alternatives (e.g. Clause 4.1.5: 1x60%, 2x35%, 3x25%)
+      let parsedMinWorksCount = 1;
+      let parsedSimilarWorkMode: GenericTechnicalRule['similarWorkMode'] | undefined;
+      if (ruleKind === 'SIMILAR_WORK') {
+        if (/\b(?:three|3)\s+(?:[a-z/&-]+\s+){0,5}(?:works?|contracts?|projects?)\b/i.test(textLower)) {
+          parsedMinWorksCount = 3;
+          parsedSimilarWorkMode = 'THREE_WORKS';
+        } else if (/\b(?:two|2)\s+(?:[a-z/&-]+\s+){0,5}(?:works?|contracts?|projects?)\b/i.test(textLower)) {
+          parsedMinWorksCount = 2;
+          parsedSimilarWorkMode = 'TWO_WORKS';
+        } else if (/\b(?:one|1|single)\s+(?:[a-z/&-]+\s+){0,5}(?:work|contract|project)\b/i.test(textLower)) {
+          parsedMinWorksCount = 1;
+          parsedSimilarWorkMode = 'SINGLE_WORK';
+        }
+      }
+
       technicalRules.push({
         ruleId: crit.criterionId,
         title: crit.summary,
         ruleKind,
+        similarWorkMode: parsedSimilarWorkMode,
         minWorkValueCr: ruleKind === 'SIMILAR_WORK' ? valCr : null,
-        minWorksCount: 1,
+        minWorksCount: parsedMinWorksCount,
+        requiredPhysicalValue: ruleKind === 'PHYSICAL_QUANTITY' ? rawNum : null,
+        requiredPhysicalUnit: ruleKind === 'PHYSICAL_QUANTITY' ? rawUnitStr || null : null,
+        requiredMinDiameterMm: ruleKind === 'PHYSICAL_QUANTITY' && diaMatch ? Number(diaMatch[1]) : null,
         excludeSubcontracted: !permitSubcontract,
         requiredIssuingAuthorityRank: authorityRank,
         requiredKeywords: keywords,
@@ -1777,9 +2732,17 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
       }
 
       let ruleKind: GenericOtherRule['ruleKind'] = 'INFORMATIONAL';
+      const isBidderPriorTerminationDisq =
+        /\b(?:earlier|previous|prior|past)\s+(?:contract\s+)?terminat|terminat(?:ed|ion)\s+(?:on\s+account\s+of|due\s+to)\s+poor\s+performance|whose\s+contracts?\s+(?:are|were)\s+(?:earlier\s+)?terminated/i.test(
+          combinedOtherText
+        );
+      const isBidderBankruptcyDisq =
+        /\b(?:bankrupt(?:cy)?|insolvenc(?:y|ies)|insolvent|winding[- ]?up|liquidation)\b/i.test(combinedOtherText);
+
       if (/blacklist|debar/i.test(combinedOtherText)) ruleKind = 'BLACKLISTING';
+      else if (isBidderPriorTerminationDisq || isBidderBankruptcyDisq) ruleKind = 'LITIGATION';
       else if (/jv|joint\s*venture|consortium/i.test(combinedOtherText)) ruleKind = 'JV_POLICY';
-      else if (/\b(?:stamp|affidavit|form|emd|checklist)\b|bid\s*validity/i.test(combinedOtherText)) {
+      else if (/\b(?:stamp|affidavit|form|emd|checklist|mou|memorandum\s*of\s*understanding)\b|bid\s*validity/i.test(combinedOtherText)) {
         ruleKind = 'CHECKLIST_DOCUMENT';
       }
 
