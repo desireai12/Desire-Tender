@@ -482,7 +482,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     } else if (!hadStreamProgress) {
       setProcessingProgress(null);
     }
-    if (!selectedJvPartnerId || rep?.jv_evaluation?.poolingPermitted === false) {
+    if (!selectedJvPartnerId || rep?.jv_evaluation?.policyStatus === 'PROHIBITED') {
       setActiveAnalysisOption('desire');
     }
     persistResumableJob(null);
@@ -1049,7 +1049,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
               // Never fabricate 9 completed Vision stages or 0/0 pages = 100% for non-Vision / Legacy JSON responses
               setProcessingProgress(null);
             }
-            if (!selectedJvPartnerId || rep?.jv_evaluation?.poolingPermitted === false) {
+            if (!selectedJvPartnerId || rep?.jv_evaluation?.policyStatus === 'PROHIBITED') {
               setActiveAnalysisOption('desire');
             }
             persistResumableJob(null);
@@ -1700,7 +1700,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                   }`}
               >
                 <Building2 className="w-4 h-4" />
-                <span>OPTION 1 — DESIRE ALONE</span>
+                <span>OPTION 1 — DESIRE ENERGY ALONE</span>
                 <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${activeAnalysisOption === 'desire' ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
                   }`}>
                   {perspective.tabScores.desire}
@@ -1718,7 +1718,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                       }`}
                   >
                     <Building2 className="w-4 h-4" />
-                    <span>OPTION 2 — JV ALONE ({jvComp.name})</span>
+                    <span>OPTION 2 — {jvComp.name} ALONE</span>
                     <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${activeAnalysisOption === 'jv' ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
                       }`}>
                       {perspective.tabScores.jv}
@@ -1734,7 +1734,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                       }`}
                   >
                     <GitMerge className="w-4 h-4" />
-                    <span>OPTION 3 — DESIRE + {jvComp.name} COMBINED</span>
+                    <span>OPTION 3 — DESIRE ENERGY + {jvComp.name} (JV)</span>
                     <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${activeAnalysisOption === 'combined' ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
                       }`}>
                       {perspective.tabScores.combined}
@@ -1890,8 +1890,9 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
             </div>
           </div>
 
-          {/* EXCEL WORKBOOK RESULT VIEW (SOLE RESULT PRESENTATION) */}
+          {/* EXCEL WORKBOOK RESULT VIEW (SOLE RESULT PRESENTATION — KEYED BY ACTIVE PERSPECTIVE) */}
           <EligibilityExcelResultView
+            key={(perspective as any).activePerspectiveKey || activeAnalysisOption}
             report={report}
             perspective={perspective}
             onDownloadExcel={handleDownloadExcel}

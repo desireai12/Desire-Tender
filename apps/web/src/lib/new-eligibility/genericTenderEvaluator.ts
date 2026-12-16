@@ -246,11 +246,62 @@ export interface GenericAlternativeGroupResult {
   reasoning: string;
 }
 
+export interface JvMemberStakeConfig {
+  companyId: string;
+  companyName: string;
+  stakePct: number;
+  isLead?: boolean;
+  isIndianEntity?: boolean;
+}
+
+export interface JvConsortiumConfig {
+  leadStakePct?: number;
+  partnerStakePct?: number;
+  members?: JvMemberStakeConfig[];
+  /** Explicit platform-configured limits (never auto-populated from tender PDF defaults). */
+  maxMembers?: number;
+  minLeadStakePct?: number;
+  minOtherStakePct?: number;
+  requireIndianLead?: boolean;
+  /** Optional explicit platform financial rule override; defaults to existing platform JV methodology. */
+  financialRuleMode?: 'PLATFORM_DEFAULT' | 'PROPORTIONATE_PER_MEMBER';
+  hasJvAgreement?: boolean;
+  rolesResponsibilitiesDefined?: boolean;
+  jointAndSeveralLiabilityConfirmed?: boolean;
+}
+
+export interface JvConstitutionCheckItem {
+  rule: string;
+  requirement: string;
+  actual: string;
+  status: 'PASS' | 'FAIL' | 'CANNOT CHECK' | 'INFO';
+}
+
+export interface JvConstitutionValidationResult {
+  status: CriterionStatus;
+  leadStakePct: number;
+  partnerStakePct: number;
+  memberCount: number;
+  checks: JvConstitutionCheckItem[];
+  summary: string;
+}
+
+export interface ThreePerspectiveEvaluationBundle {
+  desire: GenericTenderEvaluationReport;
+  jv: GenericTenderEvaluationReport;
+  combined: GenericTenderEvaluationReport;
+  selectedPartnerId: string | null;
+  selectedPartnerName: string | null;
+  hasVerifiedPartnerProfile: boolean;
+}
+
 export interface GenericTenderEvaluationReport {
   tenderTitle: string;
   tenderReference?: string;
   evaluationDateIso: string;
-  evaluationMode: 'DESIRE_ALONE' | 'JOINT_VENTURE';
+  evaluationMode: 'DESIRE_ALONE' | 'PARTNER_ALONE' | 'JOINT_VENTURE';
+  perspectiveKey?: 'desire' | 'jv' | 'combined';
+  perspectiveLabel?: string;
   evaluatedEntities: {
     leadCompanyId: string;
     leadCompanyName: string;
@@ -271,7 +322,11 @@ export interface GenericTenderEvaluationReport {
     reason: string;
     sourcePage?: number | null;
     sourceQuote?: string;
+    financialRuleMode?: 'PROPORTIONATE_PER_MEMBER' | 'ARITHMETIC_POOL' | 'LEAD_ONLY' | 'FORMULA_NOT_SPECIFIED';
+    physicalRuleMode?: 'ANY_ONE_MEMBER_INDIVIDUALLY' | 'COMBINED' | 'LEAD_ONLY' | 'NOT_SPECIFIED';
+    partnerProfileMissing?: boolean;
   };
+  jvConstitution?: JvConstitutionValidationResult | null;
   /** Ordered strictly per AGENTS.md: Financial -> Technical -> Others */
   sections: {
     Financial: GenericEvaluatedItem[];
@@ -364,11 +419,228 @@ function getEffectiveTurnoverByFy(
   return result;
 }
 
+function resolveJvStakes(
+  jvConfig?: JvConsortiumConfig
+): {
+  leadPct: number | null;
+  partnerPct: number | null;
+  leadRatio: number | null;
+  partnerRatio: number | null;
+  hasExplicitStakes: boolean;
+} {
+  const normalizePct = (v: number | null | undefined): number | null => {
+    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return null;
+    return v <= 1 ? Number((v * 100).toFixed(2)) : Number(v.toFixed(2));
+  };
+
+  if (Array.isArray(jvConfig?.members) && jvConfig!.members.length >= 2) {
+    const leadMem = jvConfig!.members.find((m) => m.isLead) ?? jvConfig!.members[0];
+    const otherMems = jvConfig!.members.filter((m) => m !== leadMem);
+    const leadPct = normalizePct(leadMem.stakePct);
+    const partnerPct = Number(
+      otherMems.reduce((acc, m) => acc + (Number.isFinite(m.stakePct) ? m.stakePct : 0), 0).toFixed(2)
+    );
+    if (leadPct !== null && partnerPct > 0) {
+      return {
+        leadPct,
+        partnerPct,
+        leadRatio: leadPct / 100,
+        partnerRatio: partnerPct / 100,
+        hasExplicitStakes: true,
+      };
+    }
+  }
+
+  const leadPct = normalizePct(jvConfig?.leadStakePct);
+  const partnerPct = normalizePct(jvConfig?.partnerStakePct);
+  if (leadPct !== null && partnerPct !== null) {
+    return {
+      leadPct,
+      partnerPct,
+      leadRatio: leadPct / 100,
+      partnerRatio: partnerPct / 100,
+      hasExplicitStakes: true,
+    };
+  }
+
+  // Never invent a default 60/40 split when platform stakes are not explicitly provided.
+  return {
+    leadPct: null,
+    partnerPct: null,
+    leadRatio: null,
+    partnerRatio: null,
+    hasExplicitStakes: false,
+  };
+}
+
+export function validateJvConstitution(
+  jvPolicy: GenericTenderJvPolicy,
+  jvConfig: JvConsortiumConfig | undefined,
+  lead: VerifiedCompanyKnowledgeBundle,
+  partner: VerifiedCompanyKnowledgeBundle | null,
+  partnerDisplayName?: string | null
+): JvConstitutionValidationResult {
+  const stakes = resolveJvStakes(jvConfig);
+  const members: JvMemberStakeConfig[] =
+    Array.isArray(jvConfig?.members) && jvConfig!.members.length > 0
+      ? jvConfig!.members
+      : [
+          {
+            companyId: lead.companyId,
+            companyName: lead.companyName,
+            stakePct: stakes.leadPct ?? 0,
+            isLead: true,
+          },
+          {
+            companyId: partner?.companyId || 'selected-partner',
+            companyName: partner?.companyName || partnerDisplayName || 'Selected JV Partner',
+            stakePct: stakes.partnerPct ?? 0,
+            isLead: false,
+          },
+        ];
+
+  const leadMember = members.find((m) => m.isLead) ?? members[0];
+  const otherMembers = members.filter((m) => m !== leadMember);
+
+  const checks: JvConstitutionCheckItem[] = [];
+  let hasStructuralFail = false;
+
+  // Validate ONLY explicitly configured platform constraints (never hardcode 3 / 60% / 15% defaults)
+  if (typeof jvConfig?.maxMembers === 'number' && Number.isFinite(jvConfig.maxMembers) && jvConfig.maxMembers > 0) {
+    const membersOk = members.length <= jvConfig.maxMembers;
+    if (!membersOk) hasStructuralFail = true;
+    checks.push({
+      rule: 'Maximum JV Members',
+      requirement: `Maximum ${jvConfig.maxMembers} members (platform JV config)`,
+      actual: `${members.length} member(s): ${members.map((m) => m.companyName).join(', ')}`,
+      status: membersOk ? 'PASS' : 'FAIL',
+    });
+  }
+
+  if (stakes.hasExplicitStakes) {
+    const totalStake = Number(
+      members.reduce((acc, m) => acc + (Number.isFinite(m.stakePct) ? m.stakePct : 0), 0).toFixed(2)
+    );
+    const totalOk = Math.abs(totalStake - 100) <= 0.01;
+    if (!totalOk) hasStructuralFail = true;
+    checks.push({
+      rule: 'Total JV Equity Share',
+      requirement: 'Combined member stakes must equal 100%',
+      actual: `${totalStake}%`,
+      status: totalOk ? 'PASS' : 'FAIL',
+    });
+
+    if (typeof jvConfig?.minLeadStakePct === 'number' && Number.isFinite(jvConfig.minLeadStakePct)) {
+      const leadStakeOk = leadMember.stakePct >= jvConfig.minLeadStakePct;
+      if (!leadStakeOk) hasStructuralFail = true;
+      checks.push({
+        rule: 'Lead Partner Minimum Share',
+        requirement: `Lead partner stake >= ${jvConfig.minLeadStakePct}% (platform JV config)`,
+        actual: `${leadMember.companyName}: ${leadMember.stakePct}%`,
+        status: leadStakeOk ? 'PASS' : 'FAIL',
+      });
+    }
+
+    if (typeof jvConfig?.minOtherStakePct === 'number' && Number.isFinite(jvConfig.minOtherStakePct)) {
+      const failingOthers = otherMembers.filter((m) => m.stakePct < jvConfig.minOtherStakePct!);
+      const othersStakeOk = otherMembers.length > 0 && failingOthers.length === 0;
+      if (!othersStakeOk) hasStructuralFail = true;
+      checks.push({
+        rule: 'Other Member(s) Minimum Share',
+        requirement: `Each other member stake >= ${jvConfig.minOtherStakePct}% (platform JV config)`,
+        actual:
+          otherMembers.length > 0
+            ? otherMembers.map((m) => `${m.companyName}: ${m.stakePct}%`).join('; ')
+            : 'No other JV member configured',
+        status: othersStakeOk ? 'PASS' : 'FAIL',
+      });
+    }
+  } else {
+    checks.push({
+      rule: 'JV Equity Stake Configuration',
+      requirement: 'Platform JV methodology (no universal default equity split assumed)',
+      actual: `Evaluating ${lead.companyName} + ${partner?.companyName || partnerDisplayName || 'Selected JV Partner'} under existing platform JV methodology`,
+      status: 'INFO',
+    });
+  }
+
+  if (jvConfig?.requireIndianLead) {
+    const hasIndianCinOrPan =
+      /^[UL]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6}$/i.test(String(lead.identifiers?.cin || '')) ||
+      /^[A-Z]{5}\d{4}[A-Z]$/i.test(String(lead.identifiers?.pan || ''));
+    const leadIndianStatus: 'PASS' | 'FAIL' | 'CANNOT CHECK' =
+      leadMember.isIndianEntity === false
+        ? 'FAIL'
+        : leadMember.isIndianEntity === true || hasIndianCinOrPan
+          ? 'PASS'
+          : 'CANNOT CHECK';
+    if (leadIndianStatus === 'FAIL') hasStructuralFail = true;
+    checks.push({
+      rule: 'Lead Partner Indian Entity Condition',
+      requirement: 'Lead partner must be an Indian entity (platform JV config)',
+      actual:
+        leadIndianStatus === 'PASS'
+          ? `${lead.companyName} verified Indian entity${lead.identifiers?.cin ? ` (CIN: ${lead.identifiers.cin})` : ''}`
+          : leadIndianStatus === 'FAIL'
+            ? `${leadMember.companyName} is marked as non-Indian entity`
+            : 'Indian entity registration/CIN not verified',
+      status: leadIndianStatus,
+    });
+  }
+
+  checks.push({
+    rule: 'Platform JV Evaluation Methodology',
+    requirement: 'Authoritative platform JV rules applied to extracted tender thresholds',
+    actual:
+      jvConfig?.financialRuleMode === 'PROPORTIONATE_PER_MEMBER' && stakes.hasExplicitStakes
+        ? `Explicit platform proportionate stakes: Lead ${stakes.leadPct}% / Partner ${stakes.partnerPct}%; individual physical qualification`
+        : 'Existing platform JV methodology: pooled average turnover & net worth, max-of-members peak/N-of-M turnover & solvency, individual physical qualification (no partial physical summing)',
+    status: 'INFO',
+  });
+
+  const agreementStatus: 'PASS' | 'CANNOT CHECK' =
+    jvConfig?.hasJvAgreement && jvConfig?.rolesResponsibilitiesDefined && jvConfig?.jointAndSeveralLiabilityConfirmed
+      ? 'PASS'
+      : 'CANNOT CHECK';
+  checks.push({
+    rule: 'JV Agreement & Joint/Several Liability',
+    requirement: 'Executed JV agreement defining roles, authorization, and joint & several liability',
+    actual:
+      agreementStatus === 'PASS'
+        ? 'JV agreement, roles, and joint & several liability confirmed'
+        : 'Verify signed JV agreement, power of attorney, roles, and joint & several liability prior to submission',
+    status: agreementStatus,
+  });
+
+  const status: CriterionStatus = hasStructuralFail
+    ? 'FAIL'
+    : !partner
+      ? 'CANNOT_CHECK'
+      : 'PASS';
+
+  const summary = hasStructuralFail
+    ? `JV Constitution FAIL: ${checks.filter((c) => c.status === 'FAIL').map((c) => `${c.rule} (${c.actual})`).join('; ')}`
+    : !partner
+      ? `JV Permitted (${jvPolicy.status}), but selected partner "${partnerDisplayName || 'Unknown'}" has no verified company profile.`
+      : `JV Consortium Active (${members.length} members: ${leadMember.companyName} + ${otherMembers.map((m) => m.companyName).join(', ')}; existing platform JV methodology applied).`;
+
+  return {
+    status,
+    leadStakePct: stakes.leadPct ?? 0,
+    partnerStakePct: stakes.partnerPct ?? 0,
+    memberCount: members.length,
+    checks,
+    summary,
+  };
+}
+
 function evaluateFinancialRule(
   rule: GenericFinancialRule,
   lead: VerifiedCompanyKnowledgeBundle,
   partner: VerifiedCompanyKnowledgeBundle | null,
-  jvPolicy: GenericTenderJvPolicy
+  jvPolicy: GenericTenderJvPolicy,
+  jvConfig?: JvConsortiumConfig,
+  partnerMissingInCombined: boolean = false
 ): GenericEvaluatedItem {
   const domain: ReadinessDomain = rule.readinessDomain ?? 'CORPORATE_QUALIFICATION';
   const baseItem = {
@@ -393,19 +665,42 @@ function evaluateFinancialRule(
     };
   }
 
+  const stakes = resolveJvStakes(jvConfig);
+  const isJvCombinedActive = (partner !== null || partnerMissingInCombined) && jvPolicy.status === 'PERMITTED';
+  const wantsProportionateJv = isJvCombinedActive && jvConfig?.financialRuleMode === 'PROPORTIONATE_PER_MEMBER';
+  const isProportionateJv = wantsProportionateJv && stakes.hasExplicitStakes;
+  const isPlatformJvCombined = isJvCombinedActive && !wantsProportionateJv;
+
+  // Fail closed: if proportionate mode is explicitly requested without explicit platform stakes, NEVER invent 60/40
+  if (wantsProportionateJv && !stakes.hasExplicitStakes) {
+    return {
+      ...baseItem,
+      status: 'CANNOT_CHECK',
+      requirementSummary: rule.requiredAmountCr ? `${rule.title} (>= ₹${rule.requiredAmountCr} Cr)` : rule.title,
+      companyEvidenceSummary: 'JV member financial stakes are not explicitly configured.',
+      reasoning:
+        'NEEDS REVIEW: Proportionate JV financial evaluation requires explicit platform member stakes; no default equity split is assumed.',
+      companyEvidenceRefs: [],
+    };
+  }
+
   // D4.4.51: Never substitute annual turnover for Net Cash Accrual, Net Working Capital, or unclassified financial rules
   if (rule.ruleKind === 'NET_CASH_ACCRUAL' || rule.ruleKind === 'NET_WORKING_CAPITAL') {
     const metricLabel = rule.ruleKind === 'NET_CASH_ACCRUAL' ? 'Net Cash Accrual' : 'Net Working Capital';
+    const propNote =
+      isProportionateJv && rule.requiredAmountCr !== null && rule.requiredAmountCr > 0
+        ? ` (JV proportionate minimums: Lead ${stakes.leadPct}% >= ₹${Number((rule.requiredAmountCr * (stakes.leadRatio as number)).toFixed(2))} Cr; Partner ${stakes.partnerPct}% >= ₹${Number((rule.requiredAmountCr * (stakes.partnerRatio as number)).toFixed(2))} Cr)`
+        : '';
     const reqDisplay =
       rule.requiredAmountCr !== null && rule.requiredAmountCr > 0
-        ? `${metricLabel} >= ₹${rule.requiredAmountCr} Cr`
+        ? `${metricLabel} >= ₹${rule.requiredAmountCr} Cr${propNote}`
         : rule.title;
     return {
       ...baseItem,
       status: 'CANNOT_CHECK',
       requirementSummary: reqDisplay,
       companyEvidenceSummary: `No verified ${metricLabel} record in company knowledge bundle.`,
-      reasoning: `Cannot determine: Verified ${metricLabel} data is not available in company records; annual turnover must not be used as a substitute.`,
+      reasoning: `Cannot determine: Verified ${metricLabel} data is not available in company records${propNote}; annual turnover must not be used as a substitute.`,
       companyEvidenceRefs: [],
     };
   }
@@ -449,9 +744,175 @@ function evaluateFinancialRule(
   if (rule.ruleKind === 'ANNUAL_TURNOVER_N_OF_M') {
     const reqCr = rule.requiredAmountCr as number;
     const reqYears = rule.requiredYearsCount ?? 1;
+    const mults = rule.escalationMultipliers || {};
+
+    // D4.4.61 (Clause 3.8(g) & Clause 34(j)): Per-member proportionate threshold check
+    if (isProportionateJv) {
+      const leadReqCr = Number((reqCr * (stakes.leadRatio as number)).toFixed(2));
+      const partnerReqCr = Number((reqCr * (stakes.partnerRatio as number)).toFixed(2));
+      const leadFys = getEffectiveTurnoverByFy(lead, null, jvPolicy);
+      const leadWindow = rule.windowYearsCount ? leadFys.slice(-rule.windowYearsCount) : leadFys;
+      const leadEval = leadWindow.map((item) => {
+        const mult = mults[item.fy] ?? 1.0;
+        const escalated = Number((item.amountCr * mult).toFixed(2));
+        return { ...item, multiplier: mult, escalatedCr: escalated, meets: escalated >= leadReqCr };
+      });
+      const leadQual = leadEval.filter((y) => y.meets);
+      const leadPass = leadWindow.length > 0 && leadQual.length >= reqYears;
+      const leadRefs: GenericCompanyEvidenceRef[] = leadEval.map((y) => ({
+        ...y.sourceRef,
+        valueUsed: y.multiplier !== 1 ? `${y.amountCr} Cr × ${y.multiplier} = ${y.escalatedCr} Cr` : y.amountCr,
+      }));
+
+      if (partnerMissingInCombined || !partner) {
+        if (leadWindow.length > 0 && !leadPass) {
+          return {
+            ...baseItem,
+            status: 'FAIL',
+            requirementSummary: `Min ₹${reqCr} Cr in ${reqYears} FY(s) (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+            companyEvidenceSummary: `Lead (${lead.companyName}): ${leadQual.length}/${reqYears} FYs meet >= ₹${leadReqCr} Cr; Partner: missing verified records`,
+            reasoning: `Lead fails its proportionate minimum (${stakes.leadPct}% = ₹${leadReqCr} Cr; only ${leadQual.length}/${reqYears} FYs qualify). Partner financial records are also missing.`,
+            companyEvidenceRefs: leadRefs,
+          };
+        }
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          requirementSummary: `Min ₹${reqCr} Cr in ${reqYears} FY(s) (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ${leadPass ? 'PASS' : 'UNVERIFIED'} (${leadQual.length}/${reqYears} FYs >= ₹${leadReqCr} Cr); Partner: missing verified annual turnover records`,
+          reasoning: `Cannot determine JV turnover: Lead satisfies proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%), but selected JV partner has no verified annual turnover records to verify its ₹${partnerReqCr} Cr (${stakes.partnerPct}%) minimum.`,
+          companyEvidenceRefs: leadRefs,
+        };
+      }
+
+      const partnerFys = getEffectiveTurnoverByFy(partner, null, jvPolicy);
+      const partnerWindow = rule.windowYearsCount ? partnerFys.slice(-rule.windowYearsCount) : partnerFys;
+      const partnerEval = partnerWindow.map((item) => {
+        const mult = mults[item.fy] ?? 1.0;
+        const escalated = Number((item.amountCr * mult).toFixed(2));
+        return { ...item, multiplier: mult, escalatedCr: escalated, meets: escalated >= partnerReqCr };
+      });
+      const partnerQual = partnerEval.filter((y) => y.meets);
+      const partnerPass = partnerWindow.length > 0 && partnerQual.length >= reqYears;
+      const partnerRefs: GenericCompanyEvidenceRef[] = partnerEval.map((y) => ({
+        ...y.sourceRef,
+        valueUsed: y.multiplier !== 1 ? `${y.amountCr} Cr × ${y.multiplier} = ${y.escalatedCr} Cr` : y.amountCr,
+      }));
+      const allRefs = [...leadRefs, ...partnerRefs];
+
+      if (leadWindow.length === 0 || partnerWindow.length === 0) {
+        const definitiveFail = (leadWindow.length > 0 && !leadPass) || (partnerWindow.length > 0 && !partnerPass);
+        return {
+          ...baseItem,
+          status: definitiveFail ? 'FAIL' : 'CANNOT_CHECK',
+          requirementSummary: `Min ₹${reqCr} Cr in ${reqYears} FY(s) (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead: ${leadWindow.length > 0 ? `${leadQual.length}/${reqYears} FYs` : 'missing'}; Partner: ${partnerWindow.length > 0 ? `${partnerQual.length}/${reqYears} FYs` : 'missing'}`,
+          reasoning: definitiveFail
+            ? 'One JV member fails its proportionate turnover minimum; JV financial criterion fails.'
+            : 'Missing verified annual turnover records for one or both JV members.',
+          companyEvidenceRefs: allRefs,
+        };
+      }
+
+      const bothPass = leadPass && partnerPass;
+      return {
+        ...baseItem,
+        status: bothPass ? 'PASS' : 'FAIL',
+        requirementSummary: `Min ₹${reqCr} Cr in ${reqYears} FY(s) (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+        companyEvidenceSummary: `Lead (${lead.companyName}, ${stakes.leadPct}%): ${leadQual.length}/${reqYears} FYs >= ₹${leadReqCr} Cr | Partner (${partner.companyName}, ${stakes.partnerPct}%): ${partnerQual.length}/${reqYears} FYs >= ₹${partnerReqCr} Cr`,
+        reasoning: bothPass
+          ? `Platform JV proportionate financial check PASSED: Lead (${leadQual.length}/${reqYears} FYs >= ₹${leadReqCr} Cr) and Partner (${partnerQual.length}/${reqYears} FYs >= ₹${partnerReqCr} Cr) both independently meet their configured proportionate minimums.`
+          : `Platform JV proportionate financial check FAILED: ${!leadPass ? `Lead (${leadQual.length}/${reqYears} FYs < ₹${leadReqCr} Cr)` : ''}${!leadPass && !partnerPass ? '; ' : ''}${!partnerPass ? `Partner (${partnerQual.length}/${reqYears} FYs < ₹${partnerReqCr} Cr)` : ''}.`,
+        companyEvidenceRefs: allRefs,
+      };
+    }
+
+    // Existing platform JV methodology (route.ts): N-of-M annual turnover satisfied if either member meets N qualifying FYs
+    if (isPlatformJvCombined) {
+      const leadFys = getEffectiveTurnoverByFy(lead, null, jvPolicy);
+      const leadWindow = rule.windowYearsCount ? leadFys.slice(-rule.windowYearsCount) : leadFys;
+      const leadEval = leadWindow.map((item) => {
+        const mult = mults[item.fy] ?? 1.0;
+        const escalated = Number((item.amountCr * mult).toFixed(2));
+        return { ...item, multiplier: mult, escalatedCr: escalated, meets: escalated >= reqCr };
+      });
+      const leadQual = leadEval.filter((y) => y.meets);
+      const leadPass = leadWindow.length > 0 && leadQual.length >= reqYears;
+      const leadRefs = leadEval.map((y) => ({
+        ...y.sourceRef,
+        valueUsed: y.multiplier !== 1 ? `${y.amountCr} Cr × ${y.multiplier} = ${y.escalatedCr} Cr` : y.amountCr,
+      }));
+
+      if (leadPass) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: `Min ₹${reqCr} Cr in ${reqYears} FY(s)`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ${leadQual.length}/${reqYears} FYs >= ₹${reqCr} Cr`,
+          reasoning: `Consortium satisfies N-of-M turnover under existing platform JV methodology (${lead.companyName} achieves ${leadQual.length}/${reqYears} qualifying FYs >= ₹${reqCr} Cr).`,
+          companyEvidenceRefs: leadRefs,
+        };
+      }
+
+      if (partnerMissingInCombined || !partner) {
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          requirementSummary: `Min ₹${reqCr} Cr in ${reqYears} FY(s)`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ${leadQual.length}/${reqYears} FYs >= ₹${reqCr} Cr | Partner: missing verified records`,
+          reasoning: 'Cannot determine consortium N-of-M turnover: Lead alone does not meet threshold and partner annual turnover records are missing/unverified.',
+          companyEvidenceRefs: leadRefs,
+        };
+      }
+
+      const partnerFys = getEffectiveTurnoverByFy(partner, null, jvPolicy);
+      const partnerWindow = rule.windowYearsCount ? partnerFys.slice(-rule.windowYearsCount) : partnerFys;
+      const partnerEval = partnerWindow.map((item) => {
+        const mult = mults[item.fy] ?? 1.0;
+        const escalated = Number((item.amountCr * mult).toFixed(2));
+        return { ...item, multiplier: mult, escalatedCr: escalated, meets: escalated >= reqCr };
+      });
+      const partnerQual = partnerEval.filter((y) => y.meets);
+      const partnerPass = partnerWindow.length > 0 && partnerQual.length >= reqYears;
+      const partnerRefs = partnerEval.map((y) => ({
+        ...y.sourceRef,
+        valueUsed: y.multiplier !== 1 ? `${y.amountCr} Cr × ${y.multiplier} = ${y.escalatedCr} Cr` : y.amountCr,
+      }));
+
+      if (partnerPass) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: `Min ₹${reqCr} Cr in ${reqYears} FY(s)`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ${leadQual.length}/${reqYears} FYs | Partner (${partner.companyName}): ${partnerQual.length}/${reqYears} FYs >= ₹${reqCr} Cr`,
+          reasoning: `Consortium satisfies N-of-M turnover under existing platform JV methodology (${partner.companyName} achieves ${partnerQual.length}/${reqYears} qualifying FYs >= ₹${reqCr} Cr).`,
+          companyEvidenceRefs: [...leadRefs, ...partnerRefs],
+        };
+      }
+
+      if (leadWindow.length === 0 || partnerWindow.length === 0) {
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          requirementSummary: `Min ₹${reqCr} Cr in ${reqYears} FY(s)`,
+          companyEvidenceSummary: `Lead: ${leadWindow.length > 0 ? `${leadQual.length}/${reqYears} FYs` : 'missing'} | Partner: ${partnerWindow.length > 0 ? `${partnerQual.length}/${reqYears} FYs` : 'missing'}`,
+          reasoning: 'Missing verified annual turnover records for one or both JV members.',
+          companyEvidenceRefs: [...leadRefs, ...partnerRefs],
+        };
+      }
+
+      return {
+        ...baseItem,
+        status: 'FAIL',
+        requirementSummary: `Min ₹${reqCr} Cr in ${reqYears} FY(s)`,
+        companyEvidenceSummary: `Lead (${lead.companyName}): ${leadQual.length}/${reqYears} FYs | Partner (${partner.companyName}): ${partnerQual.length}/${reqYears} FYs (req >= ₹${reqCr} Cr)`,
+        reasoning: `Neither JV member independently meets ${reqYears} qualifying FY(s) >= ₹${reqCr} Cr under existing platform JV methodology.`,
+        companyEvidenceRefs: [...leadRefs, ...partnerRefs],
+      };
+    }
+
     const fyList = getEffectiveTurnoverByFy(lead, partner, jvPolicy);
     const windowYears = rule.windowYearsCount ? fyList.slice(-rule.windowYearsCount) : fyList;
-    const mults = rule.escalationMultipliers || {};
 
     const evaluatedYears = windowYears.map((item) => {
       const mult = mults[item.fy] ?? 1.0;
@@ -499,7 +960,161 @@ function evaluateFinancialRule(
   if (rule.ruleKind === 'THREE_YEAR_AVG_TURNOVER') {
     const reqCr = rule.requiredAmountCr as number;
     const lRec = lead.financials.threeYearAverageTurnover;
-    if (!lRec.isVerified || typeof lRec.amountCr !== 'number') {
+
+    if (isProportionateJv) {
+      const leadReqCr = Number((reqCr * (stakes.leadRatio as number)).toFixed(2));
+      const partnerReqCr = Number((reqCr * (stakes.partnerRatio as number)).toFixed(2));
+      const leadVerified = lRec.isVerified && typeof lRec.amountCr === 'number';
+      const leadVal = leadVerified ? (lRec.amountCr as number) : null;
+      const leadPass = leadVal !== null && leadVal >= leadReqCr;
+      const refs: GenericCompanyEvidenceRef[] = leadVerified
+        ? [{
+            recordId: lRec.recordId,
+            label: lRec.label,
+            sourceDocument: lRec.sourceDocument,
+            sourcePageOrRef: lRec.sourcePageOrRef,
+            verificationStatus: lRec.verificationStatus,
+            valueUsed: leadVal,
+          }]
+        : [];
+
+      if (partnerMissingInCombined || !partner) {
+        if (leadVerified && !leadPass) {
+          return {
+            ...baseItem,
+            status: 'FAIL',
+            requirementSummary: `3-Year Avg Turnover >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+            companyEvidenceSummary: `Lead (${lead.companyName}): ₹${leadVal} Cr < ₹${leadReqCr} Cr; Partner: missing verified records`,
+            reasoning: `Lead 3-year average turnover ₹${leadVal} Cr fails its proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%).`,
+            companyEvidenceRefs: refs,
+          };
+        }
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          requirementSummary: `3-Year Avg Turnover >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ${leadVerified ? `₹${leadVal} Cr` : 'missing'} (min ₹${leadReqCr} Cr); Partner: missing verified records`,
+          reasoning: `Cannot determine JV 3-year average turnover: Lead meets ₹${leadReqCr} Cr (${stakes.leadPct}%), but selected JV partner has no verified financial records to check its ₹${partnerReqCr} Cr (${stakes.partnerPct}%) minimum.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+
+      const pRec = partner.financials.threeYearAverageTurnover;
+      const partnerVerified = pRec.isVerified && typeof pRec.amountCr === 'number';
+      const partnerVal = partnerVerified ? (pRec.amountCr as number) : null;
+      const partnerPass = partnerVal !== null && partnerVal >= partnerReqCr;
+      if (partnerVerified) {
+        refs.push({
+          recordId: pRec.recordId,
+          label: pRec.label,
+          sourceDocument: pRec.sourceDocument,
+          sourcePageOrRef: pRec.sourcePageOrRef,
+          verificationStatus: pRec.verificationStatus,
+          valueUsed: partnerVal,
+        });
+      }
+
+      if (!leadVerified || !partnerVerified) {
+        const definitiveFail = (leadVerified && !leadPass) || (partnerVerified && !partnerPass);
+        return {
+          ...baseItem,
+          status: definitiveFail ? 'FAIL' : 'CANNOT_CHECK',
+          requirementSummary: `3-Year Avg Turnover >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead: ${leadVerified ? `₹${leadVal} Cr` : lRec.verificationStatus} | Partner: ${partnerVerified ? `₹${partnerVal} Cr` : pRec.verificationStatus}`,
+          reasoning: definitiveFail
+            ? 'One JV member fails its proportionate 3-year average turnover minimum.'
+            : 'Cannot determine: Verified 3-year average turnover is missing for one or both JV members.',
+          companyEvidenceRefs: refs,
+        };
+      }
+
+      const bothPass = leadPass && partnerPass;
+      return {
+        ...baseItem,
+        status: bothPass ? 'PASS' : 'FAIL',
+        requirementSummary: `3-Year Avg Turnover >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+        companyEvidenceSummary: `Lead (${lead.companyName}, ${stakes.leadPct}%): ₹${leadVal} Cr (req >= ₹${leadReqCr} Cr) | Partner (${partner.companyName}, ${stakes.partnerPct}%): ₹${partnerVal} Cr (req >= ₹${partnerReqCr} Cr)`,
+        reasoning: bothPass
+          ? `Platform JV proportionate check PASSED: Lead ₹${leadVal} Cr >= ₹${leadReqCr} Cr (${stakes.leadPct}%) AND Partner ₹${partnerVal} Cr >= ₹${partnerReqCr} Cr (${stakes.partnerPct}%).`
+          : `Platform JV proportionate check FAILED: ${!leadPass ? `Lead ₹${leadVal} Cr < ₹${leadReqCr} Cr (${stakes.leadPct}%)` : ''}${!leadPass && !partnerPass ? '; ' : ''}${!partnerPass ? `Partner ₹${partnerVal} Cr < ₹${partnerReqCr} Cr (${stakes.partnerPct}%)` : ''}.`,
+        companyEvidenceRefs: refs,
+      };
+    }
+
+    // Existing platform JV methodology (route.ts): Consortium Pooled Average Turnover (Lead + Partner)
+    if (isPlatformJvCombined) {
+      const leadVerified = lRec.isVerified && typeof lRec.amountCr === 'number' && Number.isFinite(lRec.amountCr);
+      const leadVal = leadVerified ? (lRec.amountCr as number) : null;
+      const pRec = partner?.financials.threeYearAverageTurnover ?? null;
+      const partnerVerified = Boolean(pRec && pRec.isVerified && typeof pRec.amountCr === 'number' && Number.isFinite(pRec.amountCr));
+      const partnerVal = partnerVerified ? (pRec!.amountCr as number) : null;
+      const refs: GenericCompanyEvidenceRef[] = [];
+      if (leadVerified) {
+        refs.push({
+          recordId: lRec.recordId,
+          label: lRec.label,
+          sourceDocument: lRec.sourceDocument,
+          sourcePageOrRef: lRec.sourcePageOrRef,
+          verificationStatus: lRec.verificationStatus,
+          valueUsed: leadVal,
+        });
+      }
+      if (partnerVerified && pRec) {
+        refs.push({
+          recordId: pRec.recordId,
+          label: pRec.label,
+          sourceDocument: pRec.sourceDocument,
+          sourcePageOrRef: pRec.sourcePageOrRef,
+          verificationStatus: pRec.verificationStatus,
+          valueUsed: partnerVal,
+        });
+      }
+
+      if (leadVerified && partnerVerified) {
+        const pooled = Number(((leadVal as number) + (partnerVal as number)).toFixed(2));
+        const passed = pooled >= reqCr;
+        return {
+          ...baseItem,
+          status: passed ? 'PASS' : 'FAIL',
+          requirementSummary: `3-Year Avg Turnover >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Consortium Pooled Avg Turnover: ₹${pooled} Cr (Lead ${lead.companyName}: ₹${leadVal} Cr + Partner ${partner!.companyName}: ₹${partnerVal} Cr)`,
+          reasoning: passed
+            ? `Existing platform JV methodology: Consortium pooled average turnover ₹${pooled} Cr (₹${leadVal} Cr + ₹${partnerVal} Cr) meets required >= ₹${reqCr} Cr.`
+            : `Existing platform JV methodology: Consortium pooled average turnover ₹${pooled} Cr (₹${leadVal} Cr + ₹${partnerVal} Cr) is below required ₹${reqCr} Cr.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      if (leadVerified && (leadVal as number) >= reqCr) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: `3-Year Avg Turnover >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ₹${leadVal} Cr >= ₹${reqCr} Cr | Partner: ${pRec?.verificationStatus || 'MISSING'}`,
+          reasoning: `Lead verified 3-year average turnover ₹${leadVal} Cr independently meets >= ₹${reqCr} Cr.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      if (partnerVerified && (partnerVal as number) >= reqCr) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: `3-Year Avg Turnover >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Lead: ${lRec.verificationStatus} | Partner (${partner!.companyName}): ₹${partnerVal} Cr >= ₹${reqCr} Cr`,
+          reasoning: `Partner verified 3-year average turnover ₹${partnerVal} Cr independently meets >= ₹${reqCr} Cr.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: `3-Year Avg Turnover >= ₹${reqCr} Cr`,
+        companyEvidenceSummary: `Lead (${lead.companyName}): ${leadVerified ? `₹${leadVal} Cr` : lRec.verificationStatus} | Partner: ${partnerVerified ? `₹${partnerVal} Cr` : pRec?.verificationStatus || 'MISSING'}`,
+        reasoning: 'Cannot determine consortium pooled average turnover: verified average turnover is missing/unverified for one or both JV members.',
+        companyEvidenceRefs: refs,
+      };
+    }
+
+    if (!lRec.isVerified || typeof lRec.amountCr !== 'number' || !Number.isFinite(lRec.amountCr)) {
       return {
         ...baseItem,
         status: 'CANNOT_CHECK',
@@ -527,9 +1142,6 @@ function evaluateFinancialRule(
       const pVal = pRec.amountCr ?? 0;
       if (jvPolicy.financialFormula === 'ARITHMETIC_POOL') {
         achieved = Number((lRec.amountCr + pVal).toFixed(2));
-      } else if (jvPolicy.financialFormula === 'WEIGHTED_SUM') {
-        const ls = jvPolicy.leadMinFinancialSharePct ?? 0.6;
-        achieved = Number((lRec.amountCr * ls + pVal * (1 - ls)).toFixed(2));
       }
       refs.push({
         recordId: pRec.recordId,
@@ -557,7 +1169,133 @@ function evaluateFinancialRule(
   if (rule.ruleKind === 'PEAK_TURNOVER') {
     const reqCr = rule.requiredAmountCr as number;
     const pRec = lead.financials.peakTurnover;
-    if (!pRec.isVerified || typeof pRec.amountCr !== 'number') {
+
+    if (isProportionateJv) {
+      const leadReqCr = Number((reqCr * (stakes.leadRatio as number)).toFixed(2));
+      const partnerReqCr = Number((reqCr * (stakes.partnerRatio as number)).toFixed(2));
+      const leadVerified = pRec.isVerified && typeof pRec.amountCr === 'number';
+      const leadVal = leadVerified ? (pRec.amountCr as number) : null;
+      const leadPass = leadVal !== null && leadVal >= leadReqCr;
+      const refs: GenericCompanyEvidenceRef[] = leadVerified
+        ? [{
+            recordId: pRec.recordId,
+            label: pRec.label,
+            sourceDocument: pRec.sourceDocument,
+            sourcePageOrRef: pRec.sourcePageOrRef,
+            verificationStatus: pRec.verificationStatus,
+            valueUsed: leadVal,
+          }]
+        : [];
+
+      if (partnerMissingInCombined || !partner) {
+        return {
+          ...baseItem,
+          status: leadVerified && !leadPass ? 'FAIL' : 'CANNOT_CHECK',
+          requirementSummary: `Peak Turnover >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead: ${leadVerified ? `₹${leadVal} Cr` : 'missing'} | Partner: missing verified peak turnover`,
+          reasoning:
+            leadVerified && !leadPass
+              ? `Lead peak turnover ₹${leadVal} Cr fails proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%).`
+              : `Lead satisfies ₹${leadReqCr} Cr (${stakes.leadPct}%), but selected partner has no verified peak turnover records to verify ₹${partnerReqCr} Cr (${stakes.partnerPct}%).`,
+          companyEvidenceRefs: refs,
+        };
+      }
+
+      const partRec = partner.financials.peakTurnover;
+      const partnerVerified = partRec.isVerified && typeof partRec.amountCr === 'number';
+      const partnerVal = partnerVerified ? (partRec.amountCr as number) : null;
+      const partnerPass = partnerVal !== null && partnerVal >= partnerReqCr;
+      if (partnerVerified) {
+        refs.push({
+          recordId: partRec.recordId,
+          label: partRec.label,
+          sourceDocument: partRec.sourceDocument,
+          sourcePageOrRef: partRec.sourcePageOrRef,
+          verificationStatus: partRec.verificationStatus,
+          valueUsed: partnerVal,
+        });
+      }
+
+      if (!leadVerified || !partnerVerified) {
+        const definitiveFail = (leadVerified && !leadPass) || (partnerVerified && !partnerPass);
+        return {
+          ...baseItem,
+          status: definitiveFail ? 'FAIL' : 'CANNOT_CHECK',
+          requirementSummary: `Peak Turnover >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead: ${leadVerified ? `₹${leadVal} Cr` : pRec.verificationStatus} | Partner: ${partnerVerified ? `₹${partnerVal} Cr` : partRec.verificationStatus}`,
+          reasoning: definitiveFail
+            ? 'One JV member fails its proportionate peak turnover minimum.'
+            : 'Missing verified peak turnover for one or both JV members.',
+          companyEvidenceRefs: refs,
+        };
+      }
+
+      const bothPass = leadPass && partnerPass;
+      return {
+        ...baseItem,
+        status: bothPass ? 'PASS' : 'FAIL',
+        requirementSummary: `Peak Turnover >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+        companyEvidenceSummary: `Lead (${stakes.leadPct}%): ₹${leadVal} Cr (req >= ₹${leadReqCr} Cr) | Partner (${stakes.partnerPct}%): ₹${partnerVal} Cr (req >= ₹${partnerReqCr} Cr)`,
+        reasoning: bothPass
+          ? `Proportionate Peak Turnover PASSED: Lead ₹${leadVal} Cr >= ₹${leadReqCr} Cr and Partner ₹${partnerVal} Cr >= ₹${partnerReqCr} Cr.`
+          : `Proportionate Peak Turnover FAILED: ${!leadPass ? `Lead ₹${leadVal} Cr < ₹${leadReqCr} Cr` : ''}${!leadPass && !partnerPass ? '; ' : ''}${!partnerPass ? `Partner ₹${partnerVal} Cr < ₹${partnerReqCr} Cr` : ''}.`,
+        companyEvidenceRefs: refs,
+      };
+    }
+
+    // Existing platform JV methodology (route.ts): Consortium Peak Turnover = Math.max(Lead, Partner)
+    if (isPlatformJvCombined) {
+      const leadVerified = pRec.isVerified && typeof pRec.amountCr === 'number' && Number.isFinite(pRec.amountCr);
+      const leadVal = leadVerified ? (pRec.amountCr as number) : null;
+      const partRec = partner?.financials.peakTurnover ?? null;
+      const partnerVerified = Boolean(partRec && partRec.isVerified && typeof partRec.amountCr === 'number' && Number.isFinite(partRec.amountCr));
+      const partnerVal = partnerVerified ? (partRec!.amountCr as number) : null;
+      const refs: GenericCompanyEvidenceRef[] = [];
+      if (leadVerified) refs.push({ recordId: pRec.recordId, label: pRec.label, sourceDocument: pRec.sourceDocument, sourcePageOrRef: pRec.sourcePageOrRef, verificationStatus: pRec.verificationStatus, valueUsed: leadVal });
+      if (partnerVerified && partRec) refs.push({ recordId: partRec.recordId, label: partRec.label, sourceDocument: partRec.sourceDocument, sourcePageOrRef: partRec.sourcePageOrRef, verificationStatus: partRec.verificationStatus, valueUsed: partnerVal });
+
+      if (leadVerified && (leadVal as number) >= reqCr) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: `Peak Turnover >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Consortium Peak Turnover: ₹${Math.max(leadVal as number, partnerVal ?? 0)} Cr (Lead: ₹${leadVal} Cr)`,
+          reasoning: `Existing platform JV methodology: Consortium peak turnover ₹${Math.max(leadVal as number, partnerVal ?? 0)} Cr meets required >= ₹${reqCr} Cr.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      if (partnerVerified && (partnerVal as number) >= reqCr) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: `Peak Turnover >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Consortium Peak Turnover: ₹${Math.max(leadVal ?? 0, partnerVal as number)} Cr (Partner: ₹${partnerVal} Cr)`,
+          reasoning: `Existing platform JV methodology: Consortium peak turnover ₹${Math.max(leadVal ?? 0, partnerVal as number)} Cr meets required >= ₹${reqCr} Cr.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      if (!leadVerified || !partnerVerified) {
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          requirementSummary: `Peak Turnover >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Lead: ${leadVerified ? `₹${leadVal} Cr` : pRec.verificationStatus} | Partner: ${partnerVerified ? `₹${partnerVal} Cr` : partRec?.verificationStatus || 'MISSING'}`,
+          reasoning: 'Cannot determine consortium peak turnover: verified peak turnover is missing for one or both JV members.',
+          companyEvidenceRefs: refs,
+        };
+      }
+      const bestPeak = Math.max(leadVal as number, partnerVal as number);
+      return {
+        ...baseItem,
+        status: 'FAIL',
+        requirementSummary: `Peak Turnover >= ₹${reqCr} Cr`,
+        companyEvidenceSummary: `Consortium Peak Turnover: ₹${bestPeak} Cr (Lead: ₹${leadVal} Cr | Partner: ₹${partnerVal} Cr)`,
+        reasoning: `Existing platform JV methodology: Consortium peak turnover ₹${bestPeak} Cr is below required ₹${reqCr} Cr.`,
+        companyEvidenceRefs: refs,
+      };
+    }
+
+    if (!pRec.isVerified || typeof pRec.amountCr !== 'number' || !Number.isFinite(pRec.amountCr)) {
       return {
         ...baseItem,
         status: 'CANNOT_CHECK',
@@ -595,7 +1333,141 @@ function evaluateFinancialRule(
       ? lead.financials.netWorthRecords.find((n) => n.financialYear === rule.targetFinancialYear)
       : lead.financials.latestVerifiedNetWorth;
 
-    if (!targetRec || !targetRec.isVerified || typeof targetRec.amountCr !== 'number') {
+    if (isProportionateJv) {
+      const leadReqCr = Number((reqCr * (stakes.leadRatio as number)).toFixed(2));
+      const partnerReqCr = Number((reqCr * (stakes.partnerRatio as number)).toFixed(2));
+      const leadVerified = Boolean(targetRec && targetRec.isVerified && typeof targetRec.amountCr === 'number');
+      const leadVal = leadVerified ? (targetRec!.amountCr as number) : null;
+      const leadPass = leadVal !== null && leadVal >= leadReqCr && leadVal > 0;
+      const refs: GenericCompanyEvidenceRef[] = targetRec
+        ? [{
+            recordId: targetRec.recordId,
+            label: targetRec.label,
+            sourceDocument: targetRec.sourceDocument,
+            sourcePageOrRef: targetRec.sourcePageOrRef,
+            verificationStatus: targetRec.verificationStatus,
+            valueUsed: leadVal,
+          }]
+        : [];
+
+      if (partnerMissingInCombined || !partner) {
+        return {
+          ...baseItem,
+          status: leadVerified && !leadPass ? 'FAIL' : 'CANNOT_CHECK',
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ${leadVerified ? `₹${leadVal} Cr` : 'missing'} (req >= ₹${leadReqCr} Cr) | Partner: missing verified net worth`,
+          reasoning:
+            leadVerified && !leadPass
+              ? `Lead Net Worth ₹${leadVal} Cr fails proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%).`
+              : `Lead Net Worth ₹${leadVal} Cr meets proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%), but selected partner has no verified net worth records to verify ₹${partnerReqCr} Cr (${stakes.partnerPct}%).`,
+          companyEvidenceRefs: refs,
+        };
+      }
+
+      const partTargetRec = rule.targetFinancialYear
+        ? partner.financials.netWorthRecords.find((n) => n.financialYear === rule.targetFinancialYear)
+        : partner.financials.latestVerifiedNetWorth;
+      const partnerVerified = Boolean(partTargetRec && partTargetRec.isVerified && typeof partTargetRec.amountCr === 'number');
+      const partnerVal = partnerVerified ? (partTargetRec!.amountCr as number) : null;
+      const partnerPass = partnerVal !== null && partnerVal >= partnerReqCr && partnerVal > 0;
+      if (partTargetRec) {
+        refs.push({
+          recordId: partTargetRec.recordId,
+          label: partTargetRec.label,
+          sourceDocument: partTargetRec.sourceDocument,
+          sourcePageOrRef: partTargetRec.sourcePageOrRef,
+          verificationStatus: partTargetRec.verificationStatus,
+          valueUsed: partnerVal,
+        });
+      }
+
+      if (!leadVerified || !partnerVerified) {
+        const definitiveFail = (leadVerified && !leadPass) || (partnerVerified && !partnerPass);
+        return {
+          ...baseItem,
+          status: definitiveFail ? 'FAIL' : 'CANNOT_CHECK',
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead: ${leadVerified ? `₹${leadVal} Cr` : targetRec?.verificationStatus || 'MISSING'} | Partner: ${partnerVerified ? `₹${partnerVal} Cr` : partTargetRec?.verificationStatus || 'MISSING'}`,
+          reasoning: definitiveFail
+            ? 'One JV member fails its proportionate Net Worth minimum.'
+            : 'Cannot determine: Verified Net Worth missing for one or both JV members.',
+          companyEvidenceRefs: refs,
+        };
+      }
+
+      const bothPass = leadPass && partnerPass;
+      return {
+        ...baseItem,
+        status: bothPass ? 'PASS' : 'FAIL',
+        requirementSummary: `Net Worth >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+        companyEvidenceSummary: `Lead (${lead.companyName}, ${stakes.leadPct}%): ₹${leadVal} Cr (req >= ₹${leadReqCr} Cr) | Partner (${partner.companyName}, ${stakes.partnerPct}%): ₹${partnerVal} Cr (req >= ₹${partnerReqCr} Cr)`,
+        reasoning: bothPass
+          ? `Platform JV proportionate Net Worth PASSED: Lead ₹${leadVal} Cr >= ₹${leadReqCr} Cr (${stakes.leadPct}%) AND Partner ₹${partnerVal} Cr >= ₹${partnerReqCr} Cr (${stakes.partnerPct}%).`
+          : `Platform JV proportionate Net Worth FAILED: ${!leadPass ? `Lead ₹${leadVal} Cr < ₹${leadReqCr} Cr (${stakes.leadPct}%)` : ''}${!leadPass && !partnerPass ? '; ' : ''}${!partnerPass ? `Partner ₹${partnerVal} Cr < ₹${partnerReqCr} Cr (${stakes.partnerPct}%)` : ''}.`,
+        companyEvidenceRefs: refs,
+      };
+    }
+
+    // Existing platform JV methodology (route.ts): Consortium Combined Net Worth (Lead + Partner)
+    if (isPlatformJvCombined) {
+      const leadVerified = Boolean(targetRec && targetRec.isVerified && typeof targetRec.amountCr === 'number' && Number.isFinite(targetRec.amountCr));
+      const leadVal = leadVerified ? (targetRec!.amountCr as number) : null;
+      const partTargetRec = partner
+        ? rule.targetFinancialYear
+          ? partner.financials.netWorthRecords.find((n) => n.financialYear === rule.targetFinancialYear)
+          : partner.financials.latestVerifiedNetWorth
+        : null;
+      const partnerVerified = Boolean(partTargetRec && partTargetRec.isVerified && typeof partTargetRec.amountCr === 'number' && Number.isFinite(partTargetRec.amountCr));
+      const partnerVal = partnerVerified ? (partTargetRec!.amountCr as number) : null;
+      const refs: GenericCompanyEvidenceRef[] = [];
+      if (targetRec) refs.push({ recordId: targetRec.recordId, label: targetRec.label, sourceDocument: targetRec.sourceDocument, sourcePageOrRef: targetRec.sourcePageOrRef, verificationStatus: targetRec.verificationStatus, valueUsed: leadVal });
+      if (partTargetRec) refs.push({ recordId: partTargetRec.recordId, label: partTargetRec.label, sourceDocument: partTargetRec.sourceDocument, sourcePageOrRef: partTargetRec.sourcePageOrRef, verificationStatus: partTargetRec.verificationStatus, valueUsed: partnerVal });
+
+      if (leadVerified && partnerVerified) {
+        const combinedNw = Number(((leadVal as number) + (partnerVal as number)).toFixed(2));
+        const passed = combinedNw >= reqCr && combinedNw > 0;
+        return {
+          ...baseItem,
+          status: passed ? 'PASS' : 'FAIL',
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Consortium Net Worth: ₹${combinedNw} Cr (Lead ${lead.companyName}: ₹${leadVal} Cr + Partner ${partner!.companyName}: ₹${partnerVal} Cr)`,
+          reasoning: passed
+            ? `Existing platform JV methodology: Consortium Net Worth ₹${combinedNw} Cr (₹${leadVal} Cr + ₹${partnerVal} Cr) satisfies >= ₹${reqCr} Cr.`
+            : `Existing platform JV methodology: Consortium Net Worth ₹${combinedNw} Cr (₹${leadVal} Cr + ₹${partnerVal} Cr) is below ₹${reqCr} Cr.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      if (leadVerified && (leadVal as number) >= reqCr && (leadVal as number) > 0) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ₹${leadVal} Cr >= ₹${reqCr} Cr | Partner: ${partTargetRec?.verificationStatus || 'MISSING'}`,
+          reasoning: `Lead verified Net Worth ₹${leadVal} Cr independently satisfies >= ₹${reqCr} Cr.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      if (partnerVerified && (partnerVal as number) >= reqCr && (partnerVal as number) > 0) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Lead: ${targetRec?.verificationStatus || 'MISSING'} | Partner (${partner!.companyName}): ₹${partnerVal} Cr >= ₹${reqCr} Cr`,
+          reasoning: `Partner verified Net Worth ₹${partnerVal} Cr independently satisfies >= ₹${reqCr} Cr.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: `Net Worth >= ₹${reqCr} Cr`,
+        companyEvidenceSummary: `Lead: ${leadVerified ? `₹${leadVal} Cr` : targetRec?.verificationStatus || 'MISSING'} | Partner: ${partnerVerified ? `₹${partnerVal} Cr` : partTargetRec?.verificationStatus || 'MISSING'}`,
+        reasoning: 'Cannot determine consortium Net Worth: verified Net Worth is missing/unverified for one or both JV members.',
+        companyEvidenceRefs: refs,
+      };
+    }
+
+    if (!targetRec || !targetRec.isVerified || typeof targetRec.amountCr !== 'number' || !Number.isFinite(targetRec.amountCr)) {
       return {
         ...baseItem,
         status: 'CANNOT_CHECK',
@@ -646,6 +1518,123 @@ function evaluateFinancialRule(
     const sol = lead.solvency;
     const ref: GenericCompanyEvidenceRef = toCompanyEvidenceRef(sol, sol.amountCr);
 
+    if (isProportionateJv) {
+      const leadReqCr = Number((reqCr * (stakes.leadRatio as number)).toFixed(2));
+      const partnerReqCr = Number((reqCr * (stakes.partnerRatio as number)).toFixed(2));
+      const leadExpired = sol.verificationStatus === 'EXPIRED';
+      const leadVerified = sol.isVerified && !leadExpired;
+      const leadPass = leadVerified && sol.amountCr >= leadReqCr;
+
+      if (partnerMissingInCombined || !partner) {
+        return {
+          ...baseItem,
+          status: leadExpired || (leadVerified && !leadPass) ? 'FAIL' : 'CANNOT_CHECK',
+          requirementSummary: `Valid Bank Solvency >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ₹${sol.amountCr} Cr (${sol.verificationStatus}) | Partner: missing verified solvency`,
+          reasoning:
+            leadExpired
+              ? 'Lead solvency certificate is EXPIRED.'
+              : leadVerified && !leadPass
+                ? `Lead solvency ₹${sol.amountCr} Cr fails proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%).`
+                : `Lead solvency ₹${sol.amountCr} Cr meets proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%), but selected partner has no verified solvency certificate to check ₹${partnerReqCr} Cr (${stakes.partnerPct}%).`,
+          companyEvidenceRefs: [ref],
+        };
+      }
+
+      const pSol = partner.solvency;
+      const pRef: GenericCompanyEvidenceRef = toCompanyEvidenceRef(pSol, pSol.amountCr);
+      const partnerExpired = pSol.verificationStatus === 'EXPIRED';
+      const partnerVerified = pSol.isVerified && !partnerExpired;
+      const partnerPass = partnerVerified && pSol.amountCr >= partnerReqCr;
+
+      if (leadExpired || partnerExpired) {
+        return {
+          ...baseItem,
+          status: 'FAIL',
+          requirementSummary: `Valid Bank Solvency >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead: ₹${sol.amountCr} Cr (${sol.verificationStatus}) | Partner: ₹${pSol.amountCr} Cr (${pSol.verificationStatus})`,
+          reasoning: `Expired bank solvency certificate for ${leadExpired ? lead.companyName : ''}${leadExpired && partnerExpired ? ' and ' : ''}${partnerExpired ? partner.companyName : ''}.`,
+          companyEvidenceRefs: [ref, pRef],
+        };
+      }
+      if (!leadVerified || !partnerVerified) {
+        const definitiveFail = (leadVerified && !leadPass) || (partnerVerified && !partnerPass);
+        return {
+          ...baseItem,
+          status: definitiveFail ? 'FAIL' : 'CANNOT_CHECK',
+          requirementSummary: `Valid Bank Solvency >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead: ${sol.verificationStatus} | Partner: ${pSol.verificationStatus}`,
+          reasoning: definitiveFail
+            ? 'One JV member fails its proportionate Bank Solvency minimum.'
+            : 'Cannot determine: Verified Bank Solvency missing for one or both JV members.',
+          companyEvidenceRefs: [ref, pRef],
+        };
+      }
+
+      const bothPass = leadPass && partnerPass;
+      return {
+        ...baseItem,
+        status: bothPass ? 'PASS' : 'FAIL',
+        requirementSummary: `Valid Bank Solvency >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+        companyEvidenceSummary: `Lead (${stakes.leadPct}%): ₹${sol.amountCr} Cr (req >= ₹${leadReqCr} Cr) | Partner (${stakes.partnerPct}%): ₹${pSol.amountCr} Cr (req >= ₹${partnerReqCr} Cr)`,
+        reasoning: bothPass
+          ? `Platform JV proportionate Bank Solvency PASSED: Lead ₹${sol.amountCr} Cr >= ₹${leadReqCr} Cr and Partner ₹${pSol.amountCr} Cr >= ₹${partnerReqCr} Cr.`
+          : `Platform JV proportionate Bank Solvency FAILED: ${!leadPass ? `Lead ₹${sol.amountCr} Cr < ₹${leadReqCr} Cr` : ''}${!leadPass && !partnerPass ? '; ' : ''}${!partnerPass ? `Partner ₹${pSol.amountCr} Cr < ₹${partnerReqCr} Cr` : ''}.`,
+        companyEvidenceRefs: [ref, pRef],
+      };
+    }
+
+    // Existing platform JV methodology (route.ts): Consortium Solvency = Math.max(Lead, Partner)
+    if (isPlatformJvCombined) {
+      const leadExpired = sol.verificationStatus === 'EXPIRED';
+      const leadVerified = sol.isVerified && !leadExpired;
+      const pSol = partner?.solvency ?? null;
+      const pRef = pSol ? toCompanyEvidenceRef(pSol, pSol.amountCr) : null;
+      const partnerExpired = pSol?.verificationStatus === 'EXPIRED';
+      const partnerVerified = Boolean(pSol && pSol.isVerified && !partnerExpired);
+      const refs = pRef ? [ref, pRef] : [ref];
+
+      if (leadVerified && sol.amountCr >= reqCr) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: `Valid Bank Solvency >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Consortium Solvency: ₹${Math.max(sol.amountCr, partnerVerified && pSol ? pSol.amountCr : 0)} Cr (Lead: ₹${sol.amountCr} Cr)`,
+          reasoning: `Existing platform JV methodology: Verified active solvency ₹${sol.amountCr} Cr satisfies >= ₹${reqCr} Cr.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      if (partnerVerified && pSol && pSol.amountCr >= reqCr) {
+        return {
+          ...baseItem,
+          status: 'PASS',
+          requirementSummary: `Valid Bank Solvency >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Consortium Solvency: ₹${Math.max(leadVerified ? sol.amountCr : 0, pSol.amountCr)} Cr (Partner: ₹${pSol.amountCr} Cr)`,
+          reasoning: `Existing platform JV methodology: Verified active partner solvency ₹${pSol.amountCr} Cr satisfies >= ₹${reqCr} Cr.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      if (!leadVerified || !partnerVerified) {
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          requirementSummary: `Valid Bank Solvency >= ₹${reqCr} Cr`,
+          companyEvidenceSummary: `Lead: ${leadVerified ? `₹${sol.amountCr} Cr` : sol.verificationStatus} | Partner: ${partnerVerified && pSol ? `₹${pSol.amountCr} Cr` : pSol?.verificationStatus || 'MISSING'}`,
+          reasoning: 'Cannot determine consortium solvency: verified non-expired solvency certificate is missing for one or both JV members.',
+          companyEvidenceRefs: refs,
+        };
+      }
+      const maxSol = Math.max(sol.amountCr, pSol!.amountCr);
+      return {
+        ...baseItem,
+        status: 'FAIL',
+        requirementSummary: `Valid Bank Solvency >= ₹${reqCr} Cr`,
+        companyEvidenceSummary: `Consortium Solvency: ₹${maxSol} Cr (Lead: ₹${sol.amountCr} Cr | Partner: ₹${pSol!.amountCr} Cr)`,
+        reasoning: `Existing platform JV methodology: Best verified solvency ₹${maxSol} Cr falls short of required ₹${reqCr} Cr.`,
+        companyEvidenceRefs: refs,
+      };
+    }
+
     if (sol.verificationStatus === 'EXPIRED') {
       return {
         ...baseItem,
@@ -669,7 +1658,7 @@ function evaluateFinancialRule(
     }
 
     const totalSol =
-      partner && partner.solvency.isVerified && jvPolicy.financialFormula !== 'LEAD_ONLY'
+      partner && partner.solvency.isVerified && jvPolicy.financialFormula === 'ARITHMETIC_POOL'
         ? Number((sol.amountCr + partner.solvency.amountCr).toFixed(2))
         : sol.amountCr;
 
@@ -686,11 +1675,11 @@ function evaluateFinancialRule(
     };
   }
 
-  // BID_CAPACITY fallback
+  // BID_CAPACITY fallback (requires audited A, N, B values)
   return {
     ...baseItem,
     status: 'CANNOT_CHECK',
-    requirementSummary: rule.title,
+    requirementSummary: rule.requiredAmountCr ? `Bid Capacity >= ₹${rule.requiredAmountCr} Cr` : rule.title,
     companyEvidenceSummary: 'Bid capacity (existing commitments B) requires live tender submission worksheet.',
     reasoning: 'Pending current commitments in hand (factor B) for deterministic bid capacity calculation.',
     companyEvidenceRefs: [],
@@ -710,7 +1699,8 @@ function evaluateTechnicalRule(
   rule: GenericTechnicalRule,
   lead: VerifiedCompanyKnowledgeBundle,
   partner: VerifiedCompanyKnowledgeBundle | null,
-  jvPolicy: GenericTenderJvPolicy
+  jvPolicy: GenericTenderJvPolicy,
+  partnerMissingInCombined: boolean = false
 ): GenericEvaluatedItem {
   const defaultDomain: ReadinessDomain =
     rule.ruleKind === 'EQUIPMENT' || rule.ruleKind === 'PERSONNEL'
@@ -777,8 +1767,8 @@ function evaluateTechnicalRule(
       partner !== null &&
       jvPolicy.status === 'PERMITTED' &&
       jvPolicy.technicalFormula !== 'LEAD_ONLY' &&
-      jvPolicy.technicalFormula !== 'FORMULA_NOT_SPECIFIED' &&
       !(jvPolicy.nonPoolableCredentials || []).includes('technical_work_experience');
+    const leadWorkIds = new Set(lead.similarWorks.map((w) => w.recordId));
     const candidatePool = canPoolPartner
       ? [...lead.similarWorks, ...partner.similarWorks]
       : [...lead.similarWorks];
@@ -1143,55 +2133,96 @@ function evaluateTechnicalRule(
 
     const measuredCandidates: Array<{
       work: typeof candidatePool[number];
+      rawValue: number;
       measuredValue: number;
+      sharePct: number;
       diameterOk: boolean;
+      ownerRole: 'LEAD' | 'PARTNER';
+      ownerName: string;
     }> = [];
+    const fullJvCreditAllowedPhysical =
+      /\b(?:full\s*capacity\s*credit|irrespective\s*of\s*(?:jv\s*)?share)\b/i.test(textLower);
 
     for (const w of candidatePool) {
       if (!w.isVerified) continue;
       const q = (w.quantities || {}) as Record<string, any>;
-      let val: number | null = null;
+      let rawVal: number | null = null;
       let diaOk = true;
 
       if (isPipeline) {
         const lenKm = Number(q.metallic_pipeline_km ?? q.pipeline_length_km ?? q.pipe_length_km ?? NaN);
         const lenM = Number(q.pipeline_length_m ?? q.pipe_length_m ?? NaN);
-        if (unitNorm === 'km' && Number.isFinite(lenKm)) val = lenKm;
-        else if (unitNorm === 'km' && Number.isFinite(lenM)) val = Number((lenM / 1000).toFixed(3));
-        else if (unitNorm === 'm' && Number.isFinite(lenM)) val = lenM;
+        if (unitNorm === 'km' && Number.isFinite(lenKm)) rawVal = lenKm;
+        else if (unitNorm === 'km' && Number.isFinite(lenM)) rawVal = Number((lenM / 1000).toFixed(3));
+        else if (unitNorm === 'm' && Number.isFinite(lenM)) rawVal = lenM;
         if (reqDia !== null) {
           const maxDia = Number(q.max_diameter_mm ?? q.pipe_diameter_mm ?? q.diameter_mm ?? NaN);
           diaOk = Number.isFinite(maxDia) && maxDia >= reqDia;
         }
       } else if (isPumping) {
         const kw = Number(q.pumping_capacity_kw ?? q.capacity_kw ?? NaN);
-        if (Number.isFinite(kw)) val = unitNorm === 'mw' ? kw / 1000 : kw;
+        if (Number.isFinite(kw)) rawVal = unitNorm === 'mw' ? kw / 1000 : kw;
       } else if (isWtp) {
         const mld = Number(q.wtp_capacity_mld ?? NaN);
-        if (Number.isFinite(mld)) val = mld;
+        if (Number.isFinite(mld)) rawVal = mld;
       } else if (isIntake) {
         const mld = Number(q.intake_well_mld ?? NaN);
-        if (Number.isFinite(mld)) val = mld;
+        if (Number.isFinite(mld)) rawVal = mld;
       } else if (isStorage) {
         const ml = Number(q.storage_capacity_ml ?? q.sump_capacity_ml ?? q.esr_capacity_ml ?? NaN);
-        if (Number.isFinite(ml)) val = ml;
+        if (Number.isFinite(ml)) rawVal = ml;
       }
 
-      if (val !== null && Number.isFinite(val)) {
-        measuredCandidates.push({ work: w, measuredValue: val, diameterOk: diaOk });
+      if (rawVal !== null && Number.isFinite(rawVal)) {
+        // Clause 34: Count ONLY the member's attributable portion for previous-JV projects
+        const sharePct =
+          typeof w.entitySharePct === 'number' &&
+          Number.isFinite(w.entitySharePct) &&
+          w.entitySharePct > 0 &&
+          w.entitySharePct <= 100
+            ? w.entitySharePct
+            : 100;
+        const effectiveVal =
+          sharePct < 100 && !fullJvCreditAllowedPhysical
+            ? Number(((rawVal * sharePct) / 100).toFixed(2))
+            : rawVal;
+        const isLeadWork = leadWorkIds.has(w.recordId);
+        measuredCandidates.push({
+          work: w,
+          rawValue: rawVal,
+          measuredValue: effectiveVal,
+          sharePct,
+          diameterOk: diaOk,
+          ownerRole: isLeadWork ? 'LEAD' : 'PARTNER',
+          ownerName: isLeadWork ? lead.companyName : (partner?.companyName || 'JV Partner'),
+        });
       }
     }
 
+    // Clause 3.8(g) & Clause 34(j): Either JV member must INDIVIDUALLY fulfil full physical minimum
+    // (NEVER sum partial physical quantities across two JV members).
     const qualifying = measuredCandidates.filter((c) => c.diameterOk && c.measuredValue >= reqVal);
     if (qualifying.length > 0) {
+      const winner = [...qualifying].sort((a, b) => b.measuredValue - a.measuredValue)[0];
+      const shareSuffix =
+        winner.sharePct < 100 && !fullJvCreditAllowedPhysical
+          ? ` (${winner.rawValue} ${reqUnit} × ${winner.sharePct}% previous JV share = ${winner.measuredValue} ${reqUnit})`
+          : '';
+      const jvOwnerPrefix =
+        canPoolPartner || partnerMissingInCombined
+          ? `Satisfied individually by ${winner.ownerRole === 'LEAD' ? 'Lead member' : 'JV Partner'} (${winner.ownerName}) — `
+          : '';
       return {
         ...baseItem,
         status: 'PASS',
         requirementSummary: specSummary,
         companyEvidenceSummary: qualifying
-          .map((c) => `${c.work.projectId}: ${c.measuredValue} ${reqUnit}`)
+          .map(
+            (c) =>
+              `${canPoolPartner ? `[${c.ownerRole}: ${c.ownerName}] ` : ''}${c.work.projectId}: ${c.measuredValue} ${reqUnit}${c.sharePct < 100 && !fullJvCreditAllowedPhysical ? ` (${c.sharePct}% prev JV share)` : ''}`
+          )
           .join('; '),
-        reasoning: `Verified project physical quantity (${qualifying[0].measuredValue} ${reqUnit}) meets required >= ${reqVal} ${reqUnit}${reqDia ? ` with diameter >= ${reqDia}mm` : ''}.`,
+        reasoning: `${jvOwnerPrefix}Verified project physical quantity (${winner.measuredValue} ${reqUnit}${shareSuffix}) independently meets required >= ${reqVal} ${reqUnit}${reqDia ? ` with diameter >= ${reqDia}mm` : ''}.`,
         companyEvidenceRefs: qualifying.map((c) => ({
           recordId: c.work.recordId,
           label: c.work.label,
@@ -1203,14 +2234,51 @@ function evaluateTechnicalRule(
       };
     }
 
+    if (partnerMissingInCombined) {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: specSummary,
+        companyEvidenceSummary:
+          measuredCandidates.length > 0
+            ? `Lead (${lead.companyName}) best: ${measuredCandidates[0].measuredValue} ${reqUnit} (< ${reqVal} ${reqUnit}); Partner physical records missing.`
+            : `Lead (${lead.companyName}) has no qualifying ${reqUnit || 'physical'} record; Partner physical records missing.`,
+        reasoning:
+          'Cannot determine JV physical criterion: Lead does not independently meet the full threshold, and selected JV partner has no verified company records to check whether the partner independently satisfies it.',
+        companyEvidenceRefs: measuredCandidates.map((c) => ({
+          recordId: c.work.recordId,
+          label: c.work.label,
+          sourceDocument: c.work.sourceDocument,
+          sourcePageOrRef: c.work.sourcePageOrRef,
+          verificationStatus: c.work.verificationStatus,
+          valueUsed: c.measuredValue,
+        })),
+      };
+    }
+
     if (measuredCandidates.length > 0) {
-      const best = measuredCandidates.sort((a, b) => b.measuredValue - a.measuredValue)[0];
+      const sorted = [...measuredCandidates].sort((a, b) => b.measuredValue - a.measuredValue);
+      const best = sorted[0];
+      const leadBest = sorted.find((c) => c.ownerRole === 'LEAD' && c.diameterOk);
+      const partnerBest = sorted.find((c) => c.ownerRole === 'PARTNER' && c.diameterOk);
+      const crossMemberSum =
+        canPoolPartner && leadBest && partnerBest
+          ? Number((leadBest.measuredValue + partnerBest.measuredValue).toFixed(2))
+          : null;
+      const nonSummationNote =
+        crossMemberSum !== null && crossMemberSum >= reqVal
+          ? ` Partial physical quantities from JV members (Lead: ${leadBest!.measuredValue} ${reqUnit} + Partner: ${partnerBest!.measuredValue} ${reqUnit} = ${crossMemberSum} ${reqUnit}) cannot be summed; either member must individually meet >= ${reqVal} ${reqUnit}.`
+          : '';
+      const prevJvNote =
+        best.sharePct < 100 && !fullJvCreditAllowedPhysical && best.rawValue >= reqVal && best.measuredValue < reqVal
+          ? ` Previous JV project (${best.rawValue} ${reqUnit}) counts only the member's attributable ${best.sharePct}% share (${best.measuredValue} ${reqUnit}).`
+          : '';
       return {
         ...baseItem,
         status: 'FAIL',
         requirementSummary: specSummary,
-        companyEvidenceSummary: `Best verified project ${best.work.projectId}: ${best.measuredValue} ${reqUnit}${!best.diameterOk ? ' (diameter requirement not met)' : ''}`,
-        reasoning: `Verified physical execution (${best.measuredValue} ${reqUnit}) does not meet required >= ${reqVal} ${reqUnit}${reqDia ? ` (dia >= ${reqDia}mm)` : ''}.`,
+        companyEvidenceSummary: `Best verified single-member project ${canPoolPartner ? `[${best.ownerRole}: ${best.ownerName}] ` : ''}${best.work.projectId}: ${best.measuredValue} ${reqUnit}${!best.diameterOk ? ' (diameter requirement not met)' : ''}`,
+        reasoning: `Verified physical execution (${best.measuredValue} ${reqUnit}) does not individually meet required >= ${reqVal} ${reqUnit}${reqDia ? ` (dia >= ${reqDia}mm)` : ''}.${prevJvNote}${nonSummationNote}`,
         companyEvidenceRefs: measuredCandidates.map((c) => ({
           recordId: c.work.recordId,
           label: c.work.label,
@@ -1359,7 +2427,6 @@ function evaluateTechnicalRule(
       partner !== null &&
       jvPolicy.status === 'PERMITTED' &&
       jvPolicy.technicalFormula !== 'LEAD_ONLY' &&
-      jvPolicy.technicalFormula !== 'FORMULA_NOT_SPECIFIED' &&
       !(jvPolicy.nonPoolableCredentials || []).includes('technical_work_experience');
 
     const candidatePool = canPoolPartner
@@ -1889,16 +2956,26 @@ export function evaluateGenericTender(
   leadKnowledge: VerifiedCompanyKnowledgeBundle,
   options?: {
     partnerKnowledge?: VerifiedCompanyKnowledgeBundle | null;
+    partnerRequestedId?: string | null;
+    partnerRequestedName?: string | null;
+    jvConfig?: JvConsortiumConfig;
+    perspectiveKey?: 'desire' | 'jv' | 'combined';
+    perspectiveLabel?: string;
     referenceHints?: HistoricalReferenceHint[];
   }
 ): GenericTenderEvaluationReport {
   const partnerKnowledge = options?.partnerKnowledge ?? null;
-  const partnerRequested = partnerKnowledge !== null;
+  const partnerRequestedId = (options?.partnerRequestedId || partnerKnowledge?.companyId || '').trim() || null;
+  const partnerRequestedName =
+    (options?.partnerRequestedName || partnerKnowledge?.companyName || partnerRequestedId || '').trim() || null;
+  const partnerRequested = partnerKnowledge !== null || partnerRequestedId !== null;
+  const partnerProfileMissing = partnerRequested && partnerKnowledge === null;
 
   // Enforce 3-state JV policy strictly: never pool partner unless PERMITTED & explicit formula
   let jvPoolingPermitted = false;
   let jvRuleStatus: CriterionStatus = 'PASS';
   let effectivePartner: VerifiedCompanyKnowledgeBundle | null = null;
+  let jvConstitution: JvConstitutionValidationResult | null = null;
 
   if (partnerRequested) {
     if (spec.jvPolicy.status === 'PROHIBITED') {
@@ -1912,10 +2989,19 @@ export function evaluateGenericTender(
       jvRuleStatus = 'FAIL';
     } else {
       jvPoolingPermitted = true;
-      jvRuleStatus = 'PASS';
+      jvConstitution = validateJvConstitution(
+        spec.jvPolicy,
+        options?.jvConfig,
+        leadKnowledge,
+        partnerKnowledge,
+        partnerRequestedName
+      );
+      jvRuleStatus = jvConstitution.status;
       effectivePartner = partnerKnowledge;
     }
   }
+
+  const partnerMissingInCombined = partnerProfileMissing && jvPoolingPermitted;
 
   const enrichItem = (
     item: GenericEvaluatedItem,
@@ -1946,10 +3032,29 @@ export function evaluateGenericTender(
 
   // Evaluate each section strictly in order: Financial -> Technical -> Others
   const financialItems = spec.financialRules.map((r) =>
-    enrichItem(evaluateFinancialRule(r, leadKnowledge, effectivePartner, spec.jvPolicy), r)
+    enrichItem(
+      evaluateFinancialRule(
+        r,
+        leadKnowledge,
+        effectivePartner,
+        spec.jvPolicy,
+        options?.jvConfig,
+        partnerMissingInCombined
+      ),
+      r
+    )
   );
   const technicalItems = spec.technicalRules.map((r) =>
-    enrichItem(evaluateTechnicalRule(r, leadKnowledge, effectivePartner, spec.jvPolicy), r)
+    enrichItem(
+      evaluateTechnicalRule(
+        r,
+        leadKnowledge,
+        effectivePartner,
+        spec.jvPolicy,
+        partnerMissingInCombined
+      ),
+      r
+    )
   );
   const otherItems = spec.otherRules.map((r) =>
     enrichItem(evaluateOtherRule(r, leadKnowledge, partnerKnowledge, spec.jvPolicy), r)
@@ -2049,6 +3154,10 @@ export function evaluateGenericTender(
 
   if (partnerRequested && !jvPoolingPermitted) {
     corporateStatuses.push('FAIL');
+  } else if (jvConstitution && jvConstitution.status === 'FAIL') {
+    corporateStatuses.push('FAIL');
+  } else if (jvConstitution && jvConstitution.status === 'CANNOT_CHECK') {
+    corporateStatuses.push('CANNOT_CHECK');
   }
 
   let corporateQualificationStatus: CorporateQualificationStatus = 'PASS';
@@ -2080,6 +3189,9 @@ export function evaluateGenericTender(
     const failedReasons = standaloneCorporateItems
       .filter((i) => i.status === 'FAIL')
       .map((i) => i.reasoning);
+    if (jvConstitution && jvConstitution.status === 'FAIL') {
+      failedReasons.unshift(jvConstitution.summary);
+    }
     if (partnerRequested && !jvPoolingPermitted) {
       failedReasons.unshift(spec.jvPolicy.reason);
     }
@@ -2090,7 +3202,7 @@ export function evaluateGenericTender(
   } else if (corporateQualificationStatus === 'CANNOT_CHECK') {
     overallVerdict = 'CANNOT_DETERMINE';
     const pendingItem = standaloneCorporateItems.find((i) => i.status === 'CANNOT_CHECK');
-    legacyVerdictText = `Cannot determine (${pendingItem?.reasoning || 'Verification required for pending criteria'})`;
+    legacyVerdictText = `Cannot determine (${pendingItem?.reasoning || jvConstitution?.summary || 'Verification required for pending criteria'})`;
   } else if (proposalReadinessStatus !== 'READY') {
     overallVerdict = 'QUALIFIED_BUT_PROPOSAL_INCOMPLETE';
     legacyVerdictText = 'Eligible (Corporate qualification PASS; proposal submission items pending)';
@@ -2106,16 +3218,41 @@ export function evaluateGenericTender(
     nonEvaluativeOnly: true as const,
   }));
 
+  const resolvedPerspectiveKey: 'desire' | 'jv' | 'combined' =
+    options?.perspectiveKey ?? (partnerRequested ? 'combined' : 'desire');
+  const resolvedEvaluationMode: GenericTenderEvaluationReport['evaluationMode'] =
+    resolvedPerspectiveKey === 'jv'
+      ? 'PARTNER_ALONE'
+      : partnerRequested
+        ? 'JOINT_VENTURE'
+        : 'DESIRE_ALONE';
+  const financialRuleMode =
+    spec.jvPolicy.financialProportionateRule || spec.jvPolicy.financialFormula === 'WEIGHTED_SUM'
+      ? ('PROPORTIONATE_PER_MEMBER' as const)
+      : spec.jvPolicy.financialFormula === 'ARITHMETIC_POOL'
+        ? ('ARITHMETIC_POOL' as const)
+        : spec.jvPolicy.financialFormula === 'LEAD_ONLY'
+          ? ('LEAD_ONLY' as const)
+          : ('FORMULA_NOT_SPECIFIED' as const);
+
   return {
     tenderTitle: spec.tenderTitle,
     tenderReference: spec.tenderReference,
     evaluationDateIso: leadKnowledge.evaluationDateIso,
-    evaluationMode: partnerRequested ? 'JOINT_VENTURE' : 'DESIRE_ALONE',
+    evaluationMode: resolvedEvaluationMode,
+    perspectiveKey: resolvedPerspectiveKey,
+    perspectiveLabel:
+      options?.perspectiveLabel ||
+      (resolvedPerspectiveKey === 'jv'
+        ? `Option 2 — ${leadKnowledge.companyName} Alone`
+        : partnerRequested
+          ? `Option 3 — ${leadKnowledge.companyName} + ${partnerRequestedName || 'JV Partner'} (JV)`
+          : 'Option 1 — Desire Energy Alone'),
     evaluatedEntities: {
       leadCompanyId: leadKnowledge.companyId,
       leadCompanyName: leadKnowledge.companyName,
-      partnerCompanyId: partnerKnowledge?.companyId ?? null,
-      partnerCompanyName: partnerKnowledge?.companyName ?? null,
+      partnerCompanyId: partnerRequestedId,
+      partnerCompanyName: partnerRequestedName,
     },
     overallVerdict,
     legacyVerdictText,
@@ -2128,10 +3265,14 @@ export function evaluateGenericTender(
       partnerRequested,
       poolingPermitted: jvPoolingPermitted,
       status: jvRuleStatus,
-      reason: spec.jvPolicy.reason,
+      reason: jvConstitution ? jvConstitution.summary : spec.jvPolicy.reason,
       sourcePage: spec.jvPolicy.sourcePage,
       sourceQuote: spec.jvPolicy.sourceQuote,
+      financialRuleMode,
+      physicalRuleMode: spec.jvPolicy.physicalFulfillmentRule || 'NOT_SPECIFIED',
+      partnerProfileMissing,
     },
+    jvConstitution,
     sections: {
       Financial: financialItems,
       Technical: technicalItems,
@@ -2150,6 +3291,224 @@ export function evaluateGenericTender(
       cannotCheckCount: allItems.filter((i) => i.status === 'CANNOT_CHECK').length,
       infoCount: allItems.filter((i) => i.status === 'INFO').length,
     },
+  };
+}
+
+/**
+ * Builds a deterministic, honest CANNOT_CHECK standalone evaluation for a selected JV partner
+ * when that partner has no verified profile in the read-only company knowledgebase.
+ * Never fabricates PASS/FAIL and never substitutes the tender's JV policy ("PERMITTED")
+ * as the partner's standalone qualification verdict.
+ */
+function buildMissingPartnerStandaloneReport(
+  spec: GenericTenderSpec,
+  partnerId: string,
+  partnerName: string,
+  evaluationDateIso: string,
+  referenceHints?: HistoricalReferenceHint[]
+): GenericTenderEvaluationReport {
+  const missingMsg = `Verified company profile for selected JV partner "${partnerName}" (${partnerId}) is not present in the company knowledgebase.`;
+  const mkItem = (
+    category: 'FINANCIAL' | 'TECHNICAL' | 'OTHERS',
+    rule: {
+      ruleId: string;
+      title: string;
+      sourcePage: number | null;
+      clauseNumber?: string;
+      verbatimQuote: string;
+      alternativeGroupId?: string | null;
+      readinessDomain?: ReadinessDomain;
+      tenderVerificationStatus?: VerificationStatus;
+      evidenceVerified: boolean;
+      extractedValue?: number | string | null;
+      extractedUnit?: string | null;
+      requiredAmountCr?: number | null;
+      minWorkValueCr?: number | null;
+    },
+    isInfo: boolean
+  ): GenericEvaluatedItem => {
+    const status: CriterionStatus = isInfo ? 'INFO' : 'CANNOT_CHECK';
+    return {
+      ruleId: rule.ruleId,
+      category,
+      readinessDomain: rule.readinessDomain ?? (isInfo ? 'CONTRACTUAL_INFO' : 'CORPORATE_QUALIFICATION'),
+      title: rule.title,
+      status,
+      displayStatus: toDisplayEvaluationStatus(status),
+      requirementSummary: rule.title,
+      companyEvidenceSummary: isInfo
+        ? 'Contractual / informational clause (not a qualification threshold).'
+        : `No verified company record found for ${partnerName} (${partnerId}).`,
+      reasoning: isInfo
+        ? 'Informational tender provision; applies equally to all bidders.'
+        : `Cannot determine standalone eligibility for ${partnerName}: ${missingMsg}`,
+      sourcePage: rule.sourcePage,
+      clauseNumber: rule.clauseNumber,
+      verbatimQuote: rule.verbatimQuote,
+      alternativeGroupId: rule.alternativeGroupId ?? null,
+      companyEvidenceRefs: [],
+      tenderEvidenceVerificationStatus:
+        rule.tenderVerificationStatus ?? (rule.evidenceVerified ? 'VERIFIED' : 'NEEDS_REVIEW'),
+      extractedValue: rule.extractedValue ?? rule.requiredAmountCr ?? rule.minWorkValueCr ?? null,
+      extractedUnit: rule.extractedUnit ?? null,
+    };
+  };
+
+  const financialItems = spec.financialRules.map((r) => mkItem('FINANCIAL', r, false));
+  const technicalItems = spec.technicalRules.map((r) => mkItem('TECHNICAL', r, false));
+  const otherItems = spec.otherRules.map((r) =>
+    mkItem('OTHERS', r, r.ruleKind === 'INFORMATIONAL')
+  );
+  const allItems = [...financialItems, ...technicalItems, ...otherItems];
+
+  const completenessGatePassed =
+    (spec.completenessReport ? spec.completenessReport.canProduceDefinitiveVerdict : true) &&
+    financialItems.length > 0 &&
+    technicalItems.length > 0;
+  const conflictGatePassed = !spec.conflictReport || !spec.conflictReport.hasUnresolvedConflicts;
+  const auditWarnings: string[] = [missingMsg];
+  if (spec.completenessReport && !spec.completenessReport.canProduceDefinitiveVerdict) {
+    auditWarnings.push(
+      spec.completenessReport.verdictOverrideReason || 'Completeness audit blocked definitive verdict.'
+    );
+  }
+
+  const alternativeGroupResults: GenericAlternativeGroupResult[] = (spec.alternativeGroups || []).map((grp) => ({
+    groupId: grp.groupId,
+    label: grp.label,
+    category: grp.category,
+    combinator: grp.combinator,
+    status: 'CANNOT_CHECK',
+    memberResults: grp.memberRuleIds.map((ruleId) => ({ ruleId, status: 'CANNOT_CHECK' as CriterionStatus })),
+    reasoning: `Cannot determine: ${missingMsg}`,
+  }));
+
+  return {
+    tenderTitle: spec.tenderTitle,
+    tenderReference: spec.tenderReference,
+    evaluationDateIso,
+    evaluationMode: 'PARTNER_ALONE',
+    perspectiveKey: 'jv',
+    perspectiveLabel: `Option 2 — ${partnerName} Alone`,
+    evaluatedEntities: {
+      leadCompanyId: partnerId,
+      leadCompanyName: partnerName,
+      partnerCompanyId: null,
+      partnerCompanyName: null,
+    },
+    overallVerdict: 'CANNOT_DETERMINE',
+    legacyVerdictText: `Cannot determine (${missingMsg})`,
+    corporateQualificationStatus: 'CANNOT_CHECK',
+    proposalReadinessStatus: 'CANNOT_CHECK',
+    completenessGatePassed,
+    conflictGatePassed,
+    jvEvaluation: {
+      policyStatus: spec.jvPolicy.status,
+      partnerRequested: true,
+      poolingPermitted: spec.jvPolicy.status === 'PERMITTED' && spec.jvPolicy.financialFormula !== 'FORMULA_NOT_SPECIFIED',
+      status: 'CANNOT_CHECK',
+      reason: `Tender JV policy is ${spec.jvPolicy.status}. Standalone evaluation of ${partnerName} requires verified partner records (${missingMsg})`,
+      sourcePage: spec.jvPolicy.sourcePage,
+      sourceQuote: spec.jvPolicy.sourceQuote,
+      partnerProfileMissing: true,
+    },
+    jvConstitution: null,
+    sections: {
+      Financial: financialItems,
+      Technical: technicalItems,
+      Others: otherItems,
+    },
+    alternativeGroupResults,
+    nonEvaluativeReferenceHints: (referenceHints || []).map((h) => ({
+      ...h,
+      isProofOfEligibility: false as const,
+      nonEvaluativeOnly: true as const,
+    })),
+    auditWarnings,
+    summary: {
+      totalCriteria: allItems.length,
+      financialCount: financialItems.length,
+      technicalCount: technicalItems.length,
+      othersCount: otherItems.length,
+      passCount: 0,
+      failCount: 0,
+      cannotCheckCount: allItems.filter((i) => i.status === 'CANNOT_CHECK').length,
+      infoCount: allItems.filter((i) => i.status === 'INFO').length,
+    },
+  };
+}
+
+/**
+ * Evaluates all three independent perspectives (Phase D4.4.61):
+ * - Option 1 (`desire`): Desire Energy Alone (never uses partner credentials).
+ * - Option 2 (`jv`): Selected JV Partner Alone (never uses Desire credentials; CANNOT_CHECK if partner profile missing).
+ * - Option 3 (`combined`): Desire Energy + Selected JV Partner under tender-specific JV rules
+ *   (Clause 34 constitution, Clause 3.8(g)/34(j) proportionate financials, individual physical fulfillment).
+ */
+export function evaluateThreePerspectives(
+  spec: GenericTenderSpec,
+  leadKnowledge: VerifiedCompanyKnowledgeBundle,
+  options?: {
+    partnerKnowledge?: VerifiedCompanyKnowledgeBundle | null;
+    partnerRequestedId?: string | null;
+    partnerRequestedName?: string | null;
+    jvConfig?: JvConsortiumConfig;
+    referenceHints?: HistoricalReferenceHint[];
+  }
+): ThreePerspectiveEvaluationBundle {
+  const partnerKnowledge = options?.partnerKnowledge ?? null;
+  const partnerId = (options?.partnerRequestedId || partnerKnowledge?.companyId || '').trim() || null;
+  const partnerName =
+    (options?.partnerRequestedName || partnerKnowledge?.companyName || partnerId || '').trim() || null;
+
+  // Option 1: Desire Energy Alone — strictly zero partner credentials
+  const desire = evaluateGenericTender(spec, leadKnowledge, {
+    partnerKnowledge: null,
+    partnerRequestedId: null,
+    partnerRequestedName: null,
+    perspectiveKey: 'desire',
+    perspectiveLabel: `Option 1 — ${leadKnowledge.companyName} Alone`,
+    referenceHints: options?.referenceHints,
+  });
+
+  // Option 2: Selected Partner Alone — strictly zero Desire credentials
+  const jv: GenericTenderEvaluationReport = partnerKnowledge
+    ? evaluateGenericTender(spec, partnerKnowledge, {
+        partnerKnowledge: null,
+        partnerRequestedId: null,
+        partnerRequestedName: null,
+        perspectiveKey: 'jv',
+        perspectiveLabel: `Option 2 — ${partnerKnowledge.companyName} Alone`,
+        referenceHints: options?.referenceHints,
+      })
+    : buildMissingPartnerStandaloneReport(
+        spec,
+        partnerId || 'no-partner',
+        partnerName || 'Selected JV Partner',
+        leadKnowledge.evaluationDateIso,
+        options?.referenceHints
+      );
+
+  // Option 3: Desire Energy + Selected Partner (JV)
+  const combined = partnerId
+    ? evaluateGenericTender(spec, leadKnowledge, {
+        partnerKnowledge,
+        partnerRequestedId: partnerId,
+        partnerRequestedName: partnerName,
+        jvConfig: options?.jvConfig,
+        perspectiveKey: 'combined',
+        perspectiveLabel: `Option 3 — ${leadKnowledge.companyName} + ${partnerName || partnerId} (JV)`,
+        referenceHints: options?.referenceHints,
+      })
+    : desire;
+
+  return {
+    desire,
+    jv,
+    combined,
+    selectedPartnerId: partnerId,
+    selectedPartnerName: partnerName,
+    hasVerifiedPartnerProfile: partnerKnowledge !== null,
   };
 }
 

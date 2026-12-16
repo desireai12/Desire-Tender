@@ -353,6 +353,7 @@ function main() {
       ...desireBundle.similarWorks[0],
       projectId: 'TEST-PIPE-PASS',
       recordId: 'REC-PIPE-PASS',
+      entitySharePct: 100,
       quantities: { metallic_pipeline_km: 40.5, max_diameter_mm: 700 },
     });
     const resPass = evaluateGenericTender(spec, customBundlePass);

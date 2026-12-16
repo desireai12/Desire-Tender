@@ -133,7 +133,7 @@ export function resolveJvSelection(
   const poolingPermitted = Boolean(
     hasSelectedPartner &&
     policyStatus === 'PERMITTED' &&
-    jvEval?.poolingPermitted === true
+    (jvEval?.poolingPermitted === true || jvEval?.partnerProfileMissing === true)
   );
 
   let policyNotice = 'No JV partner selected — evaluating Desire Energy Alone.';
@@ -141,19 +141,23 @@ export function resolveJvSelection(
     if (policyStatus === 'PROHIBITED') {
       policyNotice =
         jvEval?.reason ||
-        `Selected partner "${foundPartner.name}" cannot pool credentials because JV is PROHIBITED by tender clauses.`;
+        `Selected partner "${foundPartner.name}" cannot form a JV because JV is PROHIBITED by tender clauses.`;
     } else if (policyStatus === 'NOT_SPECIFIED') {
       policyNotice =
         jvEval?.reason ||
-        `Tender does not specify a JV credential pooling formula (NOT_SPECIFIED); automatic pooling with "${foundPartner.name}" is disabled.`;
+        `Tender does not specify a JV credential policy (NOT_SPECIFIED); consortium evaluation with "${foundPartner.name}" requires tender clarification.`;
+    } else if (jvEval?.partnerProfileMissing) {
+      policyNotice =
+        jvEval?.reason ||
+        `JV PERMITTED — verified company records for "${foundPartner.name}" are not available in the active knowledge source.`;
     } else if (!jvEval?.poolingPermitted) {
       policyNotice =
         jvEval?.reason ||
-        `JV formula is unspecified; credential pooling with "${foundPartner.name}" is blocked.`;
+        `JV PERMITTED — review platform JV methodology for "${foundPartner.name}".`;
     } else {
       policyNotice =
         jvEval?.reason ||
-        `JV PERMITTED: Evaluating consortium with "${foundPartner.name}".`;
+        `JV PERMITTED — evaluating consortium with "${foundPartner.name}" using existing platform JV methodology.`;
     }
   }
 
@@ -330,8 +334,23 @@ export interface BannerPresentationSummary {
 export interface DerivedVisionPerspectiveData {
   isVisionReport: true;
   showPercentageScores: false;
+  activePerspectiveKey: 'desire' | 'jv' | 'combined';
+  perspectiveLabel: string;
   badge: string;
   entityName: string;
+  evaluatedEntities?: {
+    leadCompanyId?: string;
+    leadCompanyName?: string;
+    partnerCompanyId?: string | null;
+    partnerCompanyName?: string | null;
+  };
+  jvConstitution?: any;
+  jvRulesAudit?: Array<{
+    rule: string;
+    requirement: string;
+    actual: string;
+    status: string;
+  }> | null;
   verdict: string;
   overallVerdict: string;
   corporateQualificationStatus: string;
@@ -414,13 +433,59 @@ function findClauseText(clauses: any[], keywords: string[], fallback: string): s
   return fallback;
 }
 
+function compactBadgeForPerspectiveReport(
+  pRep: any,
+  baseReport: any
+): 'ELIGIBLE' | 'NOT ELIGIBLE' | 'CANNOT DETERMINE' | 'INCOMPLETE' {
+  if (!pRep) return 'CANNOT DETERMINE';
+  const merged = {
+    ...baseReport,
+    ...pRep,
+    completeness_audit: baseReport?.completeness_audit,
+    conflict_report: baseReport?.conflict_report,
+  };
+  const clauses: any[] = Array.isArray(pRep.clauses_breakdown) ? pRep.clauses_breakdown : [];
+  const classified = clauses.map((c) => ({
+    category: classifyUnifiedCategory(c).category,
+    evaluation_status: normalizeCriterionDisplayStatus(c),
+  }));
+  const pendingProposal = deduplicateProposalReadinessItems(
+    pRep?.dual_evaluation?.proposal_readiness?.missing_items,
+    clauses
+      .filter((c) => classifyUnifiedCategory(c).category === 'Checklist / Terms / Scope')
+      .map((c) => ({
+        criterion_id: fmtSafeVal(c?.criterion_id || c?.clause_no, ''),
+        clause_number: fmtSafeVal(c?.clause_no || c?.clause_number, ''),
+        source_page: typeof c?.source_page === 'number' ? c.source_page : null,
+        requirement_summary: fmtSafeVal(c?.clause_title, ''),
+        evaluation_status: normalizeCriterionDisplayStatus(c),
+      }))
+  ).length;
+  return deriveBannerPresentationSummary(merged, classified, pendingProposal)
+    .compactOverallVerdictBadge;
+}
+
 export function deriveVisionPerspectiveData(
   report: any,
   jvResolution: JvSelectionResolution,
   activeOption: 'desire' | 'jv' | 'combined'
 ): DerivedVisionPerspectiveData {
-  const rawClauses: any[] = Array.isArray(report?.clauses_breakdown)
-    ? report.clauses_breakdown
+  const effectiveOption: 'desire' | 'jv' | 'combined' =
+    !jvResolution.hasSelectedPartner ? 'desire' : activeOption;
+  const activePerspReport = report?.perspectives?.[effectiveOption] || null;
+  const effectiveReport = activePerspReport
+    ? {
+        ...report,
+        ...activePerspReport,
+        completeness_audit: report?.completeness_audit,
+        conflict_report: report?.conflict_report,
+        header_summary: report?.header_summary,
+        stage_telemetry: report?.stage_telemetry,
+      }
+    : report;
+
+  const rawClauses: any[] = Array.isArray(effectiveReport?.clauses_breakdown)
+    ? effectiveReport.clauses_breakdown
     : [];
 
   // Reconstruct ordered clauses strictly in Financial -> Technical -> Others order,
@@ -531,7 +596,7 @@ export function deriveVisionPerspectiveData(
   }));
   const canonicalCounts = computeCanonicalCriterionCounts(canonicalClassified);
   const pendingProposalCount = deduplicateProposalReadinessItems(
-    report?.dual_evaluation?.proposal_readiness?.missing_items,
+    effectiveReport?.dual_evaluation?.proposal_readiness?.missing_items,
     normalizedAll
       .filter((c) => classifyUnifiedCategory(c).category === 'Checklist / Terms / Scope')
       .map((c) => ({
@@ -543,7 +608,7 @@ export function deriveVisionPerspectiveData(
       }))
   ).length;
   const bannerPresentation = deriveBannerPresentationSummary(
-    report,
+    effectiveReport,
     canonicalClassified,
     pendingProposalCount
   );
@@ -551,7 +616,7 @@ export function deriveVisionPerspectiveData(
     canonicalClassified.length > 0
       ? buildCanonicalCategorySummaryText(canonicalClassified, true)
       : fmtSafeVal(
-          report?.executive_summary || report?.summary_line,
+          effectiveReport?.executive_summary || effectiveReport?.summary_line,
           'Deterministic Vision eligibility evaluation completed.'
         );
 
@@ -561,17 +626,30 @@ export function deriveVisionPerspectiveData(
   const dynamicPageRange =
     pageNums.length > 0 ? `pp. ${Math.min(...pageNums)}-${Math.max(...pageNums)}` : 'Document Source';
 
-  const verdict = fmtSafeVal(report?.verdict, 'Cannot determine (Incomplete extraction)');
-  const overallVerdict = fmtSafeVal(report?.overall_verdict, 'CANNOT_DETERMINE');
-  const corpStatus = fmtSafeVal(report?.corporate_qualification_status, 'CANNOT_CHECK');
-  const propStatus = fmtSafeVal(report?.proposal_readiness_status, 'CANNOT_CHECK');
+  const verdict = fmtSafeVal(effectiveReport?.verdict, 'Cannot determine (Incomplete extraction)');
+  const overallVerdict = fmtSafeVal(effectiveReport?.overall_verdict, 'CANNOT_DETERMINE');
+  const corpStatus = fmtSafeVal(effectiveReport?.corporate_qualification_status, 'CANNOT_CHECK');
+  const propStatus = fmtSafeVal(effectiveReport?.proposal_readiness_status, 'CANNOT_CHECK');
+
+  const partnerDisplayName =
+    jvResolution.selectedPartner?.name ||
+    report?.perspectives?.selected_partner_name ||
+    'Selected Partner';
 
   const effectiveBadge =
-    activeOption === 'desire' || !jvResolution.hasSelectedPartner
+    effectiveOption === 'desire'
       ? 'OPTION 1 — DESIRE ENERGY ALONE'
-      : activeOption === 'jv'
-        ? `OPTION 2 — ${jvResolution.selectedPartner!.name.toUpperCase()} ALONE`
-        : `OPTION 3 — DESIRE + ${jvResolution.selectedPartner!.name.toUpperCase()}`;
+      : effectiveOption === 'jv'
+        ? `OPTION 2 — ${partnerDisplayName.toUpperCase()} ALONE`
+        : `OPTION 3 — DESIRE ENERGY + ${partnerDisplayName.toUpperCase()} (JV)`;
+
+  const perspectiveLabel =
+    activePerspReport?.perspective_label ||
+    (effectiveOption === 'desire'
+      ? 'Option 1 — Desire Energy Alone'
+      : effectiveOption === 'jv'
+        ? `Option 2 — ${partnerDisplayName} Alone`
+        : `Option 3 — Desire Energy + ${partnerDisplayName} (JV)`);
 
   const missingPages: number[] = Array.isArray(report?.completeness_audit?.missingPages)
     ? report.completeness_audit.missingPages
@@ -584,9 +662,11 @@ export function deriveVisionPerspectiveData(
       ? report.stage_telemetry.unreadablePages
       : [];
 
-  const auditWarnings: string[] = Array.isArray(report?.audit_warnings)
-    ? report.audit_warnings.map((w: any) => String(w))
-    : [];
+  const auditWarnings: string[] = Array.isArray(effectiveReport?.audit_warnings)
+    ? effectiveReport.audit_warnings.map((w: any) => String(w))
+    : Array.isArray(report?.audit_warnings)
+      ? report.audit_warnings.map((w: any) => String(w))
+      : [];
   const completenessBlocked = report?.completeness_audit?.canProduceDefinitiveVerdict === false;
   const hasUnresolvedConflicts = report?.conflict_report?.hasUnresolvedConflicts === true;
 
@@ -657,25 +737,50 @@ export function deriveVisionPerspectiveData(
     }))
     : [];
 
+  const desireTabBadge = report?.perspectives?.desire
+    ? compactBadgeForPerspectiveReport(report.perspectives.desire, report)
+    : bannerPresentation.compactOverallVerdictBadge;
+  const jvTabBadge = !jvResolution.hasSelectedPartner
+    ? 'NO PARTNER'
+    : report?.perspectives?.jv
+      ? compactBadgeForPerspectiveReport(report.perspectives.jv, report)
+      : 'CANNOT DETERMINE';
+  const combinedTabBadge = !jvResolution.hasSelectedPartner
+    ? desireTabBadge
+    : jvResolution.policyStatus === 'PROHIBITED'
+      ? 'JV PROHIBITED'
+      : report?.perspectives?.combined
+        ? compactBadgeForPerspectiveReport(report.perspectives.combined, report)
+        : bannerPresentation.compactOverallVerdictBadge;
+
+  const entityName =
+    effectiveOption === 'desire'
+      ? 'Desire Energy Alone'
+      : effectiveOption === 'jv'
+        ? `${partnerDisplayName} Alone`
+        : `Desire Energy + ${partnerDisplayName} (JV)`;
+
   return {
     isVisionReport: true,
     showPercentageScores: false,
+    activePerspectiveKey: effectiveOption,
+    perspectiveLabel,
     badge: effectiveBadge,
-    entityName:
-      jvResolution.hasSelectedPartner && jvResolution.poolingPermitted && activeOption !== 'desire'
-        ? `Desire Energy + ${jvResolution.selectedPartner!.name}`
-        : 'Desire Energy Alone',
+    entityName,
+    evaluatedEntities: effectiveReport?.evaluated_entities,
+    jvConstitution: effectiveReport?.jv_constitution ?? report?.perspectives?.combined?.jv_constitution ?? null,
+    jvRulesAudit: effectiveReport?.jv_rules_audit ?? report?.perspectives?.combined?.jv_rules_audit ?? null,
     verdict,
     overallVerdict,
     corporateQualificationStatus: corpStatus,
     proposalReadinessStatus: propStatus,
     bannerPresentation,
     isNewEngine: true,
-    rendered_text: report?.rendered_text,
+    rendered_text: effectiveReport?.rendered_text ?? report?.rendered_text,
     score: null,
     fulfilled_pct: `${bannerPresentation.corporateQualificationLabel} (${canonicalCounts.passCount} PASS / ${canonicalCounts.failCount} FAIL / ${canonicalCounts.cannotCheckCount} CANNOT CHECK)`,
     recommendation: fmtSafeVal(
-      report?.recommendation,
+      effectiveReport?.recommendation || report?.recommendation,
       'Review deterministic clause findings and verified company evidence.'
     ),
     headerDetails,
@@ -697,11 +802,11 @@ export function deriveVisionPerspectiveData(
     uncheckedCriteria,
     submissionClauses,
     contractClauses,
-    topSummaryItems: mapTopCardItems(report?.top_card, report?.sections),
+    topSummaryItems: mapTopCardItems(effectiveReport?.top_card, effectiveReport?.sections),
     tabScores: {
-      desire: bannerPresentation.compactOverallVerdictBadge,
-      jv: jvResolution.hasSelectedPartner ? jvResolution.policyStatus : 'NO PARTNER',
-      combined: jvResolution.poolingPermitted ? bannerPresentation.compactOverallVerdictBadge : 'POOLING BLOCKED',
+      desire: desireTabBadge,
+      jv: jvTabBadge,
+      combined: combinedTabBadge,
     },
     auditWarnings,
     missingPages,

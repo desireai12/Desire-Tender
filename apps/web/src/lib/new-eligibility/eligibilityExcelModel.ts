@@ -698,7 +698,12 @@ export function buildEligibilityExcelViewModel(
   const completionStr = cleanStr(hd.completionPeriod || hs.completion_period, 'Not stated');
   const omStr = cleanStr(hd.omPeriod || hs.om_period, 'Not stated');
 
+  const perspectiveLabel = cleanStr(
+    perspective?.perspectiveLabel || perspective?.badge || perspective?.entityName,
+    'Option 1 — Desire Energy Alone'
+  );
   const tenderOverview: ExcelKeyValueRow[] = [
+    { label: 'Evaluation perspective', value: perspectiveLabel },
     { label: 'Name of work', value: tenderTitle },
     { label: 'Tender ref. / ID', value: tenderRef },
     { label: 'Source file', value: filename },
@@ -770,10 +775,16 @@ export function buildEligibilityExcelViewModel(
     { label: 'Recommendation', value: cleanStr(perspective?.recommendation || report?.recommendation, 'Review criteria details before bidding.') },
   ];
 
-  // Section 7: Joint Venture
+  // Section 7: Joint Venture (perspective-aware constitution + policy rules)
   const jvRules: ExcelJvRuleRow[] = [];
-  if (Array.isArray(report?.jv_rules_audit) && report.jv_rules_audit.length > 0) {
-    for (const r of report.jv_rules_audit) {
+  const rawJvRulesAudit =
+    Array.isArray(perspective?.jvRulesAudit) && perspective.jvRulesAudit.length > 0
+      ? perspective.jvRulesAudit
+      : Array.isArray(report?.jv_rules_audit) && report.jv_rules_audit.length > 0
+        ? report.jv_rules_audit
+        : null;
+  if (rawJvRulesAudit) {
+    for (const r of rawJvRulesAudit) {
       jvRules.push({
         rule: cleanStr(r?.rule, 'JV Rule'),
         requirement: cleanStr(r?.requirement, 'Not stated'),
@@ -936,7 +947,7 @@ export function buildEligibilityExcelViewModel(
     { label: 'Document page coverage', value: cleanStr(perspective?.dynamicPageRange || telemetry?.pageRange, 'All extracted pages') },
     { label: 'Completeness gate', value: ca ? (ca.isComplete ? 'COMPLETE' : 'INCOMPLETE') : 'Evaluated' },
     { label: 'Verification model', value: modelsUsed.length > 0 ? modelsUsed.join(', ') : cleanStr(telemetry?.modelUsed, 'gemini-3.1-flash-lite') },
-    { label: 'Evaluation mode', value: cleanStr(perspective?.entityName, 'Desire Energy Standalone') },
+    { label: 'Evaluation mode', value: cleanStr(perspective?.perspectiveLabel || perspective?.entityName, 'Desire Energy Standalone') },
     {
       label: 'Build / Environment',
       value: `${cleanStr(report?.build_info?.commit_sha || report?.build_info?.commit_hash, 'local')} (${cleanStr(report?.build_info?.vercel_env, 'preview')})`,
