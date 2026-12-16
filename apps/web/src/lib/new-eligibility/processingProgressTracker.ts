@@ -46,8 +46,10 @@ export interface TenderProcessingProgressSnapshot {
   totalPages: number;
   pagesProcessed: number;
   pagesPending: number;
-  /** Unambiguous page accounting fields (Phase D4.4.39): failed pages NEVER count as successfully extracted. */
+  /** Unambiguous page accounting fields (Phase D4.4.39 / D4.4.63): failed pages NEVER count as successfully extracted. */
   pagesExtractedSuccessfully?: number;
+  /** Pages locally reviewed with terminal disposition `REVIEWED_NO_CRITERIA` (distinct from Gemini-extracted pages). */
+  pagesLocallyReviewed?: number;
   pagesRetryPending?: number;
   pagesFailed?: number;
   pagesUnresolved?: number;
@@ -107,6 +109,7 @@ export class ProcessingProgressTracker {
   private readonly filename: string;
   private totalPages = 0;
   private readonly completedPages = new Set<number>();
+  private readonly locallyReviewedPages = new Set<number>();
   private readonly failedPages = new Set<number>();
   private readonly retryPendingPages = new Set<number>();
   private totalBatches = 0;
@@ -227,9 +230,37 @@ export class ProcessingProgressTracker {
         }
       }
     }
-    if (restoredBatchCount > 0) {
+
+    // D4.4.63: Account for valid terminal locally-reviewed page dispositions (`REVIEWED_NO_CRITERIA`)
+    // that were not placed into Gemini batches, without double-counting or masking FAILED/UNREADABLE/PENDING pages.
+    if (state.pageDispositions && this.totalPages > 0) {
+      for (let p = 1; p <= this.totalPages; p++) {
+        const disp = state.pageDispositions[p];
+        if (disp === 'FAILED' || disp === 'UNREADABLE') {
+          this.completedPages.delete(p);
+          this.locallyReviewedPages.delete(p);
+          this.retryPendingPages.delete(p);
+          this.failedPages.add(p);
+        } else if (
+          disp === 'REVIEWED_NO_CRITERIA' &&
+          !this.failedPages.has(p) &&
+          !this.retryPendingPages.has(p)
+        ) {
+          if (!this.completedPages.has(p)) {
+            this.locallyReviewedPages.add(p);
+            this.completedPages.add(p);
+          }
+        }
+      }
+    }
+
+    if (restoredBatchCount > 0 || this.locallyReviewedPages.size > 0) {
       this.resumedFromCheckpoint = true;
-      this.statusMessage = `Resumed from saved checkpoint (${this.completedPages.size}/${this.totalPages} pages already processed).`;
+      const localSuffix =
+        this.locallyReviewedPages.size > 0
+          ? ` (${this.locallyReviewedPages.size} locally reviewed with no criteria)`
+          : '';
+      this.statusMessage = `Resumed from saved checkpoint (${this.completedPages.size}/${this.totalPages} pages accounted${localSuffix}).`;
     }
     return this.emit();
   }
@@ -446,6 +477,7 @@ export class ProcessingProgressTracker {
       pagesProcessed,
       pagesPending,
       pagesExtractedSuccessfully,
+      pagesLocallyReviewed: this.locallyReviewedPages.size,
       pagesRetryPending,
       pagesFailed,
       pagesUnresolved,

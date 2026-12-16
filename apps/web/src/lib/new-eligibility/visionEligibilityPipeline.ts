@@ -22,6 +22,7 @@ import {
 } from './pdfPageTriage';
 import {
   extractResumableMultiBatchDocument,
+  normalizeGranularParameterKey,
   type GeminiVisionOptions,
   type ResumableExtractionOptions,
   type ResumableExtractionResult,
@@ -507,11 +508,14 @@ export async function runVisionEligibilityPipeline(
   const triagePageMap = new Map(triage.pages.map((p) => [p.pageNumber, p]));
 
   // 3. Cross-Page Conflict Detection across all extracted clauses
+  const normalizedClauseParameterKeys = extractionResult.extraction.all_clauses.map((c) =>
+    normalizeGranularParameterKey(c)
+  );
   const conflictInputs: ConflictClauseInput[] = extractionResult.extraction.all_clauses.map(
     (c, idx) => ({
       id: `CRIT_${String(idx + 1).padStart(2, '0')}`,
       criterionType: c.criterion_type,
-      parameterKey: c.parameter_key,
+      parameterKey: normalizedClauseParameterKeys[idx],
       clauseNumber: c.clause_number,
       sourcePage: c.source_page,
       title: c.summary,
@@ -574,7 +578,7 @@ export async function runVisionEligibilityPipeline(
         verbatimQuote: c.verbatim_quote,
         summary: c.summary,
         materiality: c.materiality,
-        parameterKey: c.parameter_key ?? undefined,
+        parameterKey: normalizedClauseParameterKeys[idx] ?? undefined,
         extractedNumericValue: c.extracted_numeric_value,
         extractedUnit: c.extracted_unit,
         tableIdentifier: c.table_identifier ?? undefined,
@@ -608,7 +612,7 @@ export async function runVisionEligibilityPipeline(
     verifiedCriteria.push({
       criterionId,
       criterionType: c.criterion_type,
-      parameterKey: c.parameter_key ?? undefined,
+      parameterKey: normalizedClauseParameterKeys[idx] ?? undefined,
       clauseNumber: c.clause_number ?? undefined,
       sourcePage: c.source_page,
       summary: c.summary,

@@ -59,6 +59,210 @@ export interface CrossPageConflictReport {
   auditNotes: string[];
 }
 
+export interface ParameterKeyClassificationInput {
+  parameterKey?: string | null;
+  clauseNumber?: string | null;
+  title?: string | null;
+  summary?: string | null;
+  verbatimQuote?: string | null;
+}
+
+const REFINABLE_COARSE_KEYS = new Set([
+  '',
+  'other',
+  'others',
+  'general',
+  'document',
+  'submission',
+  'bid_submission',
+  'eligibility',
+  'qualification',
+  'contract_term',
+]);
+
+const OM_LIKE_KEYS = new Set([
+  'om_experience',
+  'o_and_m',
+  'o_m',
+  'operation_and_maintenance',
+  'operation_maintenance',
+]);
+
+/**
+ * Deterministically separates commonly misgrouped parameter keys (Phase D4.4.64):
+ *  - Defect Liability Period (`defect_liability_period`) vs O&M (`om_experience`)
+ *  - Contractor Class Registration (`contractor_registration`) vs E-Procurement Portal
+ *    (`e_procurement_portal`) and Digital Signature (`digital_signature`)
+ *  - Power of Attorney (`power_of_attorney`) vs E-Procurement Portal / Digital Signature
+ *
+ * Preserves already-specific unrelated custom keys untouched.
+ */
+export function refineMisclassifiedParameterKey(
+  input: ParameterKeyClassificationInput
+): string | null {
+  const existing = String(input.parameterKey || '').trim().toLowerCase();
+  const summaryText = `${input.title || ''} ${input.summary || ''}`.toLowerCase();
+  const fullText = `${input.clauseNumber || ''} ${input.title || ''} ${input.summary || ''} ${input.verbatimQuote || ''}`.toLowerCase();
+
+  const mentionsDlp = /\bdefects?\s+liability\s+period\b|\bdlp\b/i.test(fullText);
+  const mentionsOm =
+    /\b(?:operation\s*(?:&|and)\s*maintenance|comprehensive\s+o\s*&\s*m|o\s*&\s*m\s*(?:period|experience|works?|of\s+entire|for\s+\d+)|annual\s+o\s*&\s*m)\b/i.test(
+      fullText
+    );
+  const summaryFocusesOnDlp =
+    /\bdefects?\s+liability\s+period\b|\bdlp\b/i.test(summaryText) &&
+    !/\b(?:operation\s*(?:&|and)\s*maintenance|o\s*&\s*m)\b/i.test(summaryText);
+
+  const mentionsPowerOfAttorney = /\bpower\s+of\s+attorney\b|\bpoa\b/i.test(fullText);
+  const mentionsContractorClassReg =
+    /\b(?:approved\s+contractor|engineering\s+contractor|contractor(?:'s|’s|s)?\s+registration|registered\s+(?:contractor|in\s+the\s+required\s+class)|certificate\s+of\s+registration\s+as\s+(?:approved\s+contractor|in\s+concerned\s+state))\b/i.test(
+      fullText
+    ) ||
+    /(?:class\s*[-–:]?\s*["'“”]?(?:aa|a|b|c|d|e|i{1,3}|iv|v|special|super)\b|["'“”](?:aa|a|b|c|d|e)["'“”]\s*class\b|\b(?:aa|b|c|d|special|super)\s*[-–]?\s*class\b)/i.test(
+      fullText
+    );
+  const mentionsEProcurementPortal =
+    /\b(?:e[- ]?procurement|e[- ]?tender(?:ing)?|online\s+tender(?:ing|s)?|bidding\s+portal|tender\s+portal|nprocure|nproucre|eprocure|cppp)\b/i.test(
+      fullText
+    ) ||
+    /\bregister(?:ed|ing)?\s+(?:with|on)\s+(?:www\.)?[a-z0-9.-]+\.(?:com|in|gov\.in|nic\.in)\b/i.test(
+      fullText
+    ) ||
+    /\bportal\b[^.]{0,80}\b(?:register|registration|participat|unique\s+id(?:entification)?|digital\s+(?:signature|certificate))\b/i.test(
+      fullText
+    ) ||
+    /\b(?:register|registration)\b[^.]{0,60}\b(?:on|with)\s+(?:the\s+)?portal\b/i.test(fullText);
+  const mentionsDigitalSignature =
+    /\b(?:digital\s+signature(?:\s+certificate)?|digitally\s+signed\s+documents?|digital\s+certificate|\bdsc\b|information\s+technology\s+act[- ]*2000|\bit\s+act[- ]*2000\b|encrypted\s+message\s+digest|hash\s+algorithm)\b/i.test(
+      fullText
+    );
+
+  // 1. O&M vs Defect Liability Period (DLP)
+  if (OM_LIKE_KEYS.has(existing) || REFINABLE_COARSE_KEYS.has(existing)) {
+    if ((mentionsDlp && !mentionsOm) || summaryFocusesOnDlp) {
+      return 'defect_liability_period';
+    }
+  }
+  if (existing === 'defect_liability_period' && mentionsOm && !mentionsDlp) {
+    return 'om_experience';
+  }
+
+  // 2. Contractor Registration vs E-Procurement Portal / Digital Signature
+  if (existing === 'contractor_registration' || existing === 'contractor_registration_aa') {
+    if (!mentionsContractorClassReg) {
+      if (mentionsEProcurementPortal) return 'e_procurement_portal';
+      if (mentionsDigitalSignature) return 'digital_signature';
+    }
+    return existing;
+  }
+
+  // 3. Power of Attorney vs E-Procurement Portal / Digital Signature
+  if (existing === 'power_of_attorney') {
+    if (!mentionsPowerOfAttorney) {
+      if (mentionsEProcurementPortal) return 'e_procurement_portal';
+      if (mentionsDigitalSignature) return 'digital_signature';
+    }
+    return existing;
+  }
+
+  // 4. Coarse/empty keys for POA, Contractor Registration, Portal, and Digital Signature
+  if (REFINABLE_COARSE_KEYS.has(existing)) {
+    if (mentionsPowerOfAttorney) return 'power_of_attorney';
+    if (mentionsContractorClassReg) return 'contractor_registration';
+    if (mentionsEProcurementPortal) return 'e_procurement_portal';
+    if (mentionsDigitalSignature) return 'digital_signature';
+  }
+
+  return existing || null;
+}
+
+function normalizeDurationToMonths(value: number, unit?: string | null): number | null {
+  const u = String(unit || '').trim().toLowerCase();
+  if (/^(?:years?|yrs?\.?)$/.test(u)) return value * 12;
+  if (/^(?:months?|mos?\.?)$/.test(u)) return value;
+  return null;
+}
+
+function extractStampPaperRupees(text: string): number | null {
+  const m = text.match(/(?:rs\.?|inr|₹)\s*([0-9,]+(?:\.\d+)?)/i);
+  if (!m) return null;
+  const parsed = Number(m[1].replace(/,/g, ''));
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function extractNotRequiredPolarity(text: string, subjectPattern: RegExp): 'NOT_REQUIRED' | 'REQUIRED' {
+  if (
+    new RegExp(
+      `(?:${subjectPattern.source})[^.]{0,60}\\b(?:not\\s+required|not\\s+mandatory|exempt(?:ed)?|waived|dispensed\\s+with)\\b`,
+      'i'
+    ).test(text) ||
+    new RegExp(
+      `\\b(?:no|not\\s+requiring|exempt(?:ed)?\\s+from)\\s+(?:${subjectPattern.source})`,
+      'i'
+    ).test(text)
+  ) {
+    return 'NOT_REQUIRED';
+  }
+  return 'REQUIRED';
+}
+
+function extractPoaSignature(c: ConflictClauseInput): {
+  stampPaperRupees: number | null;
+  notarized: 'REQUIRED' | 'NOT_REQUIRED' | null;
+  requirement: 'REQUIRED' | 'NOT_REQUIRED';
+} {
+  const text = `${c.title || ''} ${c.summary || ''} ${c.verbatimQuote || ''}`.toLowerCase();
+  const stampPaperRupees = extractStampPaperRupees(text);
+  let notarized: 'REQUIRED' | 'NOT_REQUIRED' | null = null;
+  if (/\b(?:not\s+notari[sz]ed|notari[sz]ation\s+not\s+required|unnotari[sz]ed)\b/i.test(text)) {
+    notarized = 'NOT_REQUIRED';
+  } else if (/\b(?:notari[sz]ed|notary\s+public|duly\s+notari[sz]ed)\b/i.test(text)) {
+    notarized = 'REQUIRED';
+  }
+  const requirement = extractNotRequiredPolarity(text, /power\s+of\s+attorney|poa/);
+  return { stampPaperRupees, notarized, requirement };
+}
+
+function extractContractorRegistrationClasses(c: ConflictClauseInput): {
+  classes: string[];
+  requirement: 'REQUIRED' | 'NOT_REQUIRED';
+} {
+  const text = `${c.title || ''} ${c.summary || ''} ${c.verbatimQuote || ''}`;
+  const found = new Set<string>();
+  const re =
+    /(?:class\s*[-–:]?\s*["'“”]?(aa|a|b|c|d|e|i{1,3}|iv|v|special|super)\b|["'“”](aa|a|b|c|d|e)["'“”]\s*class\b|\b(aa|b|c|d|special|super)\s*[-–]?\s*class\b)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const token = (match[1] || match[2] || match[3] || '').trim().toUpperCase();
+    if (token) found.add(token);
+  }
+  const requirement = extractNotRequiredPolarity(
+    text.toLowerCase(),
+    /contractor(?:'s|’s|s)?\s+registration|registration\s+certificate|class\s+registration/
+  );
+  return { classes: Array.from(found).sort(), requirement };
+}
+
+function extractDigitalOrPortalSignature(c: ConflictClauseInput): {
+  dscClasses: string[];
+  requirement: 'REQUIRED' | 'NOT_REQUIRED';
+} {
+  const text = `${c.title || ''} ${c.summary || ''} ${c.verbatimQuote || ''}`;
+  const found = new Set<string>();
+  const re = /\bclass\s*[-–]?\s*(2|3|ii|iii)\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const raw = match[1].toUpperCase();
+    const norm = raw === 'II' ? '2' : raw === 'III' ? '3' : raw;
+    found.add(`CLASS-${norm}`);
+  }
+  const requirement = extractNotRequiredPolarity(
+    text.toLowerCase(),
+    /portal\s+registration|digital\s+(?:signature|certificate)|dsc/
+  );
+  return { dscClasses: Array.from(found).sort(), requirement };
+}
+
 function isCorrigendumClause(c: ConflictClauseInput): boolean {
   if (c.isAddendum) return true;
   const cn = String(c.clauseNumber || '').toLowerCase();
@@ -80,7 +284,11 @@ function formatClauseValue(c: ConflictClauseInput): string {
  * Checks whether two clause extractions represent the same requirement threshold/policy,
  * accounting for Indian currency conversion (Crores <-> Lakhs <-> INR).
  */
-export function areConflictValuesEquivalent(a: ConflictClauseInput, b: ConflictClauseInput): boolean {
+export function areConflictValuesEquivalent(
+  a: ConflictClauseInput,
+  b: ConflictClauseInput,
+  resolvedParamKey?: string
+): boolean {
   // Policy value comparison if present
   if (a.normalizedPolicyValue || b.normalizedPolicyValue) {
     const pa = String(a.normalizedPolicyValue || '').trim().toLowerCase();
@@ -100,6 +308,44 @@ export function areConflictValuesEquivalent(a: ConflictClauseInput, b: ConflictC
   const bHasNum = b.extractedNumericValue !== null && b.extractedNumericValue !== undefined;
 
   if (!aHasNum && !bHasNum) {
+    const key = (
+      resolvedParamKey ||
+      refineMisclassifiedParameterKey(a) ||
+      refineMisclassifiedParameterKey(b) ||
+      ''
+    ).toLowerCase();
+
+    if (key === 'power_of_attorney') {
+      const sigA = extractPoaSignature(a);
+      const sigB = extractPoaSignature(b);
+      if (sigA.requirement !== sigB.requirement) return false;
+      if (sigA.notarized && sigB.notarized && sigA.notarized !== sigB.notarized) return false;
+      if (sigA.stampPaperRupees !== null && sigB.stampPaperRupees !== null) {
+        return Math.abs(sigA.stampPaperRupees - sigB.stampPaperRupees) <= 1;
+      }
+      return true;
+    }
+
+    if (key === 'contractor_registration' || key === 'contractor_registration_aa') {
+      const sigA = extractContractorRegistrationClasses(a);
+      const sigB = extractContractorRegistrationClasses(b);
+      if (sigA.requirement !== sigB.requirement) return false;
+      if (sigA.classes.length > 0 && sigB.classes.length > 0) {
+        return sigA.classes.some(cls => sigB.classes.includes(cls));
+      }
+      return true;
+    }
+
+    if (key === 'e_procurement_portal' || key === 'digital_signature') {
+      const sigA = extractDigitalOrPortalSignature(a);
+      const sigB = extractDigitalOrPortalSignature(b);
+      if (sigA.requirement !== sigB.requirement) return false;
+      if (sigA.dscClasses.length > 0 && sigB.dscClasses.length > 0) {
+        return sigA.dscClasses.some(cls => sigB.dscClasses.includes(cls));
+      }
+      return true;
+    }
+
     // Compare normalized summary if neither carries numbers or policy codes
     return a.summary.trim().toLowerCase() === b.summary.trim().toLowerCase();
   }
@@ -119,6 +365,12 @@ export function areConflictValuesEquivalent(a: ConflictClauseInput, b: ConflictC
     return Math.abs(aRupees - bRupees) <= tol;
   }
 
+  const aMonths = normalizeDurationToMonths(aVal, a.extractedUnit);
+  const bMonths = normalizeDurationToMonths(bVal, b.extractedUnit);
+  if (aMonths !== null && bMonths !== null) {
+    return Math.abs(aMonths - bMonths) < 0.05;
+  }
+
   const unitA = String(a.extractedUnit || '').trim().toLowerCase();
   const unitB = String(b.extractedUnit || '').trim().toLowerCase();
   if (unitA && unitB && unitA !== unitB) {
@@ -128,10 +380,15 @@ export function areConflictValuesEquivalent(a: ConflictClauseInput, b: ConflictC
   return Math.abs(aVal - bVal) < 0.05;
 }
 
-function clusterDistinctValues(clauses: ConflictClauseInput[]): ConflictClauseInput[][] {
+function clusterDistinctValues(
+  clauses: ConflictClauseInput[],
+  resolvedParamKey?: string
+): ConflictClauseInput[][] {
   const clusters: ConflictClauseInput[][] = [];
   for (const c of clauses) {
-    const existing = clusters.find(cl => areConflictValuesEquivalent(cl[0], c));
+    const existing = clusters.find(cl =>
+      cl.every(member => areConflictValuesEquivalent(member, c, resolvedParamKey))
+    );
     if (existing) existing.push(c);
     else clusters.push([c]);
   }
@@ -184,7 +441,7 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
   const rawGrouped = new Map<string, ConflictClauseInput[]>();
 
   for (const c of clauses) {
-    const key = String(c.parameterKey || '').trim().toLowerCase();
+    const key = String(refineMisclassifiedParameterKey(c) || '').trim().toLowerCase();
     if (!key) continue;
     if (!rawGrouped.has(key)) rawGrouped.set(key, []);
     rawGrouped.get(key)!.push(c);
@@ -222,7 +479,38 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
     const numericItems = rawItems.filter(
       c => typeof c.extractedNumericValue === 'number' && Number.isFinite(c.extractedNumericValue)
     );
-    const items = numericItems.length >= 1 ? numericItems : rawItems;
+    let items = numericItems.length >= 1 ? numericItems : rawItems;
+
+    // D4.4.64: For non-numeric POA / registration / portal / DSC groups, restrict comparison to
+    // clauses carrying explicit constraints whenever no polarity contradiction exists, so generic
+    // supporting clauses never mask a genuine stamp-paper or class conflict.
+    if (numericItems.length === 0) {
+      if (paramKey === 'power_of_attorney') {
+        const sigs = items.map(c => ({ c, sig: extractPoaSignature(c) }));
+        const hasPolarityDiff =
+          sigs.some(s => s.sig.requirement === 'NOT_REQUIRED') ||
+          sigs.some(s => s.sig.notarized === 'NOT_REQUIRED');
+        if (!hasPolarityDiff) {
+          const withStamp = sigs.filter(s => s.sig.stampPaperRupees !== null).map(s => s.c);
+          if (withStamp.length >= 2) items = withStamp;
+        }
+      } else if (paramKey === 'contractor_registration' || paramKey === 'contractor_registration_aa') {
+        const sigs = items.map(c => ({ c, sig: extractContractorRegistrationClasses(c) }));
+        const hasPolarityDiff = sigs.some(s => s.sig.requirement === 'NOT_REQUIRED');
+        if (!hasPolarityDiff) {
+          const withClass = sigs.filter(s => s.sig.classes.length > 0).map(s => s.c);
+          if (withClass.length >= 2) items = withClass;
+        }
+      } else if (paramKey === 'e_procurement_portal' || paramKey === 'digital_signature') {
+        const sigs = items.map(c => ({ c, sig: extractDigitalOrPortalSignature(c) }));
+        const hasPolarityDiff = sigs.some(s => s.sig.requirement === 'NOT_REQUIRED');
+        if (!hasPolarityDiff) {
+          const withDscClass = sigs.filter(s => s.sig.dscClasses.length > 0).map(s => s.c);
+          if (withDscClass.length >= 2) items = withDscClass;
+        }
+      }
+    }
+
     if (items.length < 2) continue;
 
     // P1-1 (D4.4.57): Complementary JV policy clauses across different pages (e.g. Clause 34 p.46
@@ -281,7 +569,7 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
       continue;
     }
 
-    const allClusters = clusterDistinctValues(items);
+    const allClusters = clusterDistinctValues(items, paramKey);
     if (allClusters.length <= 1) {
       // Multi-page restatement with equivalent values (e.g. 4 Cr and 400 Lakhs) -> consistent!
       continue;
@@ -300,11 +588,13 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
       const topAddenda = sortedAddenda.filter(a =>
         topSeq !== null ? a.corrigendumSequence === topSeq : a.sourcePage === topPage
       );
-      const topClusters = clusterDistinctValues(topAddenda);
+      const topClusters = clusterDistinctValues(topAddenda, paramKey);
 
       if (topClusters.length === 1) {
         const effectiveClause = topAddenda[0];
-        const supersededClauses = items.filter(c => c !== effectiveClause && !areConflictValuesEquivalent(c, effectiveClause));
+        const supersededClauses = items.filter(
+          c => c !== effectiveClause && !areConflictValuesEquivalent(c, effectiveClause, paramKey)
+        );
         const pages = Array.from(new Set(items.map(c => c.sourcePage))).sort((a, b) => a - b);
 
         corrigendumOverrides.push({
@@ -342,7 +632,7 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
     }
 
     // Case C: Base tender contains conflicting values across pages (excluding same alternative group)
-    const baseClusters = clusterDistinctValues(baseItems);
+    const baseClusters = clusterDistinctValues(baseItems, paramKey);
     if (baseClusters.length > 1) {
       const pages = Array.from(new Set(baseItems.map(c => c.sourcePage))).sort((a, b) => a - b);
       const desc = baseClusters

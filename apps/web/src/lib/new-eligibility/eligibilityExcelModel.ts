@@ -689,10 +689,14 @@ export function buildEligibilityExcelViewModel(
   const hd = perspective?.headerDetails || {};
   const hs = report?.header_summary || {};
   const jvEval = report?.jv_evaluation;
-  const jvPolicyStatus = cleanStr(jvEval?.policyStatus || perspective?.jvResolution?.policyStatus, 'NOT_SPECIFIED');
+  const jvPolicyStatus = cleanStr(perspective?.jvResolution?.policyStatus || jvEval?.policyStatus, 'NOT_SPECIFIED');
+  const isStandalonePerspective =
+    perspective?.activePerspectiveKey === 'desire' || perspective?.activePerspectiveKey === 'jv';
   const jvPolicySummary = cleanStr(
-    jvEval?.reason || perspective?.jvResolution?.policyNotice,
-    'Joint venture policy not explicitly stated in extracted clauses.'
+    perspective?.jvResolution?.policyNotice || (isStandalonePerspective ? '' : jvEval?.reason),
+    isStandalonePerspective
+      ? `Standalone evaluation — ${cleanStr(perspective?.entityName, 'Single Bidder')}. Tender JV policy: ${jvPolicyStatus}. No consortium active in this perspective.`
+      : 'Joint venture policy not explicitly stated in extracted clauses.'
   );
 
   const completionStr = cleanStr(hd.completionPeriod || hs.completion_period, 'Not stated');
@@ -709,6 +713,13 @@ export function buildEligibilityExcelViewModel(
     { label: 'Source file', value: filename },
     { label: 'Project category', value: cleanStr(report?.project_category, 'Not stated') },
     { label: 'Estimated cost / Tender value', value: cleanStr(hd.tenderValue || hs.tender_value, 'Not stated') },
+    ...(hd.minimumRequiredBidCapacity
+      ? [
+          { label: 'Minimum required bid capacity', value: cleanStr(hd.minimumRequiredBidCapacity, 'At least Estimated Cost') },
+          { label: 'Bid capacity formula', value: cleanStr(hd.bidCapacityFormula, 'As per tender clause') },
+          { label: 'Actual bidder available bid capacity', value: cleanStr(hd.actualBidderBidCapacity, 'Cannot check — pending verified commitments (B)') },
+        ]
+      : []),
     { label: 'EMD / Bid security', value: cleanStr(hd.emd || hs.emd, 'Not stated') },
     { label: 'Tender fee', value: cleanStr(hd.fee || hs.tender_fee, 'Not stated') },
     { label: 'Security deposit / PBG', value: cleanStr(hd.pbg || hs.pbg, 'Not stated') },
@@ -716,7 +727,7 @@ export function buildEligibilityExcelViewModel(
     { label: 'Completion / O&M period', value: `${completionStr} | O&M: ${omStr}` },
     { label: 'Defect liability period', value: cleanStr(hd.defectLiability || hs.defect_liability, 'Not stated') },
     { label: 'Pre-bid / Publish & due date', value: `Pre-bid: ${cleanStr(hd.preBidDate, 'Not stated')} | Publish/Due: ${cleanStr(hd.publishDate, 'Not stated')}` },
-    { label: 'Joint venture policy', value: `${jvPolicyStatus} — ${jvPolicySummary}` },
+    { label: 'Joint venture policy', value: isStandalonePerspective ? jvPolicySummary : `${jvPolicyStatus} — ${jvPolicySummary}` },
   ];
 
   // Section 2: Result summary
@@ -775,12 +786,12 @@ export function buildEligibilityExcelViewModel(
     { label: 'Recommendation', value: cleanStr(perspective?.recommendation || report?.recommendation, 'Review criteria details before bidding.') },
   ];
 
-  // Section 7: Joint Venture (perspective-aware constitution + policy rules)
+  // Section 7: Joint Venture (perspective-aware — never leak Combined consortium into Option 1 / Option 2)
   const jvRules: ExcelJvRuleRow[] = [];
   const rawJvRulesAudit =
     Array.isArray(perspective?.jvRulesAudit) && perspective.jvRulesAudit.length > 0
       ? perspective.jvRulesAudit
-      : Array.isArray(report?.jv_rules_audit) && report.jv_rules_audit.length > 0
+      : !isStandalonePerspective && Array.isArray(report?.jv_rules_audit) && report.jv_rules_audit.length > 0
         ? report.jv_rules_audit
         : null;
   if (rawJvRulesAudit) {

@@ -22,6 +22,7 @@ import type {
   PageDetectedCategory
 } from './dbTypes';
 import { normalizeTextForSearch } from './pdfTextSelector';
+import { refineMisclassifiedParameterKey } from './crossPageConflictDetector';
 import {
   verifyDeveloperApiFreeTier,
   enforceBillingGate,
@@ -673,7 +674,7 @@ STRICT EXTRACTION RULES:
 3. NEVER drop structurally blank cells — emit { "value": "", "is_empty_structural": true, "col_span": 1, "row_span": 1 } so values stay in their true columns.
 4. Preserve exact unrounded numbers, units, percentages, dates, and currency labels ("Cr", "Lakhs", "INR", "MLD", "km", "%"), plus "required_period", "reference_period", "measurement_conditions", every table footnote / qualifying note marker (*, Note 1, Note 2) and any Corrigendum / Addendum amendment reference.
 5. Extract each genuinely distinct eligibility/submission/contract requirement separately with exact clause number, page number, and word-for-word quotation; avoid emitting duplicate criteria when the identical condition repeats across sections. Never infer or mark a requirement as PASS.
-6. GRANULAR PARAMETER KEYS & ALTERNATIVES (CRITICAL): Assign a distinct, specific "parameter_key" to EVERY independent criterion (e.g. "annual_turnover", "net_worth", "net_cash_accrual", "net_working_capital", "bid_capacity", "similar_work_value", "physical_metallic_pipeline", "physical_non_metallic_pipeline", "physical_pumping_machinery", "physical_wtp", "physical_esr", "physical_storage_sump", "physical_intake_well", "om_experience", "assured_pipe_supply_mou", "contractor_registration", "key_personnel", "jv_policy"). NEVER collapse multiple physical criteria under a generic key like "similar_work" or "physical_qualification".
+6. GRANULAR PARAMETER KEYS & ALTERNATIVES (CRITICAL): Assign a distinct, specific "parameter_key" to EVERY independent criterion (e.g. "annual_turnover", "net_worth", "net_cash_accrual", "net_working_capital", "bid_capacity", "similar_work_value", "physical_metallic_pipeline", "physical_non_metallic_pipeline", "physical_pumping_machinery", "physical_wtp", "physical_esr", "physical_storage_sump", "physical_intake_well", "om_experience", "defect_liability_period", "assured_pipe_supply_mou", "contractor_registration", "e_procurement_portal", "digital_signature", "power_of_attorney", "key_personnel", "jv_policy"). NEVER collapse multiple physical criteria under a generic key like "similar_work" or "physical_qualification", and NEVER group Defect Liability Period under "om_experience" or e-procurement portal / digital signature clauses under "contractor_registration" or "power_of_attorney".
 7. When a clause provides mutually alternative qualification routes (e.g. "1 work >= 60% OR 2 works >= 35% each OR 3 works >= 25% each"), emit EACH alternative as its own extracted_clauses entry sharing the SAME "alternative_group_id" (e.g. "similar_work_value_options") so no option is dropped. Extract Bid Capacity formulas, all individual physical/O&M criteria, and mandatory Manufacturer MOU / Assured Pipe Supply declarations (e.g. Form-23/Form-24) as separate entries.
 6. If a digit, cell, or column alignment is blurry or uncertain, set "uncertainty_flag" to "UNCLEAR_SCAN" or "AMBIGUOUS_VALUE" with a brief "uncertainty_reason" — never guess a verified figure.
 7. Every "verbatim_quote" must appear word-for-word on that page (${startPage}..${endPage}). Group order: Financial first, Technical second, Others third.`;
@@ -1717,6 +1718,20 @@ export function normalizeGranularParameterKey(clause: Pick<
   const unit = String(clause.extracted_unit || '').trim().toLowerCase();
   const isCurrencyUnit = /^(?:inr|rs\.?|₹|cr(?:ore)?s?\.?|lakh(?:s)?|lac(?:s)?)$/.test(unit);
 
+  // Phase D4.4.64: Deterministically separate known misgrouped keys (DLP vs O&M,
+  // e-procurement portal / digital signature vs contractor_registration / power_of_attorney)
+  if (existing && !GENERIC_COARSE_PARAM_KEYS.has(existing)) {
+    const corrected = refineMisclassifiedParameterKey({
+      parameterKey: existing,
+      clauseNumber: clause.clause_number,
+      summary: clause.summary,
+      verbatimQuote: clause.verbatim_quote,
+    });
+    if (corrected && corrected !== existing) {
+      return corrected;
+    }
+  }
+
   // Only override when key is absent, coarse/generic, or clearly conflating monetary & physical dimensions
   const needsRefinement =
     GENERIC_COARSE_PARAM_KEYS.has(existing) ||
@@ -1773,6 +1788,17 @@ export function normalizeGranularParameterKey(clause: Pick<
     (isCurrencyUnit || /\b(?:rs\.?|₹|crore|cr|lakh|lac|%|estimated\s*cost)\b/i.test(text))
   ) {
     return 'similar_work_value';
+  }
+
+  // 6. Phase D4.4.64 fallback for coarse/empty keys (DLP, POA, Contractor Registration, Portal, Digital Signature)
+  const semanticFallback = refineMisclassifiedParameterKey({
+    parameterKey: existing,
+    clauseNumber: clause.clause_number,
+    summary: clause.summary,
+    verbatimQuote: clause.verbatim_quote,
+  });
+  if (semanticFallback && semanticFallback !== existing) {
+    return semanticFallback;
   }
 
   return existing || null;

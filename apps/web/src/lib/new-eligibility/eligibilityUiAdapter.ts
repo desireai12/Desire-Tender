@@ -372,6 +372,9 @@ export interface DerivedVisionPerspectiveData {
     omPeriod: string;
     preBidDate: string;
     publishDate: string;
+    minimumRequiredBidCapacity?: string;
+    bidCapacityFormula?: string;
+    actualBidderBidCapacity?: string;
   };
   dynamicPageRange: string;
   totalClauseCount: number;
@@ -431,6 +434,70 @@ function findClauseText(clauses: any[], keywords: string[], fallback: string): s
     }
   }
   return fallback;
+}
+
+/**
+ * D4.4.63: Extracts ONLY the Estimated Tender Value / ECV, strictly excluding
+ * Bid Capacity, Similar Work, EMD, Solvency, Turnover, Net Worth, or Security Deposit clauses.
+ */
+function findEstimatedTenderValueText(clauses: any[], fallback: string): string {
+  const isExcludedQualification = (c: any): boolean => {
+    const titleAndKey = `${c.parameter_key || ''} ${c.clause_title || ''} ${c.required_value || ''}`.toLowerCase();
+    return /\b(?:bid(?:ding)?\s*capacity|similar\s*(?:nature|work)|earnest\s*money|\bemd\b|solvency|annual\s*turnover|net\s*worth|net\s*cash\s*accrual|net\s*working\s*capital|security\s*deposit|\bpbg\b|performance\s*security)\b/i.test(
+      titleAndKey
+    );
+  };
+  const matchesTenderValue = (c: any): boolean => {
+    const text = `${c.parameter_key || ''} ${c.clause_title || ''} ${c.tender_requirement || ''}`.toLowerCase();
+    return /\b(?:estimated\s*(?:project\s*)?cost|estimated\s*tender\s*value|tender\s*value|\becv\b|cost\s*put\s*to\s*tender)\b/i.test(
+      text
+    );
+  };
+
+  // Prefer INFO / contract_term clauses first, then any non-excluded matching clause
+  const candidates = clauses.filter((c) => !isExcludedQualification(c) && matchesTenderValue(c));
+  const preferred =
+    candidates.find((c) => c.clause_group === 'contract_term' || c.evaluation_status === 'INFO') ||
+    candidates[0];
+  if (!preferred) return fallback;
+
+  const raw = fmtSafeVal(preferred.required_value || preferred.tender_requirement, fallback);
+  // If the clause has an explicit currency amount in INR/Rs/Cr, surface it cleanly
+  const moneyMatch = raw.match(/(?:₹|rs\.?|inr)\s*[\d,]+(?:\.\d+)?(?:\s*(?:cr(?:ore)?s?|lakhs?|lacs?))?/i);
+  if (moneyMatch) {
+    return moneyMatch[0].trim();
+  }
+  return raw;
+}
+
+/**
+ * D4.4.63: Extracts distinct Bid Capacity metadata (required minimum, formula, actual bidder status)
+ * without ever inventing a calculated bidder capacity when supporting evidence (B) is missing.
+ */
+function findBidCapacityDetails(clauses: any[]): {
+  minimumRequiredBidCapacity?: string;
+  bidCapacityFormula?: string;
+  actualBidderBidCapacity?: string;
+} {
+  const bidCap = clauses.find((c) => {
+    const hay = `${c.parameter_key || ''} ${c.clause_title || ''} ${c.required_value || ''}`.toLowerCase();
+    return /\bbid(?:ding)?\s*capacity\b/i.test(hay);
+  });
+  if (!bidCap) return {};
+
+  const fullText = `${bidCap.tender_requirement || ''} ${bidCap.measurement_conditions || ''} ${bidCap.required_value || ''}`;
+  const formulaMatch = fullText.match(/\[?\(?\s*A\s*[×x*]\s*N\s*[×x*]\s*[\d.]+\s*\)?\s*[-–]\s*B\s*\]?/i);
+  const status = String(bidCap.evaluation_status || '').toUpperCase();
+  const actual =
+    status === 'PASS' || status === 'FAIL'
+      ? fmtSafeVal(bidCap.active_val, 'Verified')
+      : 'Cannot check — pending verified ongoing commitments (B)';
+
+  return {
+    minimumRequiredBidCapacity: fmtSafeVal(bidCap.required_value, 'At least Estimated Cost'),
+    bidCapacityFormula: formulaMatch ? formulaMatch[0].trim() : 'As per tender Bid Capacity clause',
+    actualBidderBidCapacity: actual,
+  };
 }
 
 function compactBadgeForPerspectiveReport(
@@ -676,11 +743,17 @@ export function deriveVisionPerspectiveData(
   }
 
   const baseHeader = report?.header_summary || {};
+  const bidCapDetails = findBidCapacityDetails(normalizedAll);
+  const rawBaseTenderVal = fmtSafeVal(baseHeader.tender_value, '');
+  const safeBaseTenderVal =
+    rawBaseTenderVal && !/\bbid(?:ding)?\s*capacity\b/i.test(rawBaseTenderVal)
+      ? rawBaseTenderVal
+      : '';
   const headerDetails = {
-    tenderValue: fmtSafeVal(
-      baseHeader.tender_value,
-      findClauseText(normalizedAll, ['estimated cost', 'tender value', 'ecv'], 'As per NIT Schedule')
-    ),
+    tenderValue:
+      safeBaseTenderVal ||
+      findEstimatedTenderValueText(normalizedAll, 'As per NIT Schedule'),
+    ...bidCapDetails,
     emd: fmtSafeVal(
       baseHeader.emd,
       findClauseText(normalizedAll, ['earnest money', 'emd'], 'As per NIT Document')
@@ -760,6 +833,22 @@ export function deriveVisionPerspectiveData(
         ? `${partnerDisplayName} Alone`
         : `Desire Energy + ${partnerDisplayName} (JV)`;
 
+  // D4.4.63: Keep tender JV policy and active evaluation perspective strictly separate.
+  // Standalone perspectives (Option 1 / Option 2) must NEVER display "JV Consortium Active".
+  const perspectivePolicyNotice =
+    effectiveOption === 'desire'
+      ? `Standalone evaluation — Desire Energy Alone. Tender JV policy: ${jvResolution.policyStatus}. No consortium active in this perspective.`
+      : effectiveOption === 'jv'
+        ? `Standalone evaluation — ${partnerDisplayName} Alone. Tender JV policy: ${jvResolution.policyStatus}. No consortium active in this perspective.`
+        : effectiveReport?.jv_evaluation?.reason ||
+          `Consortium evaluation — Desire Energy + ${partnerDisplayName} (Tender JV policy: ${jvResolution.policyStatus}). Evaluated using existing platform JV methodology.`;
+
+  const perspectiveJvResolution: JvSelectionResolution = {
+    ...jvResolution,
+    effectiveMode: effectiveOption,
+    policyNotice: perspectivePolicyNotice,
+  };
+
   return {
     isVisionReport: true,
     showPercentageScores: false,
@@ -768,8 +857,14 @@ export function deriveVisionPerspectiveData(
     badge: effectiveBadge,
     entityName,
     evaluatedEntities: effectiveReport?.evaluated_entities,
-    jvConstitution: effectiveReport?.jv_constitution ?? report?.perspectives?.combined?.jv_constitution ?? null,
-    jvRulesAudit: effectiveReport?.jv_rules_audit ?? report?.perspectives?.combined?.jv_rules_audit ?? null,
+    jvConstitution:
+      effectiveOption === 'combined'
+        ? (effectiveReport?.jv_constitution ?? report?.perspectives?.combined?.jv_constitution ?? null)
+        : null,
+    jvRulesAudit:
+      effectiveOption === 'combined'
+        ? (effectiveReport?.jv_rules_audit ?? report?.perspectives?.combined?.jv_rules_audit ?? null)
+        : null,
     verdict,
     overallVerdict,
     corporateQualificationStatus: corpStatus,
@@ -813,7 +908,7 @@ export function deriveVisionPerspectiveData(
     unreadablePages,
     hasUnresolvedConflicts,
     completenessBlocked,
-    jvResolution,
+    jvResolution: perspectiveJvResolution,
     referenceHints,
   };
 }
