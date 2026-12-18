@@ -96,6 +96,7 @@ export interface GenericTechnicalRule {
   title: string;
   ruleKind:
     | 'SIMILAR_WORK'
+    | 'OM_EXPERIENCE'
     | 'PHYSICAL_QUANTITY'
     | 'YEARS_IN_BUSINESS'
     | 'WORK_COMPLETION_CERT_AUTHORITY'
@@ -104,6 +105,7 @@ export interface GenericTechnicalRule {
     | 'EQUIPMENT'
     | 'PERSONNEL'
     | 'UNCLASSIFIED_TECHNICAL';
+  omMetricMode?: 'ANNUAL_PAYOUT' | 'PROJECT_COST';
   similarWorkMode?: 'SINGLE_WORK' | 'TWO_WORKS' | 'THREE_WORKS' | 'CUMULATIVE_VALUE';
   minWorkValueCr?: number | null;
   minWorksCount?: number;
@@ -1742,6 +1744,112 @@ function evaluateTechnicalRule(
     };
   }
 
+  // D4.4.68: Dedicated O&M Experience evaluation (Option 1 project cost vs Option 2 annual O&M payout).
+  // Uses ONLY verified O&M project records (omValueCr / O&M scope), NEVER annual turnover or unrelated works.
+  if (rule.ruleKind === 'OM_EXPERIENCE') {
+    const reqCr = rule.minWorkValueCr ?? null;
+    const isAnnualPayout = rule.omMetricMode === 'ANNUAL_PAYOUT';
+    const modeLabel = isAnnualPayout ? 'Annual O&M Payout' : 'O&M Project Cost';
+    const reqSummary =
+      reqCr !== null && reqCr > 0
+        ? `${modeLabel} >= ₹${reqCr} Cr (${rule.title})`
+        : rule.title;
+
+    if (reqCr === null || !Number.isFinite(reqCr) || reqCr <= 0) {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: reqSummary,
+        companyEvidenceSummary: 'O&M experience threshold missing or non-positive.',
+        reasoning: 'Cannot determine: O&M qualification threshold could not be verified from tender clause.',
+        companyEvidenceRefs: [],
+      };
+    }
+
+    const bundlesToCheck =
+      partner !== null && jvPolicy.status === 'PERMITTED' ? [lead, partner] : [lead];
+
+    const matchingRefs: GenericEvaluatedItem['companyEvidenceRefs'] = [];
+    let bestVerifiedVal: number | null = null;
+    let bestEntityName = lead.companyName;
+    let sawAnyVerifiedOmMetric = false;
+
+    for (const bundle of bundlesToCheck) {
+      for (const work of bundle.similarWorks || []) {
+        if (!work.isVerified) continue;
+        if (rule.excludeSubcontracted !== false && work.isSubcontracted) continue;
+
+        const isOmProject =
+          (typeof work.omValueCr === 'number' && Number.isFinite(work.omValueCr) && work.omValueCr > 0) ||
+          /\b(?:o\s*&\s*m|operation\s*(?:&|and)\s*maintenance)\b/i.test(
+            `${work.projectName} ${work.scopeSummary} ${(work.scopeTags || []).join(' ')}`
+          );
+        if (!isOmProject) continue;
+
+        let metricVal: number | null = null;
+        if (isAnnualPayout) {
+          // Only use explicitly verified O&M payout value (never substitute total EPC contract value or turnover)
+          if (typeof work.omValueCr === 'number' && Number.isFinite(work.omValueCr) && work.omValueCr > 0) {
+            metricVal = work.omValueCr;
+          }
+        } else {
+          if (Number.isFinite(work.entityShareValueCr) && work.entityShareValueCr > 0) {
+            metricVal = work.entityShareValueCr;
+          }
+        }
+
+        if (metricVal === null) continue;
+        sawAnyVerifiedOmMetric = true;
+
+        if (bestVerifiedVal === null || metricVal > bestVerifiedVal) {
+          bestVerifiedVal = metricVal;
+          bestEntityName = bundle.companyName;
+        }
+        if (metricVal >= reqCr) {
+          matchingRefs.push({
+            recordId: work.recordId,
+            label: `${work.projectName} (${bundle.companyName})`,
+            sourceDocument: work.sourceDocument,
+            sourcePageOrRef: work.sourcePageOrRef,
+            verificationStatus: work.verificationStatus,
+            valueUsed: `₹${metricVal.toFixed(2)} Cr (${modeLabel})`,
+          });
+        }
+      }
+    }
+
+    if (matchingRefs.length > 0) {
+      return {
+        ...baseItem,
+        status: 'PASS',
+        requirementSummary: reqSummary,
+        companyEvidenceSummary: `${bestEntityName}: verified ${modeLabel} ₹${bestVerifiedVal!.toFixed(2)} Cr >= ₹${reqCr} Cr`,
+        reasoning: `Verified single-contract ${modeLabel} (₹${bestVerifiedVal!.toFixed(2)} Cr) satisfies >= ₹${reqCr} Cr.`,
+        companyEvidenceRefs: matchingRefs,
+      };
+    }
+
+    if (!sawAnyVerifiedOmMetric) {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: reqSummary,
+        companyEvidenceSummary: `No verified ${modeLabel} certificate present in company records.`,
+        reasoning: `Cannot determine: Verified ${modeLabel} evidence is unavailable; unrelated turnover or general construction value is not substituted.`,
+        companyEvidenceRefs: [],
+      };
+    }
+
+    return {
+      ...baseItem,
+      status: 'FAIL',
+      requirementSummary: reqSummary,
+      companyEvidenceSummary: `${bestEntityName}: highest verified ${modeLabel} is ₹${bestVerifiedVal!.toFixed(2)} Cr (below ₹${reqCr} Cr).`,
+      reasoning: `Highest verified single-contract ${modeLabel} (₹${bestVerifiedVal!.toFixed(2)} Cr) is below required ₹${reqCr} Cr.`,
+      companyEvidenceRefs: [],
+    };
+  }
+
   // D4.4.51: Physical quantity / diameter / capacity criteria require explicit matching physical evidence
   if (rule.ruleKind === 'PHYSICAL_QUANTITY') {
     const reqVal = rule.requiredPhysicalValue;
@@ -2826,7 +2934,9 @@ function evaluateOtherRule(
   rule: GenericOtherRule,
   lead: VerifiedCompanyKnowledgeBundle,
   partner: VerifiedCompanyKnowledgeBundle | null,
-  jvPolicy: GenericTenderJvPolicy
+  jvPolicy: GenericTenderJvPolicy,
+  jvConfig?: JvConsortiumConfig,
+  jvConstitution?: JvConstitutionValidationResult | null
 ): GenericEvaluatedItem {
   const domain: ReadinessDomain =
     rule.readinessDomain ??
@@ -2874,21 +2984,174 @@ function evaluateOtherRule(
 
   if (rule.ruleKind === 'JV_POLICY') {
     const partnerRequested = partner !== null;
-    const status: CriterionStatus =
-      !partnerRequested
-        ? 'PASS'
-        : jvPolicy.status === 'PERMITTED' && jvPolicy.financialFormula !== 'FORMULA_NOT_SPECIFIED'
-          ? 'PASS'
-          : 'FAIL';
 
+    // Phase D4.4.67: On standalone perspectives (Desire Alone OR Partner Alone), no active JV
+    // consortium exists. JV-specific clauses must NEVER auto-PASS or FAIL standalone bidders, and
+    // must use the actual evaluated company's identity (never hardcoded "Desire Alone").
+    if (!partnerRequested) {
+      return {
+        ...baseItem,
+        readinessDomain: 'CONTRACTUAL_INFO',
+        status: 'INFO',
+        requirementSummary: rule.title,
+        companyEvidenceSummary: `Standalone bid (${lead.companyName} Alone) — no active JV consortium in this perspective. Tender JV policy: ${jvPolicy.status}.`,
+        reasoning: `Not applicable to standalone evaluation of ${lead.companyName}. Tender JV policy is ${jvPolicy.status}; JV-specific clause recorded for reference only.`,
+        companyEvidenceRefs: [],
+      };
+    }
+
+    const consortiumLabel = `${lead.companyName} + ${partner.companyName}`;
+
+    if (jvPolicy.status === 'PROHIBITED') {
+      return {
+        ...baseItem,
+        status: 'FAIL',
+        requirementSummary: `JV Policy: PROHIBITED — ${rule.title}`,
+        companyEvidenceSummary: `JV Consortium (${consortiumLabel}) — Policy=PROHIBITED`,
+        reasoning: jvPolicy.reason,
+        companyEvidenceRefs: [],
+      };
+    }
+
+    if (jvPolicy.status === 'NOT_SPECIFIED') {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: `JV Policy: NOT_SPECIFIED — ${rule.title}`,
+        companyEvidenceSummary: `JV Consortium (${consortiumLabel}) — Policy=NOT_SPECIFIED (pooling blocked)`,
+        reasoning:
+          'CANNOT CHECK / NEEDS REVIEW: Tender does not explicitly specify JV permission; credential pooling is blocked pending verification.',
+        companyEvidenceRefs: [],
+      };
+    }
+
+    // Tender JV policy is PERMITTED — evaluate each JV clause on its actual scope rather than
+    // blanket-PASSing or blanket-FAILing all JV criteria.
+    const clauseText = `${rule.title || ''} ${rule.verbatimQuote || ''}`.toLowerCase();
+
+    // 1. JV Agreement Boilerplate / Contractual Clauses (e.g. Form-22 insurance, consent, default, confidentiality)
+    const isJvAgreementBoilerplate =
+      /\b(?:insurance|premium|confidential(?:ity)?|no\s+change\s+shall\s+be\s+made|without\s+prior\s+written\s+consent|default\s+and\s*\/?\s*or\s+withdrawal|withdrawal\s+from\s+the\s+joint\s+venture|compensated\s+by\s+the\s+party|severally\s+responsible)\b/i.test(
+        clauseText
+      );
+    if (isJvAgreementBoilerplate) {
+      return {
+        ...baseItem,
+        readinessDomain: 'CONTRACTUAL_INFO',
+        status: 'INFO',
+        requirementSummary: rule.title,
+        companyEvidenceSummary: `JV Consortium (${consortiumLabel}) — Contractual JV agreement provision.`,
+        reasoning:
+          'Contractual JV agreement clause (applicable upon JV agreement execution); recorded as informational / proposal term rather than a company pre-qualification PASS/FAIL gate.',
+        companyEvidenceRefs: [],
+      };
+    }
+
+    // 2. JV Evaluation Rule Descriptor (e.g. physical criteria individual fulfillment / financial evaluation explanation)
+    const isJvRuleDescriptor =
+      /\b(?:physical\s+criteria|either\s+of\s+the\s+jv\s+members?\s+shall\s+individually\s+fulfil|financial\s+strengths?\s+of\s+.*jv\s+members?|in\s+case\s+of\s+physical\s+criteria)\b/i.test(
+        clauseText
+      );
+    if (isJvRuleDescriptor) {
+      return {
+        ...baseItem,
+        readinessDomain: 'CONTRACTUAL_INFO',
+        status: 'INFO',
+        requirementSummary: rule.title,
+        companyEvidenceSummary: `JV Consortium (${consortiumLabel}) — Evaluation rule enforced per individual criterion.`,
+        reasoning:
+          'Tender JV evaluation rule descriptor; enforced individually on each technical/financial criterion under the authoritative platform JV methodology rather than marked PASS/FAIL as a standalone gate.',
+        companyEvidenceRefs: [],
+      };
+    }
+
+    // 3. JV Shareholding / Equity Split Requirement (must fail closed as CANNOT_CHECK unless stakes are explicitly verified)
+    const isShareholdingClause =
+      /\b(?:share\s*holding|equity\s*share|minimum\s+share\s+of\s+lead|share\s+of\s+other\s+members?|percentage\s+share|participat(?:ion|ing)\s+share)\b/i.test(
+        clauseText
+      );
+    if (isShareholdingClause) {
+      const stakes = resolveJvStakes(jvConfig);
+      if (stakes.hasExplicitStakes && jvConstitution) {
+        const stakeChecks = jvConstitution.checks.filter((ch) =>
+          /share|stake|equity/i.test(ch.rule)
+        );
+        const anyStakeFail = stakeChecks.some((ch) => ch.status === 'FAIL');
+        const allStakePass = stakeChecks.length > 0 && stakeChecks.every((ch) => ch.status === 'PASS');
+        const stakeStatus: CriterionStatus = anyStakeFail
+          ? 'FAIL'
+          : allStakePass
+            ? 'PASS'
+            : 'CANNOT_CHECK';
+        return {
+          ...baseItem,
+          status: stakeStatus,
+          requirementSummary: rule.title,
+          companyEvidenceSummary: `JV Consortium (${consortiumLabel}) — Lead ${stakes.leadPct}%, Partner ${stakes.partnerPct}%`,
+          reasoning:
+            stakeChecks.length > 0
+              ? stakeChecks.map((ch) => `${ch.rule}: ${ch.status} (${ch.actual})`).join('; ')
+              : 'Explicit stakes provided; verify against tender-specific shareholding thresholds.',
+          companyEvidenceRefs: [],
+        };
+      }
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: rule.title,
+        companyEvidenceSummary: `JV Consortium (${consortiumLabel}) — Member equity shares not verified.`,
+        reasoning:
+          'CANNOT CHECK / NEEDS REVIEW: Tender specifies JV shareholding requirements, but verified member equity stakes are not provided; no default share split is assumed.',
+        companyEvidenceRefs: [],
+      };
+    }
+
+    // 4. JV Member Count / Composition Limit (defensible check against actual selected consortium size)
+    const isMemberCountClause =
+      /\b(?:maximum|max\.?)\s*(?:\d+|two|three|four|five|six)\s*(?:firms?|members?|partners?|companies)\b|\bcomposition\s+limit\b/i.test(
+        clauseText
+      );
+    if (isMemberCountClause) {
+      const memberCount =
+        Array.isArray(jvConfig?.members) && jvConfig.members.length > 0 ? jvConfig.members.length : 2;
+      const numericMax =
+        typeof jvPolicy.maxMembers === 'number' && jvPolicy.maxMembers > 0
+          ? jvPolicy.maxMembers
+          : typeof rule.extractedValue === 'number' && rule.extractedValue > 0
+            ? rule.extractedValue
+            : null;
+      if (numericMax !== null) {
+        const withinLimit = memberCount <= numericMax;
+        return {
+          ...baseItem,
+          status: withinLimit ? 'PASS' : 'FAIL',
+          requirementSummary: rule.title,
+          companyEvidenceSummary: `${memberCount} JV member(s) (${consortiumLabel}) vs max ${numericMax}`,
+          reasoning: withinLimit
+            ? `Selected consortium has ${memberCount} member(s), within the tender's maximum limit of ${numericMax} member(s).`
+            : `Selected consortium has ${memberCount} member(s), exceeding the tender's maximum limit of ${numericMax} member(s).`,
+          companyEvidenceRefs: [],
+        };
+      }
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: rule.title,
+        companyEvidenceSummary: `JV Consortium (${consortiumLabel}) — Member count limit not numerically specified.`,
+        reasoning: 'CANNOT CHECK: Maximum JV member count could not be numerically verified.',
+        companyEvidenceRefs: [],
+      };
+    }
+
+    // 5. General JV details / submission documentation (e.g. Form-1 Cl. 19)
     return {
       ...baseItem,
-      status,
-      requirementSummary: `JV Policy: ${jvPolicy.status}`,
-      companyEvidenceSummary: partnerRequested
-        ? `JV Partner Selected: ${partner?.companyName} (Policy=${jvPolicy.status})`
-        : `Standalone Bid (Desire Alone) — Policy=${jvPolicy.status}`,
-      reasoning: jvPolicy.reason,
+      readinessDomain: 'PROPOSAL_READINESS',
+      status: 'CANNOT_CHECK',
+      requirementSummary: rule.title,
+      companyEvidenceSummary: `JV Consortium (${consortiumLabel}) — Requires tender-specific JV details / agreement submission.`,
+      reasoning:
+        'CANNOT CHECK: JV participation is permitted by the tender; tender-specific JV details and notarized agreement must be prepared and verified for bid submission.',
       companyEvidenceRefs: [],
     };
   }
@@ -2971,9 +3234,13 @@ export function evaluateGenericTender(
   const partnerRequested = partnerKnowledge !== null || partnerRequestedId !== null;
   const partnerProfileMissing = partnerRequested && partnerKnowledge === null;
 
-  // Enforce 3-state JV policy strictly: never pool partner unless PERMITTED & explicit formula
+  // Enforce 3-state JV policy strictly:
+  //  - PROHIBITED / NOT_SPECIFIED -> block partner pooling (jvPoolingPermitted = false, effectivePartner = null)
+  //  - PERMITTED -> allow existing authoritative platform JV methodology with selected partner
+  //    (effectivePartner = partnerKnowledge), even if the tender PDF did not extract an explicit
+  //    financialFormula ('FORMULA_NOT_SPECIFIED'). Unverified stakes/formulas fail closed per criterion.
   let jvPoolingPermitted = false;
-  let jvRuleStatus: CriterionStatus = 'PASS';
+  let jvRuleStatus: CriterionStatus = 'INFO';
   let effectivePartner: VerifiedCompanyKnowledgeBundle | null = null;
   let jvConstitution: JvConstitutionValidationResult | null = null;
 
@@ -2984,10 +3251,8 @@ export function evaluateGenericTender(
     } else if (spec.jvPolicy.status === 'NOT_SPECIFIED') {
       jvPoolingPermitted = false;
       jvRuleStatus = 'FAIL';
-    } else if (spec.jvPolicy.financialFormula === 'FORMULA_NOT_SPECIFIED') {
-      jvPoolingPermitted = false;
-      jvRuleStatus = 'FAIL';
     } else {
+      // spec.jvPolicy.status === 'PERMITTED'
       jvPoolingPermitted = true;
       jvConstitution = validateJvConstitution(
         spec.jvPolicy,
@@ -3057,7 +3322,10 @@ export function evaluateGenericTender(
     )
   );
   const otherItems = spec.otherRules.map((r) =>
-    enrichItem(evaluateOtherRule(r, leadKnowledge, partnerKnowledge, spec.jvPolicy), r)
+    enrichItem(
+      evaluateOtherRule(r, leadKnowledge, partnerKnowledge, spec.jvPolicy, options?.jvConfig, jvConstitution),
+      r
+    )
   );
 
   // Build rule status index for Alternative Group propagation
@@ -3265,7 +3533,11 @@ export function evaluateGenericTender(
       partnerRequested,
       poolingPermitted: jvPoolingPermitted,
       status: jvRuleStatus,
-      reason: jvConstitution ? jvConstitution.summary : spec.jvPolicy.reason,
+      reason: !partnerRequested
+        ? `Standalone evaluation (${leadKnowledge.companyName} Alone) — Tender JV policy: ${spec.jvPolicy.status}. No active consortium.`
+        : jvConstitution
+          ? jvConstitution.summary
+          : spec.jvPolicy.reason,
       sourcePage: spec.jvPolicy.sourcePage,
       sourceQuote: spec.jvPolicy.sourceQuote,
       financialRuleMode,
@@ -3357,7 +3629,7 @@ function buildMissingPartnerStandaloneReport(
   const financialItems = spec.financialRules.map((r) => mkItem('FINANCIAL', r, false));
   const technicalItems = spec.technicalRules.map((r) => mkItem('TECHNICAL', r, false));
   const otherItems = spec.otherRules.map((r) =>
-    mkItem('OTHERS', r, r.ruleKind === 'INFORMATIONAL')
+    mkItem('OTHERS', r, r.ruleKind === 'INFORMATIONAL' || r.ruleKind === 'JV_POLICY')
   );
   const allItems = [...financialItems, ...technicalItems, ...otherItems];
 
@@ -3405,7 +3677,7 @@ function buildMissingPartnerStandaloneReport(
     jvEvaluation: {
       policyStatus: spec.jvPolicy.status,
       partnerRequested: true,
-      poolingPermitted: spec.jvPolicy.status === 'PERMITTED' && spec.jvPolicy.financialFormula !== 'FORMULA_NOT_SPECIFIED',
+      poolingPermitted: spec.jvPolicy.status === 'PERMITTED',
       status: 'CANNOT_CHECK',
       reason: `Tender JV policy is ${spec.jvPolicy.status}. Standalone evaluation of ${partnerName} requires verified partner records (${missingMsg})`,
       sourcePage: spec.jvPolicy.sourcePage,
@@ -3795,7 +4067,7 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         (/\b(?:comprehensive\s*o\s*&\s*m|operation\s*(?:and|&)\s*maintenance\s*of\s*(?:the\s*)?(?:entire\s*)?(?:project|scope))\b/i.test(combinedAllText) &&
           !/\b(?:experience|completed|executed|performed|similar)\b/i.test(combinedAllText)) ||
         /\b(?:bid\s*validity|tender\s*validity)\b/i.test(combinedAllText) ||
-        /\b(?:revision\s*of\s*rates?|rate\s*revision|fixed\/?firm\s*basis|prices?\s*must\s*be\s*in\s*inr|labor\s*registration\s*fee|supply\s*timeline|pipe\s*supply\s*must\s*be\s*completed|overall\s*completeness\s*and\s*compliance|bidder\s*qualification\s*is\s*determined)\b/i.test(
+        /\b(?:revision\s*of\s*rates?|rate\s*revision|fixed\/?firm\s*basis|prices?\s*must\s*be\s*in\s*inr|labor\s*registration\s*fee|supply\s*timeline|pipe\s*supply\s*must\s*be\s*completed|overall\s*completeness\s*and\s*compliance|bidder\s*qualification\s*is\s*determined|approved\s*vendor\s*list|vendor\s*list\s*(?:available|published)|approved\s*make\s*list)\b/i.test(
           combinedAllText
         ));
 
@@ -3919,6 +4191,32 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         });
         continue;
       }
+      // D4.4.68: Route Pipe Supply GCC compliance / Form-23 Assured Pipe Supply declarations to
+      // PROPOSAL_READINESS checklist items (never SIMILAR_WORK via "from the date of work order")
+      const isPipeSupplyDeclarationOrGcc =
+        (/\b(?:assured\s*pipe\s*supply|pipe\s*supply\s*declaration|supply\s*of\s*pipes?\s*must\s*adhere|general\s*conditions\s*of\s*contract|form[-–\s]*23|pipe\s*manufacturer.*mou|\bmou\b.*pipe\s*(?:supply|manufacturer))\b/i.test(
+          combinedTechText
+        ) ||
+          keyLower === 'assured_pipe_supply_mou') &&
+        !/\b(?:laid|laying|lowering|jointing)\b.*\b(?:km|mm)\b/i.test(combinedTechText);
+
+      if (isPipeSupplyDeclarationOrGcc) {
+        otherRules.push({
+          ruleId: crit.criterionId,
+          title: crit.summary,
+          ruleKind: 'CHECKLIST_DOCUMENT',
+          readinessDomain: 'PROPOSAL_READINESS',
+          sourcePage: crit.sourcePage,
+          clauseNumber: crit.clauseNumber,
+          verbatimQuote: crit.verbatimQuote,
+          evidenceVerified: crit.isVerified,
+          tenderVerificationStatus: crit.verificationStatus,
+          extractedValue: crit.extractedNumericValue ?? crit.normalizedNumericValue ?? null,
+          extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
+        });
+        continue;
+      }
+
       if (/\b(?:previous\s*contract\s*terminat|poor\s*performance.*ineligible|year-?wise\s*breakup|submit\s*form[- ]?\d+|work\s*plan,\s*methodology|verification\s*of\s*(?:contractor-provided|performance))\b/i.test(combinedTechText)) {
         otherRules.push({
           ruleId: crit.criterionId,
@@ -3959,10 +4257,27 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
           combinedTechText
         );
 
-      // D4.4.51: Never default unrecognized Technical clauses to SIMILAR_WORK
+      const isOmExperienceQualification =
+        valCr !== null &&
+        valCr > 0 &&
+        (keyLower === 'om_experience' ||
+          /\b(?:o\s*&\s*m|operation\s*(?:&|and)\s*maintenance)\b/i.test(combinedTechText)) &&
+        /\b(?:experience|completed|executed|annual\s*payout|option\s*[12]|minimum\s*\d+\s*year)\b/i.test(
+          combinedTechText
+        );
+
+      const isOmAnnualPayout =
+        isOmExperienceQualification &&
+        /\b(?:annual\s*payout|payout\s*to\s*the\s*contractor|o\s*&\s*m\s*work\s*for\s*one\s*year|option\s*2|per\s*annum|per\s*year)\b/i.test(
+          combinedTechText
+        );
+
+      // D4.4.51 / D4.4.68: Never default unrecognized Technical clauses or supply-order timelines to SIMILAR_WORK
       let ruleKind: GenericTechnicalRule['ruleKind'] = 'UNCLASSIFIED_TECHNICAL';
       if (isCertAuthorityOnly) {
         ruleKind = 'WORK_COMPLETION_CERT_AUTHORITY';
+      } else if (isOmExperienceQualification) {
+        ruleKind = 'OM_EXPERIENCE';
       } else if (isSimilarWorkValueClause) {
         ruleKind = 'SIMILAR_WORK';
       } else if (isPhysicalSpec) {
@@ -3971,7 +4286,12 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         ruleKind = 'PERSONNEL';
       } else if (isYearsInBusiness) {
         ruleKind = 'YEARS_IN_BUSINESS';
-      } else if (/similar[_\s]|similar\s+work|executed.*project|work\s*order|completion\s*cert/i.test(combinedTechText)) {
+      } else if (
+        /similar[_\s]|similar\s+(?:nature\s*(?:of\s*)?)?work|executed.*project|completed.*work\s*order|completion\s*cert/i.test(
+          combinedTechText
+        ) &&
+        !/from\s+the\s+date\s+of\s+work\s*order/i.test(combinedTechText)
+      ) {
         ruleKind = 'SIMILAR_WORK';
       } else if (/registration|class[- ]*['"]?a|wrd|r&b|phed|pwd/i.test(combinedTechText)) {
         ruleKind = 'REGISTRATION';
@@ -4035,8 +4355,15 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         ruleId: crit.criterionId,
         title: crit.summary,
         ruleKind,
+        omMetricMode:
+          ruleKind === 'OM_EXPERIENCE'
+            ? isOmAnnualPayout
+              ? 'ANNUAL_PAYOUT'
+              : 'PROJECT_COST'
+            : undefined,
         similarWorkMode: parsedSimilarWorkMode,
-        minWorkValueCr: ruleKind === 'SIMILAR_WORK' ? valCr : null,
+        minWorkValueCr:
+          ruleKind === 'SIMILAR_WORK' || ruleKind === 'OM_EXPERIENCE' ? valCr : null,
         minWorksCount: parsedMinWorksCount,
         requiredPhysicalValue: ruleKind === 'PHYSICAL_QUANTITY' ? rawNum : null,
         requiredPhysicalUnit: ruleKind === 'PHYSICAL_QUANTITY' ? rawUnitStr || null : null,
@@ -4116,6 +4443,63 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         tenderVerificationStatus: crit.verificationStatus,
         extractedValue: crit.extractedNumericValue ?? crit.normalizedNumericValue ?? null,
         extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
+      });
+    }
+  }
+
+  // D4.4.68: Deterministic OR-group synthesis for ungrouped multi-tier Similar Work alternatives
+  // (e.g. Clause 4.1.5: 1x60% OR 2x35% OR 3x25%) and O&M experience alternatives (Option 1 OR Option 2)
+  const ungroupedSimilarByScope = new Map<string, GenericTechnicalRule[]>();
+  for (const r of technicalRules) {
+    if (
+      r.ruleKind === 'SIMILAR_WORK' &&
+      !r.alternativeGroupId &&
+      typeof r.minWorkValueCr === 'number' &&
+      r.minWorkValueCr > 0
+    ) {
+      const scopeKey = r.clauseNumber ? `cl_${r.clauseNumber.trim().toLowerCase()}` : `p_${r.sourcePage ?? 'unknown'}`;
+      if (!ungroupedSimilarByScope.has(scopeKey)) ungroupedSimilarByScope.set(scopeKey, []);
+      ungroupedSimilarByScope.get(scopeKey)!.push(r);
+    }
+  }
+  for (const [scopeKey, rules] of ungroupedSimilarByScope.entries()) {
+    const distinctCounts = new Set(rules.map((r) => r.minWorksCount ?? 1));
+    if (rules.length >= 2 && distinctCounts.size >= 2) {
+      const groupId = `similar_work_alt_${scopeKey}`;
+      for (const r of rules) {
+        r.alternativeGroupId = groupId;
+      }
+      altGroupBuckets.set(groupId, {
+        category: 'TECHNICAL',
+        ids: rules.map((r) => r.ruleId),
+      });
+    }
+  }
+
+  const ungroupedOmByScope = new Map<string, GenericTechnicalRule[]>();
+  for (const r of technicalRules) {
+    if (
+      r.ruleKind === 'OM_EXPERIENCE' &&
+      !r.alternativeGroupId &&
+      typeof r.minWorkValueCr === 'number' &&
+      r.minWorkValueCr > 0
+    ) {
+      const scopeKey = `p_${r.sourcePage ?? 'unknown'}`;
+      if (!ungroupedOmByScope.has(scopeKey)) ungroupedOmByScope.set(scopeKey, []);
+      ungroupedOmByScope.get(scopeKey)!.push(r);
+    }
+  }
+  for (const [scopeKey, rules] of ungroupedOmByScope.entries()) {
+    const distinctModes = new Set(rules.map((r) => r.omMetricMode || 'PROJECT_COST'));
+    const distinctThresholds = new Set(rules.map((r) => r.minWorkValueCr));
+    if (rules.length >= 2 && (distinctModes.size >= 2 || distinctThresholds.size >= 2)) {
+      const groupId = `om_experience_alt_${scopeKey}`;
+      for (const r of rules) {
+        r.alternativeGroupId = groupId;
+      }
+      altGroupBuckets.set(groupId, {
+        category: 'TECHNICAL',
+        ids: rules.map((r) => r.ruleId),
       });
     }
   }

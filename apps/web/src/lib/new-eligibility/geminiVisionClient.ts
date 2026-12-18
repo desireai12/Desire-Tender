@@ -675,7 +675,7 @@ STRICT EXTRACTION RULES:
 4. Preserve exact unrounded numbers, units, percentages, dates, and currency labels ("Cr", "Lakhs", "INR", "MLD", "km", "%"), plus "required_period", "reference_period", "measurement_conditions", every table footnote / qualifying note marker (*, Note 1, Note 2) and any Corrigendum / Addendum amendment reference.
 5. Extract each genuinely distinct eligibility/submission/contract requirement separately with exact clause number, page number, and word-for-word quotation; avoid emitting duplicate criteria when the identical condition repeats across sections. Never infer or mark a requirement as PASS.
 6. GRANULAR PARAMETER KEYS & ALTERNATIVES (CRITICAL): Assign a distinct, specific "parameter_key" to EVERY independent criterion (e.g. "annual_turnover", "net_worth", "net_cash_accrual", "net_working_capital", "bid_capacity", "similar_work_value", "physical_metallic_pipeline", "physical_non_metallic_pipeline", "physical_pumping_machinery", "physical_wtp", "physical_esr", "physical_storage_sump", "physical_intake_well", "om_experience", "defect_liability_period", "assured_pipe_supply_mou", "contractor_registration", "e_procurement_portal", "digital_signature", "power_of_attorney", "key_personnel", "jv_policy"). NEVER collapse multiple physical criteria under a generic key like "similar_work" or "physical_qualification", and NEVER group Defect Liability Period under "om_experience" or e-procurement portal / digital signature clauses under "contractor_registration" or "power_of_attorney".
-7. When a clause provides mutually alternative qualification routes (e.g. "1 work >= 60% OR 2 works >= 35% each OR 3 works >= 25% each"), emit EACH alternative as its own extracted_clauses entry sharing the SAME "alternative_group_id" (e.g. "similar_work_value_options") so no option is dropped. Extract Bid Capacity formulas, all individual physical/O&M criteria, and mandatory Manufacturer MOU / Assured Pipe Supply declarations (e.g. Form-23/Form-24) as separate entries.
+7. When a clause provides mutually alternative qualification routes (e.g. "1 work >= 60% OR 2 works >= 35% each OR 3 works >= 25% each", or O&M "Option 1 project cost OR Option 2 annual O&M payout"), emit EACH alternative as its own extracted_clauses entry sharing the SAME "alternative_group_id" so no option is dropped. Extract complete Bid Capacity formulas (including [(A x N x 2) - B], A, N, B definitions and escalation notes), all JV financial/technical evaluation subclauses (e.g. proportionate financial stakes), all individual physical/O&M criteria, and mandatory Manufacturer MOU / Assured Pipe Supply declarations (e.g. Form-23/Form-24) as separate entries.
 6. If a digit, cell, or column alignment is blurry or uncertain, set "uncertainty_flag" to "UNCLEAR_SCAN" or "AMBIGUOUS_VALUE" with a brief "uncertainty_reason" — never guess a verified figure.
 7. Every "verbatim_quote" must appear word-for-word on that page (${startPage}..${endPage}). Group order: Financial first, Technical second, Others third.`;
 }
@@ -1802,6 +1802,167 @@ export function normalizeGranularParameterKey(clause: Pick<
   }
 
   return existing || null;
+}
+
+/**
+ * Deterministic, tender-agnostic supplemental clause recovery over digital page text (Phase D4.4.68).
+ *
+ * Recovers high-impact structured clauses that LLM batch extraction occasionally omits or truncates:
+ *  1. JV financial/technical evaluation subclauses (e.g. proportionate financial stakes) — extracted
+ *     strictly as tender-specific text without creating universal platform JV rules.
+ *  2. O&M annual-payout "Or" alternatives (Option 2) linked via shared `alternative_group_id`.
+ *  3. Complete Bid Capacity formula (`[(A × N × 2) - B]`), A/N/B definitions, and escalation notes
+ *     spanning adjacent pages, without ever fabricating missing `B` or substituting zero.
+ *
+ * Every emitted quote and figure comes strictly verbatim from `pageTextMap`.
+ */
+export function recoverMissingStructuredClausesFromPageText(
+  pageTextMap: Record<number, string> | Map<number, string> | undefined | null,
+  existingClauses: ExtractedClauseItem[]
+): ExtractedClauseItem[] {
+  if (!pageTextMap) return existingClauses;
+
+  const entries: Array<[number, string]> =
+    pageTextMap instanceof Map
+      ? Array.from(pageTextMap.entries())
+      : Object.entries(pageTextMap)
+          .map(([k, v]) => [Number(k), String(v || '')] as [number, string])
+          .filter(([n]) => Number.isFinite(n) && n > 0);
+
+  if (entries.length === 0) return existingClauses;
+  const textByPage = new Map<number, string>(entries);
+
+  const result: ExtractedClauseItem[] = existingClauses.map((c) => ({ ...c }));
+
+  for (const [pageNum, rawText] of entries) {
+    const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (text.length < 40) continue;
+
+    // 1. Recover omitted JV financial/technical evaluation subclause (proportionate stakes rule)
+    const jvFinMatch = text.match(
+      /(\([a-z]\)\s*)?(In\s+case\s+of\s+(?:a\s+)?Joint\s+Venture[\s\S]{0,520}?proportionate\s+to\s+their\s+(?:financial\s+)?stakes?[^.]*\.(?:\s*Note:[\s\S]{0,420}?\.)?)/i
+    );
+    if (jvFinMatch) {
+      const alreadyHasJvFinOnPage = result.some(
+        (c) =>
+          c.source_page === pageNum &&
+          /proportionate\s+to\s+their\s+(?:financial\s+)?stakes?/i.test(
+            `${c.summary || ''} ${c.verbatim_quote || ''}`
+          )
+      );
+      if (!alreadyHasJvFinOnPage) {
+        const prefixMarker = (jvFinMatch[1] || '').trim();
+        const prevText = String(textByPage.get(pageNum - 1) || '').replace(/\s+/g, ' ');
+        const parentClauseMatch = prevText.match(/\b(\d+\.\d+)\b(?![\s\S]*\b\d+\.\d+\b)/);
+        const inferredClauseNo =
+          prefixMarker && parentClauseMatch
+            ? `${parentClauseMatch[1]}${prefixMarker}`
+            : prefixMarker || null;
+        const quote = `${prefixMarker ? `${prefixMarker} ` : ''}${jvFinMatch[2].trim()}`.slice(0, 700);
+        result.push({
+          criterion_type: 'OTHERS',
+          clause_number: inferredClauseNo,
+          source_page: pageNum,
+          verbatim_quote: quote,
+          summary:
+            'JV technical and financial evaluation rule: financial strengths considered proportionate to member financial stakes.',
+          materiality: 'MANDATORY',
+          parameter_key: 'jv_policy',
+          extracted_numeric_value: null,
+          extracted_unit: null,
+          measurement_conditions:
+            'Tender-specific JV financial/technical evaluation clause (applied alongside authoritative platform JV methodology).',
+          confidence: 0.94,
+        });
+      }
+    }
+
+    // 2. Recover omitted O&M annual-payout "Or" alternative (e.g. Option 2 alongside Option 1)
+    const omOpt2Match = text.match(
+      /\bOr\s+(The\s+bidder\s+shall\s+have\s+successfully\s+completed\s+operation\s*(?:&|and)\s*maintenance[\s\S]{0,260}?amounting\s+to\s*(?:Rs\.?|₹|INR)\s*([\d,]+(?:\.\d+)?)[\s\S]{0,420}?annual\s+payout[^.]*\.)/i
+    );
+    if (omOpt2Match) {
+      const parsedAmount = Number(omOpt2Match[2].replace(/,/g, ''));
+      if (Number.isFinite(parsedAmount) && parsedAmount > 0) {
+        const alreadyHasOpt2 = result.some(
+          (c) =>
+            c.source_page === pageNum &&
+            typeof c.extracted_numeric_value === 'number' &&
+            Math.abs(c.extracted_numeric_value - parsedAmount) <= Math.max(1000, parsedAmount * 0.01)
+        );
+        if (!alreadyHasOpt2) {
+          const altGroupId = `om_experience_alt_p${pageNum}`;
+          // Link existing Option 1 O&M criterion on the same page to the shared OR group
+          const opt1 = result.find(
+            (c) =>
+              c.source_page === pageNum &&
+              (String(c.parameter_key || '').toLowerCase() === 'om_experience' ||
+                /\bo\s*&\s*m\b|operation\s*(?:&|and)\s*maintenance/i.test(`${c.summary || ''} ${c.verbatim_quote || ''}`))
+          );
+          if (opt1 && !opt1.alternative_group_id) {
+            opt1.alternative_group_id = altGroupId;
+          }
+          const opt2ClauseMatch = text.match(/\b(\d+\.\d+\.\d+)\.?\s+The\s+bidder\s+shall\s+have\s+successfully\s+completed\s+operation/i);
+          result.push({
+            criterion_type: 'TECHNICAL',
+            clause_number: opt2ClauseMatch ? opt2ClauseMatch[1] : opt1?.clause_number ?? null,
+            source_page: pageNum,
+            verbatim_quote: omOpt2Match[1].trim().slice(0, 700),
+            summary: `O&M experience requirement (Option 2 — Annual O&M payout >= Rs. ${omOpt2Match[2]})`,
+            materiality: 'DISQUALIFYING',
+            parameter_key: 'om_experience',
+            alternative_group_id: opt1?.alternative_group_id || altGroupId,
+            extracted_numeric_value: parsedAmount,
+            extracted_unit: 'INR',
+            measurement_conditions:
+              'Alternative O&M qualification route based on annual O&M payout to contractor for one year in a single contract.',
+            confidence: 0.95,
+          });
+        }
+      }
+    }
+  }
+
+  // 3. Enrich Bid Capacity clause with full formula [(A × N × 2) - B], A/N/B definitions, and escalation note
+  for (const c of result) {
+    const isBidCap =
+      String(c.parameter_key || '').toLowerCase() === 'bid_capacity' ||
+      /\bbid(?:ding)?\s*capacity\b/i.test(`${c.summary || ''} ${c.verbatim_quote || ''}`);
+    if (!isBidCap) continue;
+
+    const p = c.source_page;
+    const combinedPageText = `${textByPage.get(p) || ''} ${textByPage.get(p + 1) || ''}`
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!combinedPageText) continue;
+
+    const formulaMatch = combinedPageText.match(
+      /Available\s+Bid\s+Capacity\s*=\s*\[?\(?\s*A\s*[×x*]\s*N\s*[×x*]\s*[\d.]+\s*\)?\s*[-–]\s*B\s*\)?\]?/i
+    );
+    const aDefMatch = combinedPageText.match(/\bA\s*=\s*[^.]{10,220}\./i);
+    const bDefMatch = combinedPageText.match(/\bB\s*=\s*[^.]{10,260}\.(?:\s*The\s+details\s+shall\s+be\s+countersigned[^.]{5,200}\.)?/i);
+    const nDefMatch = combinedPageText.match(/\bN\s*=\s*[^.]{5,180}(?:\.\s*\([\d.]+\s*Years?\)\s*i\.e\.,?\s*N\s*=\s*[\d.]+|\.)/i);
+    const escMatch = combinedPageText.match(
+      /(?:additional\s+weightage\s+of\s+(?:ten\s+percent|10\s*%)\s+per\s+year[^.]{0,160}\.)/i
+    );
+
+    const parts: string[] = [];
+    if (formulaMatch) parts.push(`Formula: ${formulaMatch[0].trim()}`);
+    if (aDefMatch) parts.push(aDefMatch[0].trim());
+    if (nDefMatch) parts.push(nDefMatch[0].trim());
+    if (bDefMatch) parts.push(bDefMatch[0].trim());
+    if (escMatch) parts.push(`Escalation: ${escMatch[0].trim()}`);
+
+    if (parts.length > 0) {
+      const existingCond = String(c.measurement_conditions || '').trim();
+      const enriched = parts.join(' | ');
+      if (!existingCond.includes('Formula:')) {
+        c.measurement_conditions = existingCond ? `${existingCond} | ${enriched}` : enriched;
+      }
+    }
+  }
+
+  return result;
 }
 
 // ─── DEDUPLICATION & OVERLAP RECONCILIATION ─────────────────────────────────

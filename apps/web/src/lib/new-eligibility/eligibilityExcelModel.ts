@@ -137,6 +137,78 @@ export interface ExcelCitedEvidenceRow {
   validUpto: string;
 }
 
+export interface EvaluatedCompanyProfileSnapshot {
+  companyId: string;
+  companyName: string;
+  cin?: string | null;
+  pan?: string | null;
+  gst?: string | null;
+  identifiersVerificationStatus?: string;
+  financialYears: Array<{
+    financialYear: string;
+    turnoverCr: number | null;
+    turnoverStatus?: string;
+    turnoverSource?: string;
+    netWorthCr: number | null;
+    netWorthStatus?: string;
+    netWorthSource?: string;
+  }>;
+  threeYearAverageTurnoverCr?: number | null;
+  threeYearAverageStatus?: string;
+  peakTurnoverCr?: number | null;
+  peakTurnoverYear?: string | null;
+  peakTurnoverStatus?: string;
+  latestNetWorthCr?: number | null;
+  latestNetWorthYear?: string | null;
+  latestNetWorthStatus?: string;
+  solvency?: {
+    amountCr: number | null;
+    bankName?: string | null;
+    certificateNo?: string | null;
+    issueDate?: string | null;
+    validUpto?: string | null;
+    verificationStatus?: string;
+    sourceDocument?: string;
+  } | null;
+  projects: Array<{
+    projectId: string;
+    projectName: string;
+    client: string;
+    roleAndShare: string;
+    contractValueCr: number | null;
+    entityValueCr: number | null;
+    executionValueCr: number | null;
+    omValueCr: number | null;
+    completionDate: string;
+    category: string;
+    certificateAndSource: string;
+    verificationStatus?: string;
+  }>;
+  registrations?: Array<{
+    authority: string;
+    registrationClass: string;
+    registrationCategory: string;
+    statusText: string;
+    verificationStatus: string;
+    sourceDocument: string;
+  }>;
+}
+
+export interface ExcelCompanyProfileSection {
+  companyId: string;
+  companyName: string;
+  roleLabel: string;
+  cin: string;
+  pan: string;
+  gst: string;
+  profileAvailable: boolean;
+  availabilityNotice?: string;
+  financialYears: ExcelCompanyFinancialYearRow[];
+  financialHighlights: ExcelKeyValueRow[];
+  projects: ExcelCompanyProjectRow[];
+  registrations: ExcelKeyValueRow[];
+}
+
 export interface EligibilityExcelViewModel {
   workbookTitle: string;
   filenameSlug: string;
@@ -179,6 +251,7 @@ export interface EligibilityExcelViewModel {
     financialHighlights: ExcelKeyValueRow[];
     projects: ExcelCompanyProjectRow[];
     citedEvidence: ExcelCitedEvidenceRow[];
+    companies?: ExcelCompanyProfileSection[];
   };
 }
 
@@ -699,8 +772,21 @@ export function buildEligibilityExcelViewModel(
       : 'Joint venture policy not explicitly stated in extracted clauses.'
   );
 
-  const completionStr = cleanStr(hd.completionPeriod || hs.completion_period, 'Not stated');
-  const omStr = cleanStr(hd.omPeriod || hs.om_period, 'Not stated');
+  const completionStr = cleanStr(hd.completionPeriod || hs.completion_period, 'Not found in uploaded tender');
+  const omStr = cleanStr(hd.omPeriod || hs.om_period, 'Not found in uploaded tender');
+
+  const resolvedNameOfWork = cleanStr(
+    hd.nameOfWork || hs.name_of_work || (tenderTitle && !/\.pdf$/i.test(tenderTitle) ? tenderTitle : ''),
+    tenderTitle || 'Not found in uploaded tender'
+  );
+  const resolvedTenderRef = cleanStr(
+    hd.tenderReference || hs.tender_reference || (tenderRef && !/^not specified in document$/i.test(tenderRef) ? tenderRef : ''),
+    'Not found in uploaded tender'
+  );
+  const resolvedProjectCategory = cleanStr(
+    hd.projectCategoryFromDocument || hs.project_category_from_document,
+    'Not found in uploaded tender'
+  );
 
   const perspectiveLabel = cleanStr(
     perspective?.perspectiveLabel || perspective?.badge || perspective?.entityName,
@@ -708,25 +794,39 @@ export function buildEligibilityExcelViewModel(
   );
   const tenderOverview: ExcelKeyValueRow[] = [
     { label: 'Evaluation perspective', value: perspectiveLabel },
-    { label: 'Name of work', value: tenderTitle },
-    { label: 'Tender ref. / ID', value: tenderRef },
+    { label: 'Name of work', value: resolvedNameOfWork },
+    { label: 'Tender ref. / ID', value: resolvedTenderRef },
+    ...(hd.department ? [{ label: 'Department / Employer', value: cleanStr(hd.department) }] : []),
+    ...(hd.projectLocation ? [{ label: 'Project location', value: cleanStr(hd.projectLocation) }] : []),
     { label: 'Source file', value: filename },
-    { label: 'Project category', value: cleanStr(report?.project_category, 'Not stated') },
-    { label: 'Estimated cost / Tender value', value: cleanStr(hd.tenderValue || hs.tender_value, 'Not stated') },
-    ...(hd.minimumRequiredBidCapacity
+    { label: 'Project category', value: resolvedProjectCategory },
+    { label: 'Estimated cost / Tender value', value: cleanStr(hd.tenderValue || hs.tender_value, 'Not found in uploaded tender') },
+    ...(hd.minimumRequiredBidCapacity || hd.bidCapacityFormula
       ? [
-          { label: 'Minimum required bid capacity', value: cleanStr(hd.minimumRequiredBidCapacity, 'At least Estimated Cost') },
-          { label: 'Bid capacity formula', value: cleanStr(hd.bidCapacityFormula, 'As per tender clause') },
-          { label: 'Actual bidder available bid capacity', value: cleanStr(hd.actualBidderBidCapacity, 'Cannot check — pending verified commitments (B)') },
+          { label: 'Minimum required bid capacity', value: cleanStr(hd.minimumRequiredBidCapacity, 'Not found in uploaded tender') },
+          { label: 'Bid capacity formula', value: cleanStr(hd.bidCapacityFormula, 'Not found in uploaded tender') },
+          ...(hd.bidCapacityVariables
+            ? [{ label: 'Bid capacity variables (A, N, B)', value: cleanStr(hd.bidCapacityVariables) }]
+            : []),
+          {
+            label: 'Actual bidder available bid capacity',
+            value: cleanStr(hd.actualBidderBidCapacity, 'Cannot check — pending verified ongoing commitments (B)'),
+          },
         ]
       : []),
-    { label: 'EMD / Bid security', value: cleanStr(hd.emd || hs.emd, 'Not stated') },
-    { label: 'Tender fee', value: cleanStr(hd.fee || hs.tender_fee, 'Not stated') },
-    { label: 'Security deposit / PBG', value: cleanStr(hd.pbg || hs.pbg, 'Not stated') },
-    { label: 'Solvency required', value: cleanStr(hd.solvencyRequired || hs.solvency_required, 'Not stated') },
-    { label: 'Completion / O&M period', value: `${completionStr} | O&M: ${omStr}` },
-    { label: 'Defect liability period', value: cleanStr(hd.defectLiability || hs.defect_liability, 'Not stated') },
-    { label: 'Pre-bid / Publish & due date', value: `Pre-bid: ${cleanStr(hd.preBidDate, 'Not stated')} | Publish/Due: ${cleanStr(hd.publishDate, 'Not stated')}` },
+    { label: 'EMD / Bid security', value: cleanStr(hd.emd || hs.emd, 'Not found in uploaded tender') },
+    { label: 'Tender fee', value: cleanStr(hd.fee || hs.tender_fee, 'Not found in uploaded tender') },
+    { label: 'Security deposit / PBG', value: cleanStr(hd.pbg || hs.pbg, 'Not found in uploaded tender') },
+    { label: 'Solvency required', value: cleanStr(hd.solvencyRequired || hs.solvency_required, 'Not found in uploaded tender') },
+    { label: 'Completion period', value: completionStr },
+    ...(hd.trialRunPeriod ? [{ label: 'Trial-run period', value: cleanStr(hd.trialRunPeriod) }] : []),
+    { label: 'O&M duration', value: omStr },
+    { label: 'Defect liability period', value: cleanStr(hd.defectLiability || hs.defect_liability, 'Not found in uploaded tender') },
+    ...(hd.bidValidityPeriod ? [{ label: 'Bid validity period', value: cleanStr(hd.bidValidityPeriod) }] : []),
+    {
+      label: 'Pre-bid / Publish & due date',
+      value: `Pre-bid: ${cleanStr(hd.preBidDate, 'Not found in uploaded tender')} | Download/Due: ${cleanStr(hd.bidSubmissionDeadline || hd.publishDate, 'Not found in uploaded tender')}`,
+    },
     { label: 'Joint venture policy', value: isStandalonePerspective ? jvPolicySummary : `${jvPolicyStatus} — ${jvPolicySummary}` },
   ];
 
@@ -934,6 +1034,25 @@ export function buildEligibilityExcelViewModel(
     }
   }
 
+  // D4.4.70: Surface any tender metadata fields flagged NEEDS_HUMAN_REVIEW (e.g. ambiguous EMD punctuation or missing Vol-1B PBG %)
+  const tmAllFields: any[] = Array.isArray(report?.tender_metadata?.allFields)
+    ? report.tender_metadata.allFields
+    : [];
+  for (const mf of tmAllFields) {
+    if (mf?.provenanceType === 'NEEDS_HUMAN_REVIEW' || mf?.verificationStatus === 'NEEDS_HUMAN_REVIEW') {
+      const pageRef = mf?.sourcePage ? ` (p.${mf.sourcePage})` : '';
+      const detailText = cleanStr(
+        mf?.discrepancyNote || mf?.externalReferenceNote || mf?.derivationNote || mf?.displayValue
+      );
+      if (detailText) {
+        unclearAndAudit.push({
+          tag: 'AUDIT',
+          detail: `[METADATA REVIEW] ${cleanStr(mf.label, mf.fieldKey)}${pageRef}: ${detailText}`,
+        });
+      }
+    }
+  }
+
   if (unclearAndAudit.length === 0) {
     unclearAndAudit.push({
       tag: 'AUDIT',
@@ -950,10 +1069,270 @@ export function buildEligibilityExcelViewModel(
         .filter(Boolean)
     )
   );
+
+  // Sheet 2: Perspective-aware Company Data Used (Phase D4.4.67)
+  const buildSectionFromMaster = (
+    master: CompanyMasterProfile,
+    roleLabel: string
+  ): ExcelCompanyProfileSection => {
+    const allYears = Array.from(
+      new Set([
+        ...Object.keys(master.year_wise_turnover || {}),
+        ...Object.keys(master.year_wise_net_worth || {}),
+      ])
+    ).sort();
+
+    const financialYears: ExcelCompanyFinancialYearRow[] = allYears.map((fy) => {
+      const t = master.year_wise_turnover?.[fy];
+      const nw = master.year_wise_net_worth?.[fy];
+      const turnoverCr = typeof t === 'number' && Number.isFinite(t) ? round2(t) : null;
+      const netWorthCr = typeof nw === 'number' && Number.isFinite(nw) ? round2(nw) : null;
+      const escalationFactor = 1.0;
+      return {
+        financialYear: fy,
+        turnoverCr,
+        escalationFactor,
+        escalatedTurnoverCr: turnoverCr !== null ? round2(turnoverCr * escalationFactor) : null,
+        netWorthCr,
+        source:
+          turnoverCr !== null && netWorthCr !== null
+            ? 'Audited Form-7 & Balance Sheet (Verified Master)'
+            : turnoverCr !== null
+              ? 'Form-7 Turnover Verified; Net Worth Pending Signed Audit'
+              : 'Balance Sheet Verified',
+      };
+    });
+
+    const financialHighlights: ExcelKeyValueRow[] = [
+      { label: 'Audited 3-year average turnover', value: `${master.three_year_average_turnover.toFixed(2)} Rs Cr` },
+      { label: 'Peak annual turnover', value: `${master.peak_turnover_cr.toFixed(2)} Rs Cr (${master.peak_turnover_year})` },
+      { label: 'Latest verified net worth', value: `${master.latest_net_worth_cr.toFixed(2)} Rs Cr (${master.latest_net_worth_year})` },
+      {
+        label: 'Bank solvency certificate',
+        value: `${master.solvency_certificate.amount_cr.toFixed(2)} Rs Cr — ${master.solvency_certificate.bank_name} (Ref: ${master.solvency_certificate.certificate_no}, dated ${master.solvency_certificate.issue_date}, ${master.solvency_certificate.validity})`,
+      },
+    ];
+
+    const projects: ExcelCompanyProjectRow[] = (master.project_register || []).map((p) => ({
+      projectId: p.project_id,
+      projectName: p.project_name,
+      client: p.client,
+      roleAndShare: p.jv_partner ? `JV (${p.desire_share_pct}% with ${p.jv_partner})` : `Sole (${p.desire_share_pct}%)`,
+      contractValueCr: Number.isFinite(p.contract_value_cr) ? round2(p.contract_value_cr) : null,
+      desireValueCr: Number.isFinite(p.desire_value_cr) ? round2(p.desire_value_cr) : null,
+      executionValueCr: Number.isFinite(p.execution_value_cr) ? round2(p.execution_value_cr) : null,
+      omValueCr: typeof p.om_value_cr === 'number' && Number.isFinite(p.om_value_cr) ? round2(p.om_value_cr) : null,
+      completionDate: cleanStr(p.actual_completion_date, String(p.completion_year || '')),
+      category: p.category,
+      certificateAndSource: cleanStr(p.source_file ? `${p.certificate_ref} | Source: ${p.source_file}` : p.certificate_ref),
+    }));
+
+    const registrations: ExcelKeyValueRow[] = (master.registrations || []).map((r) => ({
+      label: r.authority,
+      value: `${r.class} (${r.category}) — ${r.status}${r.validity ? `, Valid: ${r.validity}` : ''}`,
+    }));
+
+    return {
+      companyId: 'comp-desire-01',
+      companyName: master.name,
+      roleLabel,
+      cin: cleanStr(master.cin, 'Unavailable'),
+      pan: cleanStr(master.pan, 'Unavailable'),
+      gst: cleanStr(master.gst, 'Unavailable'),
+      profileAvailable: true,
+      financialYears,
+      financialHighlights,
+      projects,
+      registrations,
+    };
+  };
+
+  const buildSectionFromSnapshot = (
+    snap: EvaluatedCompanyProfileSnapshot,
+    roleLabel: string
+  ): ExcelCompanyProfileSection => {
+    const financialYears: ExcelCompanyFinancialYearRow[] = (snap.financialYears || []).map((fy) => {
+      const turnoverCr = typeof fy.turnoverCr === 'number' && Number.isFinite(fy.turnoverCr) ? round2(fy.turnoverCr) : null;
+      const netWorthCr = typeof fy.netWorthCr === 'number' && Number.isFinite(fy.netWorthCr) ? round2(fy.netWorthCr) : null;
+      const escalationFactor = 1.0;
+      const parts: string[] = [];
+      if (fy.turnoverStatus || fy.turnoverSource) {
+        parts.push(`Turnover: ${cleanStr(fy.turnoverStatus, 'UNVERIFIED')}${fy.turnoverSource ? ` (${fy.turnoverSource})` : ''}`);
+      }
+      if (fy.netWorthStatus || fy.netWorthSource) {
+        parts.push(`Net Worth: ${cleanStr(fy.netWorthStatus, 'UNVERIFIED')}${fy.netWorthSource ? ` (${fy.netWorthSource})` : ''}`);
+      }
+      return {
+        financialYear: fy.financialYear,
+        turnoverCr,
+        escalationFactor,
+        escalatedTurnoverCr: turnoverCr !== null ? round2(turnoverCr * escalationFactor) : null,
+        netWorthCr,
+        source: parts.length > 0 ? parts.join(' | ') : 'Field-level verification status unavailable',
+      };
+    });
+
+    const financialHighlights: ExcelKeyValueRow[] = [
+      {
+        label: '3-year average turnover',
+        value:
+          typeof snap.threeYearAverageTurnoverCr === 'number' && Number.isFinite(snap.threeYearAverageTurnoverCr)
+            ? `${snap.threeYearAverageTurnoverCr.toFixed(2)} Rs Cr (${cleanStr(snap.threeYearAverageStatus, 'UNVERIFIED')})`
+            : `Unavailable (${cleanStr(snap.threeYearAverageStatus, 'MISSING')})`,
+      },
+      {
+        label: 'Peak annual turnover',
+        value:
+          typeof snap.peakTurnoverCr === 'number' && Number.isFinite(snap.peakTurnoverCr)
+            ? `${snap.peakTurnoverCr.toFixed(2)} Rs Cr${snap.peakTurnoverYear ? ` (${snap.peakTurnoverYear})` : ''} [${cleanStr(snap.peakTurnoverStatus, 'UNVERIFIED')}]`
+            : `Unavailable (${cleanStr(snap.peakTurnoverStatus, 'MISSING')})`,
+      },
+      {
+        label: 'Latest verified net worth',
+        value:
+          typeof snap.latestNetWorthCr === 'number' && Number.isFinite(snap.latestNetWorthCr)
+            ? `${snap.latestNetWorthCr.toFixed(2)} Rs Cr${snap.latestNetWorthYear ? ` (${snap.latestNetWorthYear})` : ''} [${cleanStr(snap.latestNetWorthStatus, 'UNVERIFIED')}]`
+            : `Unavailable (${cleanStr(snap.latestNetWorthStatus, 'MISSING')})`,
+      },
+      {
+        label: 'Bank solvency certificate',
+        value:
+          snap.solvency && typeof snap.solvency.amountCr === 'number' && Number.isFinite(snap.solvency.amountCr) && snap.solvency.amountCr > 0
+            ? `${snap.solvency.amountCr.toFixed(2)} Rs Cr${snap.solvency.bankName ? ` — ${snap.solvency.bankName}` : ''}${snap.solvency.certificateNo ? ` (Ref: ${snap.solvency.certificateNo})` : ''} [${cleanStr(snap.solvency.verificationStatus, 'UNVERIFIED')}]`
+            : `Unavailable (${cleanStr(snap.solvency?.verificationStatus, 'MISSING')})`,
+      },
+    ];
+
+    const projects: ExcelCompanyProjectRow[] = (snap.projects || []).map((p) => ({
+      projectId: p.projectId,
+      projectName: p.projectName,
+      client: p.client,
+      roleAndShare: p.roleAndShare,
+      contractValueCr: typeof p.contractValueCr === 'number' && Number.isFinite(p.contractValueCr) ? round2(p.contractValueCr) : null,
+      desireValueCr: typeof p.entityValueCr === 'number' && Number.isFinite(p.entityValueCr) ? round2(p.entityValueCr) : null,
+      executionValueCr: typeof p.executionValueCr === 'number' && Number.isFinite(p.executionValueCr) ? round2(p.executionValueCr) : null,
+      omValueCr: typeof p.omValueCr === 'number' && Number.isFinite(p.omValueCr) ? round2(p.omValueCr) : null,
+      completionDate: p.completionDate,
+      category: p.category,
+      certificateAndSource: `${p.certificateAndSource}${p.verificationStatus ? ` [${p.verificationStatus}]` : ''}`,
+    }));
+
+    const registrations: ExcelKeyValueRow[] = (snap.registrations || []).map((r) => ({
+      label: r.authority,
+      value: `${r.registrationClass} (${r.registrationCategory}) — ${r.statusText} [${r.verificationStatus} | ${r.sourceDocument}]`,
+    }));
+
+    return {
+      companyId: snap.companyId,
+      companyName: snap.companyName,
+      roleLabel,
+      cin: cleanStr(snap.cin, 'Unavailable'),
+      pan: cleanStr(snap.pan, 'Unavailable'),
+      gst: cleanStr(snap.gst, 'Unavailable'),
+      profileAvailable: true,
+      financialYears,
+      financialHighlights,
+      projects,
+      registrations,
+    };
+  };
+
+  const buildUnavailablePartnerSection = (
+    partnerId: string,
+    partnerName: string,
+    roleLabel: string
+  ): ExcelCompanyProfileSection => ({
+    companyId: partnerId,
+    companyName: partnerName,
+    roleLabel,
+    cin: 'Unavailable',
+    pan: 'Unavailable',
+    gst: 'Unavailable',
+    profileAvailable: false,
+    availabilityNotice: `No verified company profile snapshot available for ${partnerName} (${partnerId}). Fields are intentionally left unavailable rather than substituted with Desire Energy records.`,
+    financialYears: [],
+    financialHighlights: [
+      {
+        label: 'Partner profile status',
+        value: `Unavailable — verified company records for ${partnerName} were not present in the read-only company data source.`,
+      },
+    ],
+    projects: [],
+    registrations: [],
+  });
+
+  const activePerspectiveKey: 'desire' | 'jv' | 'combined' =
+    perspective?.activePerspectiveKey === 'jv'
+      ? 'jv'
+      : perspective?.activePerspectiveKey === 'combined'
+        ? 'combined'
+        : 'desire';
+
+  const leadSnapshot: EvaluatedCompanyProfileSnapshot | null =
+    report?.company_profiles?.lead ||
+    report?.perspectives?.desire?.company_profile ||
+    null;
+  const partnerSnapshot: EvaluatedCompanyProfileSnapshot | null =
+    report?.company_profiles?.partner ||
+    report?.perspectives?.jv?.company_profile ||
+    null;
+
+  const selectedPartnerId = cleanStr(
+    perspective?.jvResolution?.selectedPartner?.id ||
+      report?.perspectives?.selected_partner_id ||
+      partnerSnapshot?.companyId,
+    'selected-partner'
+  );
+  const selectedPartnerName = cleanStr(
+    perspective?.jvResolution?.selectedPartner?.name ||
+      report?.perspectives?.selected_partner_name ||
+      partnerSnapshot?.companyName,
+    'Selected Partner'
+  );
+
+  const leadSection = leadSnapshot
+    ? buildSectionFromSnapshot(
+        leadSnapshot,
+        activePerspectiveKey === 'combined' ? 'Lead Member' : 'Standalone Bidder'
+      )
+    : buildSectionFromMaster(
+        company,
+        activePerspectiveKey === 'combined' ? 'Lead Member' : 'Standalone Bidder'
+      );
+
+  const partnerSection = partnerSnapshot
+    ? buildSectionFromSnapshot(
+        partnerSnapshot,
+        activePerspectiveKey === 'combined' ? 'JV Partner' : 'Standalone Bidder'
+      )
+    : buildUnavailablePartnerSection(
+        selectedPartnerId,
+        selectedPartnerName,
+        activePerspectiveKey === 'combined' ? 'JV Partner' : 'Standalone Bidder'
+      );
+
+  const activeCompanySections: ExcelCompanyProfileSection[] =
+    activePerspectiveKey === 'jv'
+      ? [partnerSection]
+      : activePerspectiveKey === 'combined'
+        ? [leadSection, partnerSection]
+        : [leadSection];
+
+  const primaryCompanySection = activeCompanySections[0];
+  const companyProfileRunInfoText =
+    activePerspectiveKey === 'combined'
+      ? `Lead: ${leadSection.companyName} (CIN: ${leadSection.cin}) | Partner: ${partnerSection.companyName} (CIN: ${partnerSection.cin})`
+      : `${primaryCompanySection.companyName} (CIN: ${primaryCompanySection.cin})`;
+
+  const companyDataBannerName =
+    activePerspectiveKey === 'combined'
+      ? `${leadSection.companyName} + ${partnerSection.companyName} (JV)`
+      : primaryCompanySection.companyName;
+
   const runInformation: ExcelKeyValueRow[] = [
     { label: 'Assessed on', value: assessedDate },
     { label: 'Job / Tender ID', value: cleanStr(report?.tender_id, 'Not stated') },
-    { label: 'Company profile', value: `${company.name} (CIN: ${company.cin})` },
+    { label: 'Company profile', value: companyProfileRunInfoText },
     { label: 'Tender file', value: filename },
     { label: 'Document page coverage', value: cleanStr(perspective?.dynamicPageRange || telemetry?.pageRange, 'All extracted pages') },
     { label: 'Completeness gate', value: ca ? (ca.isComplete ? 'COMPLETE' : 'INCOMPLETE') : 'Evaluated' },
@@ -965,59 +1344,6 @@ export function buildEligibilityExcelViewModel(
     },
   ];
 
-  // Sheet 2: Company Data Used
-  const allYears = Array.from(
-    new Set([
-      ...Object.keys(company.year_wise_turnover || {}),
-      ...Object.keys(company.year_wise_net_worth || {}),
-    ])
-  ).sort();
-
-  const financialYears: ExcelCompanyFinancialYearRow[] = allYears.map((fy) => {
-    const t = company.year_wise_turnover?.[fy];
-    const nw = company.year_wise_net_worth?.[fy];
-    const turnoverCr = typeof t === 'number' && Number.isFinite(t) ? round2(t) : null;
-    const netWorthCr = typeof nw === 'number' && Number.isFinite(nw) ? round2(nw) : null;
-    const escalationFactor = 1.0;
-    return {
-      financialYear: fy,
-      turnoverCr,
-      escalationFactor,
-      escalatedTurnoverCr: turnoverCr !== null ? round2(turnoverCr * escalationFactor) : null,
-      netWorthCr,
-      source:
-        turnoverCr !== null && netWorthCr !== null
-          ? 'Audited Form-7 & Balance Sheet (Verified Master)'
-          : turnoverCr !== null
-            ? 'Form-7 Turnover Verified; Net Worth Pending Signed Audit'
-            : 'Balance Sheet Verified',
-    };
-  });
-
-  const financialHighlights: ExcelKeyValueRow[] = [
-    { label: 'Audited 3-year average turnover', value: `${company.three_year_average_turnover.toFixed(2)} Rs Cr` },
-    { label: 'Peak annual turnover', value: `${company.peak_turnover_cr.toFixed(2)} Rs Cr (${company.peak_turnover_year})` },
-    { label: 'Latest verified net worth', value: `${company.latest_net_worth_cr.toFixed(2)} Rs Cr (${company.latest_net_worth_year})` },
-    {
-      label: 'Bank solvency certificate',
-      value: `${company.solvency_certificate.amount_cr.toFixed(2)} Rs Cr — ${company.solvency_certificate.bank_name} (Ref: ${company.solvency_certificate.certificate_no}, dated ${company.solvency_certificate.issue_date}, ${company.solvency_certificate.validity})`,
-    },
-  ];
-
-  const projects: ExcelCompanyProjectRow[] = (company.project_register || []).map((p) => ({
-    projectId: p.project_id,
-    projectName: p.project_name,
-    client: p.client,
-    roleAndShare: p.jv_partner ? `JV (${p.desire_share_pct}% with ${p.jv_partner})` : `Sole (${p.desire_share_pct}%)`,
-    contractValueCr: Number.isFinite(p.contract_value_cr) ? round2(p.contract_value_cr) : null,
-    desireValueCr: Number.isFinite(p.desire_value_cr) ? round2(p.desire_value_cr) : null,
-    executionValueCr: Number.isFinite(p.execution_value_cr) ? round2(p.execution_value_cr) : null,
-    omValueCr: typeof p.om_value_cr === 'number' && Number.isFinite(p.om_value_cr) ? round2(p.om_value_cr) : null,
-    completionDate: cleanStr(p.actual_completion_date, String(p.completion_year || '')),
-    category: p.category,
-    certificateAndSource: cleanStr(p.source_file ? `${p.certificate_ref} | Source: ${p.source_file}` : p.certificate_ref),
-  }));
-
   // Deduplicated evidence records actually cited across this report's criteria
   const citedEvidenceMap = new Map<string, ExcelCitedEvidenceRow>();
   for (const item of allCriteriaRaw) {
@@ -1028,7 +1354,7 @@ export function buildEligibilityExcelViewModel(
       citedEvidenceMap.set(recId, {
         recordId: recId,
         label: cleanStr(ref?.label, recId),
-        sourceDocument: cleanStr(ref?.sourceDocument, 'Verified Company Master'),
+        sourceDocument: cleanStr(ref?.sourceDocument, 'Verified Company Record'),
         sourcePageOrRef: cleanStr(ref?.sourcePageOrRef, '—'),
         valueUsed: ref?.valueUsed !== undefined && ref?.valueUsed !== null ? String(ref.valueUsed) : '—',
         verificationStatus: cleanStr(ref?.verificationStatus, 'VERIFIED'),
@@ -1042,7 +1368,7 @@ export function buildEligibilityExcelViewModel(
     filenameSlug: sanitizeFilenameSlug(filename || tenderTitle),
     header: {
       title: `${tenderTitle} — Eligibility Result`,
-      subtitle: `Assessed ${assessedDate} · ${company.name} · ${cleanStr(perspective?.entityName, 'Standalone')} · ${totalCounts.total} criteria`,
+      subtitle: `Assessed ${assessedDate} · ${companyDataBannerName} · ${cleanStr(perspective?.perspectiveLabel || perspective?.entityName, 'Standalone')} · ${totalCounts.total} criteria`,
       notice:
         'Structured spreadsheet view built directly from verified assessment data. Missing values remain blank (never coerced to 0). Source clauses and pages are preserved verbatim.',
       assessedOn: assessedDate,
@@ -1066,14 +1392,15 @@ export function buildEligibilityExcelViewModel(
     unclearAndAudit,
     runInformation,
     companyDataUsed: {
-      companyName: company.name,
-      cin: company.cin,
-      pan: company.pan,
-      gst: company.gst,
-      financialYears,
-      financialHighlights,
-      projects,
+      companyName: companyDataBannerName,
+      cin: primaryCompanySection.cin,
+      pan: primaryCompanySection.pan,
+      gst: primaryCompanySection.gst,
+      financialYears: primaryCompanySection.financialYears,
+      financialHighlights: primaryCompanySection.financialHighlights,
+      projects: primaryCompanySection.projects,
       citedEvidence: Array.from(citedEvidenceMap.values()),
+      companies: activeCompanySections,
     },
   };
 }

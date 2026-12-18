@@ -478,6 +478,26 @@ export async function generateEligibilityExcelBuffer(
   const WS2_WIDTHS = [16, 36, 26, 22, 16, 16, 16, 16, 16, 24, 40];
   ws2.columns = WS2_WIDTHS.map((width) => ({ width }));
 
+  const companySections =
+    Array.isArray(viewModel.companyDataUsed.companies) && viewModel.companyDataUsed.companies.length > 0
+      ? viewModel.companyDataUsed.companies
+      : [
+          {
+            companyId: 'primary',
+            companyName: viewModel.companyDataUsed.companyName,
+            roleLabel: 'Evaluated Entity',
+            cin: viewModel.companyDataUsed.cin,
+            pan: viewModel.companyDataUsed.pan,
+            gst: viewModel.companyDataUsed.gst,
+            profileAvailable: true,
+            financialYears: viewModel.companyDataUsed.financialYears,
+            financialHighlights: viewModel.companyDataUsed.financialHighlights,
+            projects: viewModel.companyDataUsed.projects,
+            registrations: [],
+          },
+        ];
+
+  const isMultiCompany = companySections.length > 1;
   const s2r1 = ws2.addRow([`Company Data Used — ${viewModel.companyDataUsed.companyName}`]);
   ws2.mergeCells(1, 1, 1, WS2_COLS);
   s2r1.height = 26;
@@ -486,7 +506,9 @@ export async function generateEligibilityExcelBuffer(
   s2r1.getCell(1).alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
 
   const s2r2 = ws2.addRow([
-    `CIN: ${viewModel.companyDataUsed.cin} · PAN: ${viewModel.companyDataUsed.pan} · GST: ${viewModel.companyDataUsed.gst}`,
+    isMultiCompany
+      ? companySections.map((cs) => `${cs.roleLabel}: ${cs.companyName} (CIN: ${cs.cin})`).join('  |  ')
+      : `CIN: ${companySections[0].cin} · PAN: ${companySections[0].pan} · GST: ${companySections[0].gst}`,
   ]);
   ws2.mergeCells(2, 1, 2, WS2_COLS);
   s2r2.height = 20;
@@ -496,93 +518,148 @@ export async function generateEligibilityExcelBuffer(
 
   ws2.addRow([]);
 
-  // Table 1: Year-wise Financials
-  addSectionBanner(ws2, '1. Audited Year-Wise Financials (Rs Cr)', WS2_COLS);
-  addTableHeaderRow(ws2, [
-    'Financial Year',
-    'Turnover (Rs Cr)',
-    'Escalation Factor',
-    'Escalated Turnover (Rs Cr)',
-    'Net Worth (Rs Cr)',
-    'Source / Verification Status',
-  ]);
-  // Merge remaining header columns for Source
-  const finHdrRowNum = ws2.lastRow!.number;
-  ws2.mergeCells(finHdrRowNum, 6, finHdrRowNum, WS2_COLS);
+  for (let compIdx = 0; compIdx < companySections.length; compIdx++) {
+    const cs = companySections[compIdx];
+    const sectionPrefix = isMultiCompany ? `Company ${compIdx + 1} (${cs.roleLabel}) — ${cs.companyName}` : cs.companyName;
 
-  for (const fy of viewModel.companyDataUsed.financialYears) {
-    const row = ws2.addRow([
-      fy.financialYear,
-      fy.turnoverCr !== null ? fy.turnoverCr : '',
-      fy.escalationFactor,
-      '', // formula below
-      fy.netWorthCr !== null ? fy.netWorthCr : '',
-      fy.source,
-    ]);
-    const r = row.number;
-    ws2.mergeCells(r, 6, r, WS2_COLS);
-    for (let c = 1; c <= WS2_COLS; c++) {
-      row.getCell(c).border = THIN_BORDER;
-      row.getCell(c).font = { name: 'Calibri', size: 10, color: { argb: COLOR_TEXT_DARK } };
-      row.getCell(c).alignment = { vertical: 'middle', horizontal: c >= 2 && c <= 5 ? 'right' : 'left', wrapText: true };
+    if (isMultiCompany) {
+      const compHdr = ws2.addRow([
+        `${sectionPrefix}  |  CIN: ${cs.cin} · PAN: ${cs.pan} · GST: ${cs.gst}`,
+      ]);
+      ws2.mergeCells(compHdr.number, 1, compHdr.number, WS2_COLS);
+      compHdr.height = 23;
+      compHdr.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: COLOR_NAVY } };
+      compHdr.getCell(1).font = { name: 'Calibri', size: 11, bold: true, color: { argb: COLOR_WHITE } };
+      compHdr.getCell(1).alignment = { vertical: 'middle', horizontal: 'left', indent: 1 };
     }
-    row.getCell(2).numFmt = NUM_FORMAT_DEC2;
-    row.getCell(3).numFmt = '0.00"x"';
-    row.getCell(4).value = {
-      formula: `IF(B${r}="","",B${r}*C${r})`,
-      result: fy.escalatedTurnoverCr ?? '',
-    };
-    row.getCell(4).numFmt = NUM_FORMAT_DEC2;
-    row.getCell(5).numFmt = NUM_FORMAT_DEC2;
-    row.height = 20;
-  }
 
-  for (const hl of viewModel.companyDataUsed.financialHighlights) {
-    addKeyValueRow(ws2, hl.label, hl.value, WS2_COLS);
-  }
-  ws2.addRow([]);
-
-  // Table 2: Verified Work Certificates / Project Register
-  addSectionBanner(ws2, `2. Verified Work Certificates & Project Register (${viewModel.companyDataUsed.projects.length} project(s))`, WS2_COLS);
-  addTableHeaderRow(ws2, [
-    'Project ID',
-    'Project Name',
-    'Client',
-    'Role / Share',
-    'Contract Value (Rs Cr)',
-    'Desire Value (Rs Cr)',
-    'Execution (Rs Cr)',
-    'O&M (Rs Cr)',
-    'Completed',
-    'Category',
-    'Certificate & Source File',
-  ]);
-
-  for (const p of viewModel.companyDataUsed.projects) {
-    const row = ws2.addRow([
-      p.projectId,
-      p.projectName,
-      p.client,
-      p.roleAndShare,
-      p.contractValueCr !== null ? p.contractValueCr : '',
-      p.desireValueCr !== null ? p.desireValueCr : '',
-      p.executionValueCr !== null ? p.executionValueCr : '',
-      p.omValueCr !== null ? p.omValueCr : '',
-      p.completionDate,
-      p.category,
-      p.certificateAndSource,
-    ]);
-    for (let c = 1; c <= WS2_COLS; c++) {
-      row.getCell(c).border = THIN_BORDER;
-      row.getCell(c).font = { name: 'Calibri', size: 10, color: { argb: COLOR_TEXT_DARK } };
-      row.getCell(c).alignment = { vertical: 'top', horizontal: c >= 5 && c <= 8 ? 'right' : 'left', wrapText: true };
+    if (!cs.profileAvailable && cs.availabilityNotice) {
+      const noticeRow = ws2.addRow([cs.availabilityNotice]);
+      ws2.mergeCells(noticeRow.number, 1, noticeRow.number, WS2_COLS);
+      noticeRow.getCell(1).font = { name: 'Calibri', size: 10, italic: true, color: { argb: COLOR_TEXT_MUTED } };
+      for (let c = 1; c <= WS2_COLS; c++) noticeRow.getCell(c).border = THIN_BORDER;
+      noticeRow.height = 24;
     }
-    [5, 6, 7, 8].forEach((colIdx) => {
-      row.getCell(colIdx).numFmt = NUM_FORMAT_DEC2;
-    });
-    row.height = estimateRowHeight([p.projectName, p.client, p.certificateAndSource], [36, 26, 40], 22);
+
+    // Table 1: Year-wise Financials
+    addSectionBanner(
+      ws2,
+      isMultiCompany
+        ? `${compIdx + 1}.1 Audited Year-Wise Financials — ${cs.companyName} (Rs Cr)`
+        : '1. Audited Year-Wise Financials (Rs Cr)',
+      WS2_COLS
+    );
+    addTableHeaderRow(ws2, [
+      'Financial Year',
+      'Turnover (Rs Cr)',
+      'Escalation Factor',
+      'Escalated Turnover (Rs Cr)',
+      'Net Worth (Rs Cr)',
+      'Source / Verification Status',
+    ]);
+    const finHdrRowNum = ws2.lastRow!.number;
+    ws2.mergeCells(finHdrRowNum, 6, finHdrRowNum, WS2_COLS);
+
+    if (cs.financialYears.length === 0) {
+      const emptyFin = ws2.addRow([`No verified year-wise financial records available for ${cs.companyName}.`]);
+      ws2.mergeCells(emptyFin.number, 1, emptyFin.number, WS2_COLS);
+      emptyFin.getCell(1).font = { name: 'Calibri', size: 10, italic: true, color: { argb: COLOR_TEXT_MUTED } };
+      for (let c = 1; c <= WS2_COLS; c++) emptyFin.getCell(c).border = THIN_BORDER;
+    } else {
+      for (const fy of cs.financialYears) {
+        const row = ws2.addRow([
+          fy.financialYear,
+          fy.turnoverCr !== null ? fy.turnoverCr : '',
+          fy.escalationFactor,
+          '', // formula below
+          fy.netWorthCr !== null ? fy.netWorthCr : '',
+          fy.source,
+        ]);
+        const r = row.number;
+        ws2.mergeCells(r, 6, r, WS2_COLS);
+        for (let c = 1; c <= WS2_COLS; c++) {
+          row.getCell(c).border = THIN_BORDER;
+          row.getCell(c).font = { name: 'Calibri', size: 10, color: { argb: COLOR_TEXT_DARK } };
+          row.getCell(c).alignment = { vertical: 'middle', horizontal: c >= 2 && c <= 5 ? 'right' : 'left', wrapText: true };
+        }
+        row.getCell(2).numFmt = NUM_FORMAT_DEC2;
+        row.getCell(3).numFmt = '0.00"x"';
+        row.getCell(4).value = {
+          formula: `IF(B${r}="","",B${r}*C${r})`,
+          result: fy.escalatedTurnoverCr ?? '',
+        };
+        row.getCell(4).numFmt = NUM_FORMAT_DEC2;
+        row.getCell(5).numFmt = NUM_FORMAT_DEC2;
+        row.height = 20;
+      }
+    }
+
+    for (const hl of cs.financialHighlights) {
+      addKeyValueRow(ws2, hl.label, hl.value, WS2_COLS);
+    }
+
+    if (Array.isArray(cs.registrations) && cs.registrations.length > 0) {
+      for (const reg of cs.registrations) {
+        addKeyValueRow(ws2, `Registration — ${reg.label}`, reg.value, WS2_COLS);
+      }
+    }
+    ws2.addRow([]);
+
+    // Table 2: Verified Work Certificates / Project Register
+    addSectionBanner(
+      ws2,
+      isMultiCompany
+        ? `${compIdx + 1}.2 Verified Work Certificates & Project Register — ${cs.companyName} (${cs.projects.length} project(s))`
+        : `2. Verified Work Certificates & Project Register (${cs.projects.length} project(s))`,
+      WS2_COLS
+    );
+    addTableHeaderRow(ws2, [
+      'Project ID',
+      'Project Name',
+      'Client',
+      'Role / Share',
+      'Contract Value (Rs Cr)',
+      'Entity Value (Rs Cr)',
+      'Execution (Rs Cr)',
+      'O&M (Rs Cr)',
+      'Completed',
+      'Category',
+      'Certificate & Source File',
+    ]);
+
+    if (cs.projects.length === 0) {
+      const emptyProj = ws2.addRow([`No verified project certificates available for ${cs.companyName}.`]);
+      ws2.mergeCells(emptyProj.number, 1, emptyProj.number, WS2_COLS);
+      emptyProj.getCell(1).font = { name: 'Calibri', size: 10, italic: true, color: { argb: COLOR_TEXT_MUTED } };
+      for (let c = 1; c <= WS2_COLS; c++) emptyProj.getCell(c).border = THIN_BORDER;
+    } else {
+      for (const p of cs.projects) {
+        const row = ws2.addRow([
+          p.projectId,
+          p.projectName,
+          p.client,
+          p.roleAndShare,
+          p.contractValueCr !== null ? p.contractValueCr : '',
+          p.desireValueCr !== null ? p.desireValueCr : '',
+          p.executionValueCr !== null ? p.executionValueCr : '',
+          p.omValueCr !== null ? p.omValueCr : '',
+          p.completionDate,
+          p.category,
+          p.certificateAndSource,
+        ]);
+        for (let c = 1; c <= WS2_COLS; c++) {
+          row.getCell(c).border = THIN_BORDER;
+          row.getCell(c).font = { name: 'Calibri', size: 10, color: { argb: COLOR_TEXT_DARK } };
+          row.getCell(c).alignment = { vertical: 'top', horizontal: c >= 5 && c <= 8 ? 'right' : 'left', wrapText: true };
+        }
+        [5, 6, 7, 8].forEach((colIdx) => {
+          row.getCell(colIdx).numFmt = NUM_FORMAT_DEC2;
+        });
+        row.height = estimateRowHeight([p.projectName, p.client, p.certificateAndSource], [36, 26, 40], 22);
+      }
+    }
+    ws2.addRow([]);
   }
-  ws2.addRow([]);
 
   // Table 3: Evidence Records Cited in This Assessment
   addSectionBanner(

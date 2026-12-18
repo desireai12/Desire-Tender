@@ -15,6 +15,12 @@
  */
 
 import type { PageDisposition } from './dbTypes';
+import type { EvaluatedCompanyProfileSnapshot } from './eligibilityExcelModel';
+import {
+  extractStructuredTenderMetadata,
+  NOT_FOUND_DISPLAY,
+  type ExtractedTenderMetadata,
+} from './tenderMetadataExtractor';
 import {
   triagePdfPages,
   type PageTriageRecord,
@@ -23,6 +29,7 @@ import {
 import {
   extractResumableMultiBatchDocument,
   normalizeGranularParameterKey,
+  recoverMissingStructuredClausesFromPageText,
   type GeminiVisionOptions,
   type ResumableExtractionOptions,
   type ResumableExtractionResult,
@@ -178,6 +185,7 @@ export interface VisionEligibilityPipelineResult {
   partnerKnowledge: VerifiedCompanyKnowledgeBundle | null;
   referenceHints: HistoricalReferenceHint[];
   tenderSpec: GenericTenderSpec | null;
+  tenderMetadata?: ExtractedTenderMetadata | null;
   evaluationReport: GenericTenderEvaluationReport | DeferredTenderEvaluationReport;
   /** Independent evaluations for Option 1 (Desire Alone), Option 2 (Partner Alone), and Option 3 (Desire + Partner JV). */
   perspectives?: ThreePerspectiveEvaluationBundle | null;
@@ -507,6 +515,29 @@ export async function runVisionEligibilityPipeline(
   }
   const triagePageMap = new Map(triage.pages.map((p) => [p.pageNumber, p]));
 
+  // Phase D4.4.68: Deterministically recover omitted structured clauses (JV financial evaluation,
+  // O&M annual-payout Option 2, and full Bid Capacity formula/variables) from digital page text.
+  const combinedRecoveryPageText = new Map<number, string>();
+  if (triage.pageTextMap) {
+    for (const [k, v] of Object.entries(triage.pageTextMap)) {
+      const pn = Number(k);
+      if (Number.isFinite(pn) && typeof v === 'string' && v.trim()) {
+        combinedRecoveryPageText.set(pn, v);
+      }
+    }
+  }
+  for (const [pn, pt] of pageTextMap.entries()) {
+    if (pt.text && pt.text.trim()) {
+      combinedRecoveryPageText.set(pn, pt.text);
+    }
+  }
+  if (combinedRecoveryPageText.size > 0) {
+    extractionResult.extraction.all_clauses = recoverMissingStructuredClausesFromPageText(
+      combinedRecoveryPageText,
+      extractionResult.extraction.all_clauses
+    );
+  }
+
   // 3. Cross-Page Conflict Detection across all extracted clauses
   const normalizedClauseParameterKeys = extractionResult.extraction.all_clauses.map((c) =>
     normalizeGranularParameterKey(c)
@@ -833,6 +864,20 @@ export async function runVisionEligibilityPipeline(
   };
 
   tracker.startStage('FINAL_REPORT_GENERATION', 'Assembling dual eligibility evaluation and final report');
+  const tenderMetadata = extractStructuredTenderMetadata({
+    filename: options.filename || options.tenderTitle || '',
+    pageTextMap: combinedRecoveryPageText,
+    clauses: extractionResult.extraction.all_clauses,
+    jvPolicySummary: evaluationReport.jvEvaluation
+      ? {
+          status: evaluationReport.jvEvaluation.policyStatus,
+          reason: evaluationReport.jvEvaluation.reason,
+          sourcePage: evaluationReport.jvEvaluation.sourcePage ?? null,
+          sourceQuote: evaluationReport.jvEvaluation.sourceQuote ?? null,
+        }
+      : null,
+  });
+
   const processingProgress: TenderProcessingProgressSnapshot = tracker.finalize({
     extractionComplete: Boolean(completenessReport.isComplete && extractionIsComplete),
     verificationComplete: Boolean(completenessReport.isComplete && extractionIsComplete),
@@ -849,6 +894,7 @@ export async function runVisionEligibilityPipeline(
     partnerKnowledge,
     referenceHints,
     tenderSpec,
+    tenderMetadata,
     evaluationReport,
     perspectives: threePerspectives,
     aiVerifications: aiAudit.verifications,
@@ -937,6 +983,101 @@ function renderDeterministicTextReport(
  * by `/api/v1/tender/analyze` & existing `EligibilityChecker.tsx` consumers without
  * generating subjective AI eligibility percentages.
  */
+/**
+ * Read-only serializer that captures the evaluated company's actual field-level provenance,
+ * financials, projects, and registrations for Sheet 2 (`Company Data Used`) without
+ * duplicating or mutating master/Supabase records (Phase D4.4.67).
+ */
+export function serializeKnowledgeBundleToCompanySnapshot(
+  bundle: VerifiedCompanyKnowledgeBundle
+): EvaluatedCompanyProfileSnapshot {
+  const turnoverByFy = new Map<string, { amountCr: number | null; status: string; source: string }>();
+  for (const r of bundle.financials.annualTurnovers || []) {
+    turnoverByFy.set(r.financialYear, {
+      amountCr: typeof r.amountCr === 'number' && Number.isFinite(r.amountCr) ? r.amountCr : null,
+      status: r.verificationStatus,
+      source: r.sourceDocument,
+    });
+  }
+  const nwByFy = new Map<string, { amountCr: number | null; status: string; source: string }>();
+  for (const r of bundle.financials.netWorthRecords || []) {
+    nwByFy.set(r.financialYear, {
+      amountCr: typeof r.amountCr === 'number' && Number.isFinite(r.amountCr) ? r.amountCr : null,
+      status: r.verificationStatus,
+      source: r.sourceDocument,
+    });
+  }
+  const allFys = Array.from(new Set([...turnoverByFy.keys(), ...nwByFy.keys()])).sort();
+  const financialYears = allFys.map((fy) => {
+    const t = turnoverByFy.get(fy);
+    const nw = nwByFy.get(fy);
+    return {
+      financialYear: fy,
+      turnoverCr: t?.amountCr ?? null,
+      turnoverStatus: t?.status,
+      turnoverSource: t?.source,
+      netWorthCr: nw?.amountCr ?? null,
+      netWorthStatus: nw?.status,
+      netWorthSource: nw?.source,
+    };
+  });
+
+  const projects = (bundle.similarWorks || []).map((p) => ({
+    projectId: p.projectId,
+    projectName: p.projectName,
+    client: p.client,
+    roleAndShare: p.entitySharePct < 100 ? `JV (${p.entitySharePct}%)` : `Sole (${p.entitySharePct}%)`,
+    contractValueCr: Number.isFinite(p.contractValueCr) ? p.contractValueCr : null,
+    entityValueCr: Number.isFinite(p.entityShareValueCr) ? p.entityShareValueCr : null,
+    executionValueCr: Number.isFinite(p.executionValueCr) ? p.executionValueCr : null,
+    omValueCr: typeof p.omValueCr === 'number' && Number.isFinite(p.omValueCr) ? p.omValueCr : null,
+    completionDate: p.actualCompletionDate || String(p.completionYear || ''),
+    category: p.projectCategory,
+    certificateAndSource: `${p.sourcePageOrRef} | Source: ${p.sourceDocument}`,
+    verificationStatus: p.verificationStatus,
+  }));
+
+  const registrations = (bundle.registrations || []).map((r) => ({
+    authority: r.authority,
+    registrationClass: r.registrationClass,
+    registrationCategory: r.registrationCategory,
+    statusText: r.statusText,
+    verificationStatus: r.verificationStatus,
+    sourceDocument: r.sourceDocument,
+  }));
+
+  return {
+    companyId: bundle.companyId,
+    companyName: bundle.companyName,
+    cin: bundle.identifiers?.cin || null,
+    pan: bundle.identifiers?.pan || null,
+    gst: bundle.identifiers?.gst || null,
+    identifiersVerificationStatus: bundle.identifiers?.verificationStatus,
+    financialYears,
+    threeYearAverageTurnoverCr: bundle.financials.threeYearAverageTurnover?.amountCr ?? null,
+    threeYearAverageStatus: bundle.financials.threeYearAverageTurnover?.verificationStatus,
+    peakTurnoverCr: bundle.financials.peakTurnover?.amountCr ?? null,
+    peakTurnoverYear: bundle.financials.peakTurnover?.financialYear ?? null,
+    peakTurnoverStatus: bundle.financials.peakTurnover?.verificationStatus,
+    latestNetWorthCr: bundle.financials.latestVerifiedNetWorth?.amountCr ?? null,
+    latestNetWorthYear: bundle.financials.latestVerifiedNetWorth?.financialYear ?? null,
+    latestNetWorthStatus: bundle.financials.latestVerifiedNetWorth?.verificationStatus ?? 'MISSING',
+    solvency: bundle.solvency
+      ? {
+          amountCr: Number.isFinite(bundle.solvency.amountCr) ? bundle.solvency.amountCr : null,
+          bankName: bundle.solvency.bankName || null,
+          certificateNo: bundle.solvency.certificateNo || null,
+          issueDate: bundle.solvency.issueDate || null,
+          validUpto: bundle.solvency.validUpto || null,
+          verificationStatus: bundle.solvency.verificationStatus,
+          sourceDocument: bundle.solvency.sourceDocument,
+        }
+      : null,
+    projects,
+    registrations,
+  };
+}
+
 export function formatPipelineResponseForLegacyContract(
   pipelineResult: VisionEligibilityPipelineResult,
   meta: {
@@ -1118,13 +1259,57 @@ export function formatPipelineResponseForLegacyContract(
     }),
   ].join('\n');
 
+  const tm = pipelineResult.tenderMetadata ?? null;
+  const resolvedTenderTitle =
+    tm && tm.nameOfWork.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT'
+      ? tm.nameOfWork.displayValue
+      : rep.tenderTitle;
+  const resolvedTenderRef =
+    tm && tm.tenderNoticeNumber.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT'
+      ? tm.tenderNoticeNumber.displayValue
+      : rep.tenderReference || NOT_FOUND_DISPLAY;
+  const resolvedHeaderSummary = tm
+    ? {
+        name_of_work: tm.nameOfWork.displayValue,
+        tender_reference: tm.tenderNoticeNumber.displayValue,
+        department: tm.departmentOrAuthority.displayValue,
+        project_location: tm.projectLocation.displayValue,
+        project_category_from_document: tm.projectCategoryFromDocument.displayValue,
+        tender_value: tm.estimatedProjectCost.displayValue,
+        minimum_bid_capacity: tm.minimumBidCapacity.displayValue,
+        bid_capacity_formula: tm.bidCapacityFormula.displayValue,
+        bid_capacity_variables: tm.bidCapacityVariables.displayValue,
+        emd: tm.emdBidSecurity.displayValue,
+        fee: tm.tenderFee.displayValue,
+        tender_fee: tm.tenderFee.displayValue,
+        security_deposit_pbg: tm.securityDepositPbg.displayValue,
+        pbg: tm.securityDepositPbg.displayValue,
+        solvency_required: tm.solvencyRequirement.displayValue,
+        completion_period: tm.completionPeriod.displayValue,
+        trial_run_period: tm.trialRunPeriod.displayValue,
+        om_period: tm.omDuration.displayValue,
+        defect_liability: tm.defectLiabilityPeriod.displayValue,
+        bid_validity_period: tm.bidValidityPeriod.displayValue,
+        pre_bid_date: tm.preBidMeeting.displayValue,
+        publish_date: tm.publishOrDownloadPeriod.displayValue,
+        bid_submission_deadline: tm.bidSubmissionDeadline.displayValue,
+        bid_opening_date: tm.bidOpeningDate.displayValue,
+      }
+    : null;
+
   const evaluationReport = {
     pipeline: 'vision_c4_generic',
     tender_id: meta.tenderId,
-    tender_title: rep.tenderTitle,
-    tender_reference: rep.tenderReference || 'Not Specified in Document',
-    project_category: meta.projectCategory || 'EPC',
+    tender_title: resolvedTenderTitle,
+    tender_reference: resolvedTenderRef,
+    project_category:
+      tm && tm.projectCategoryFromDocument.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT'
+        ? tm.projectCategoryFromDocument.displayValue
+        : meta.projectCategory || NOT_FOUND_DISPLAY,
+    user_selected_project_category: meta.projectCategory || null,
     filename: meta.filename,
+    tender_metadata: tm,
+    header_summary: resolvedHeaderSummary,
     is_rejected_non_tender: false,
     verdict: legacyVerdict,
     overall_verdict: rep.overallVerdict,
@@ -1354,16 +1539,41 @@ export function formatPipelineResponseForLegacyContract(
             };
           };
 
+          const leadCompanySnapshot = pipelineResult.leadKnowledge
+            ? serializeKnowledgeBundleToCompanySnapshot(pipelineResult.leadKnowledge)
+            : null;
+          const partnerCompanySnapshot = pipelineResult.partnerKnowledge
+            ? serializeKnowledgeBundleToCompanySnapshot(pipelineResult.partnerKnowledge)
+            : null;
+
           return {
-            desire: serializePerspective(pipelineResult.perspectives.desire, !pipelineResult.partnerKnowledge),
-            jv: serializePerspective(pipelineResult.perspectives.jv, false),
-            combined: serializePerspective(pipelineResult.perspectives.combined, Boolean(pipelineResult.partnerKnowledge)),
+            desire: {
+              ...serializePerspective(pipelineResult.perspectives.desire, !pipelineResult.partnerKnowledge),
+              company_profile: leadCompanySnapshot,
+            },
+            jv: {
+              ...serializePerspective(pipelineResult.perspectives.jv, false),
+              company_profile: partnerCompanySnapshot,
+            },
+            combined: {
+              ...serializePerspective(pipelineResult.perspectives.combined, Boolean(pipelineResult.partnerKnowledge)),
+              company_profile: leadCompanySnapshot,
+              partner_company_profile: partnerCompanySnapshot,
+            },
             selected_partner_id: pipelineResult.perspectives.selectedPartnerId,
             selected_partner_name: pipelineResult.perspectives.selectedPartnerName,
             has_verified_partner_profile: pipelineResult.perspectives.hasVerifiedPartnerProfile,
           };
         })()
       : null,
+    company_profiles: {
+      lead: pipelineResult.leadKnowledge
+        ? serializeKnowledgeBundleToCompanySnapshot(pipelineResult.leadKnowledge)
+        : null,
+      partner: pipelineResult.partnerKnowledge
+        ? serializeKnowledgeBundleToCompanySnapshot(pipelineResult.partnerKnowledge)
+        : null,
+    },
     clauses_breakdown: clausesBreakdown,
     audit_warnings: rep.auditWarnings,
     processing_progress: pipelineResult.processingProgress,

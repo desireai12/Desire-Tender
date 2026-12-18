@@ -362,6 +362,11 @@ export interface DerivedVisionPerspectiveData {
   fulfilled_pct: string;
   recommendation: string;
   headerDetails: {
+    nameOfWork?: string;
+    tenderReference?: string;
+    department?: string;
+    projectLocation?: string;
+    projectCategoryFromDocument?: string;
     tenderValue: string;
     emd: string;
     fee: string;
@@ -369,11 +374,16 @@ export interface DerivedVisionPerspectiveData {
     solvencyRequired: string;
     defectLiability: string;
     completionPeriod: string;
+    trialRunPeriod?: string;
     omPeriod: string;
+    bidValidityPeriod?: string;
     preBidDate: string;
     publishDate: string;
+    bidSubmissionDeadline?: string;
+    bidOpeningDate?: string;
     minimumRequiredBidCapacity?: string;
     bidCapacityFormula?: string;
+    bidCapacityVariables?: string;
     actualBidderBidCapacity?: string;
   };
   dynamicPageRange: string;
@@ -461,13 +471,52 @@ function findEstimatedTenderValueText(clauses: any[], fallback: string): string 
     candidates[0];
   if (!preferred) return fallback;
 
-  const raw = fmtSafeVal(preferred.required_value || preferred.tender_requirement, fallback);
-  // If the clause has an explicit currency amount in INR/Rs/Cr, surface it cleanly
-  const moneyMatch = raw.match(/(?:₹|rs\.?|inr)\s*[\d,]+(?:\.\d+)?(?:\s*(?:cr(?:ore)?s?|lakhs?|lacs?))?/i);
-  if (moneyMatch) {
-    return moneyMatch[0].trim();
+  const formatInrWithCr = (amountInr: number): string => {
+    const formattedInr = amountInr.toLocaleString('en-IN', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    const cr = amountInr / 1e7;
+    return cr >= 0.01 ? `₹${formattedInr} (₹${cr.toFixed(2)} Cr)` : `₹${formattedInr}`;
+  };
+
+  // 1. Prefer verified numeric extracted_value + unit (e.g. 5348936627 INR -> ₹5,34,89,36,627.00 (₹534.89 Cr))
+  const rawNum =
+    typeof preferred.extracted_value === 'number' && Number.isFinite(preferred.extracted_value) && preferred.extracted_value > 0
+      ? preferred.extracted_value
+      : null;
+  const rawUnit = String(preferred.extracted_unit || '').trim().toLowerCase();
+  if (rawNum !== null) {
+    if (/^(?:inr|rs\.?|₹)$/.test(rawUnit) || (!rawUnit && rawNum >= 100000)) {
+      return formatInrWithCr(rawNum);
+    }
+    if (/^cr(?:ore)?s?\.?$/.test(rawUnit)) {
+      return `₹${rawNum.toFixed(2)} Cr`;
+    }
+    if (/^(?:lakh|lac)s?\.?$/.test(rawUnit)) {
+      return `₹${rawNum.toFixed(2)} Lakhs`;
+    }
   }
-  return raw;
+
+  // 2. Otherwise search tender_requirement first, then required_value, for an explicit currency figure
+  const candidatesText = [
+    fmtSafeVal(preferred.tender_requirement, ''),
+    fmtSafeVal(preferred.required_value, ''),
+  ].filter(Boolean);
+
+  for (const txt of candidatesText) {
+    const moneyMatch = txt.match(/(?:₹|rs\.?|inr)\s*(?:₹\s*)?([\d,]+(?:\.\d+)?)(?:\s*(cr(?:ore)?s?|lakhs?|lacs?))?/i);
+    if (moneyMatch) {
+      const numVal = Number(moneyMatch[1].replace(/,/g, ''));
+      const unitTok = (moneyMatch[2] || '').trim().toLowerCase();
+      if (Number.isFinite(numVal) && numVal > 0 && !unitTok && numVal >= 100000) {
+        return formatInrWithCr(numVal);
+      }
+      return moneyMatch[0].replace(/^rs\.?\s*₹/i, '₹').trim();
+    }
+  }
+
+  return fmtSafeVal(preferred.required_value || preferred.tender_requirement, fallback);
 }
 
 /**
@@ -690,8 +739,50 @@ export function deriveVisionPerspectiveData(
   const pageNums = normalizedAll
     .map((c) => c.source_page ?? parseInt(c.page_ref.replace(/\D/g, ''), 10))
     .filter((n) => Number.isFinite(n) && n > 0);
-  const dynamicPageRange =
-    pageNums.length > 0 ? `pp. ${Math.min(...pageNums)}-${Math.max(...pageNums)}` : 'Document Source';
+  const missingPagesForRange: number[] = Array.isArray(report?.completeness_audit?.missingPages)
+    ? report.completeness_audit.missingPages
+    : Array.isArray(report?.stage_telemetry?.missingPages)
+      ? report.stage_telemetry.missingPages
+      : [];
+  const unreadablePagesForRange: number[] = Array.isArray(report?.completeness_audit?.unreadablePages)
+    ? report.completeness_audit.unreadablePages
+    : Array.isArray(report?.stage_telemetry?.unreadablePages)
+      ? report.stage_telemetry.unreadablePages
+      : [];
+  const authoritativeTotalPages = Number(
+    report?.processing_progress?.totalPages ??
+      report?.stage_telemetry?.triageTotalPages ??
+      report?.completeness_audit?.totalPages ??
+      0
+  );
+  const authoritativeProcessedPages = Number(
+    report?.processing_progress?.pagesProcessed ??
+      (authoritativeTotalPages > 0
+        ? Math.max(0, authoritativeTotalPages - missingPagesForRange.length - unreadablePagesForRange.length)
+        : 0)
+  );
+  const authoritativePendingPages = Number(
+    report?.processing_progress?.pagesPending ??
+      Math.max(0, authoritativeTotalPages - authoritativeProcessedPages)
+  );
+
+  let dynamicPageRange: string;
+  if (Number.isFinite(authoritativeTotalPages) && authoritativeTotalPages > 0) {
+    const gapCount = new Set([...missingPagesForRange, ...unreadablePagesForRange]).size;
+    const effectiveCovered = Math.max(
+      0,
+      Math.min(authoritativeTotalPages, authoritativeProcessedPages - (authoritativePendingPages === 0 ? gapCount : 0))
+    );
+    if (gapCount === 0 && authoritativePendingPages === 0 && effectiveCovered >= authoritativeTotalPages) {
+      dynamicPageRange = `${authoritativeTotalPages}/${authoritativeTotalPages} pages (pp. 1–${authoritativeTotalPages})`;
+    } else {
+      const remaining = Math.max(gapCount, authoritativeTotalPages - effectiveCovered);
+      dynamicPageRange = `${effectiveCovered}/${authoritativeTotalPages} pages (${remaining} missing/pending)`;
+    }
+  } else {
+    dynamicPageRange =
+      pageNums.length > 0 ? `pp. ${Math.min(...pageNums)}-${Math.max(...pageNums)}` : 'Document Source';
+  }
 
   const verdict = fmtSafeVal(effectiveReport?.verdict, 'Cannot determine (Incomplete extraction)');
   const overallVerdict = fmtSafeVal(effectiveReport?.overall_verdict, 'CANNOT_DETERMINE');
@@ -743,53 +834,79 @@ export function deriveVisionPerspectiveData(
   }
 
   const baseHeader = report?.header_summary || {};
+  const tm = report?.tender_metadata || null;
+  const pickMetaField = (field: any): string => {
+    if (!field || typeof field !== 'object') return '';
+    if (field.extractionStatus === 'NOT_FOUND_IN_DOCUMENT') return '';
+    return fmtSafeVal(field.displayValue, '');
+  };
+  const NOT_FOUND_META = 'Not found in uploaded tender';
+
   const bidCapDetails = findBidCapacityDetails(normalizedAll);
-  const rawBaseTenderVal = fmtSafeVal(baseHeader.tender_value, '');
+  const rawBaseTenderVal = fmtSafeVal(pickMetaField(tm?.estimatedProjectCost) || baseHeader.tender_value, '');
   const safeBaseTenderVal =
     rawBaseTenderVal && !/\bbid(?:ding)?\s*capacity\b/i.test(rawBaseTenderVal)
       ? rawBaseTenderVal
       : '';
+  const metaFormula = pickMetaField(tm?.bidCapacityFormula) || fmtSafeVal(baseHeader.bid_capacity_formula, '');
+  const metaMinBidCap = pickMetaField(tm?.minimumBidCapacity) || fmtSafeVal(baseHeader.minimum_bid_capacity, '');
+  const metaBidCapVars = pickMetaField(tm?.bidCapacityVariables) || fmtSafeVal(baseHeader.bid_capacity_variables, '');
+
   const headerDetails = {
+    nameOfWork: pickMetaField(tm?.nameOfWork) || fmtSafeVal(baseHeader.name_of_work, '') || undefined,
+    tenderReference: pickMetaField(tm?.tenderNoticeNumber) || fmtSafeVal(baseHeader.tender_reference, '') || undefined,
+    department: pickMetaField(tm?.departmentOrAuthority) || fmtSafeVal(baseHeader.department, '') || undefined,
+    projectLocation: pickMetaField(tm?.projectLocation) || fmtSafeVal(baseHeader.project_location, '') || undefined,
+    projectCategoryFromDocument:
+      pickMetaField(tm?.projectCategoryFromDocument) || fmtSafeVal(baseHeader.project_category_from_document, '') || undefined,
     tenderValue:
       safeBaseTenderVal ||
-      findEstimatedTenderValueText(normalizedAll, 'As per NIT Schedule'),
+      findEstimatedTenderValueText(normalizedAll, NOT_FOUND_META),
     ...bidCapDetails,
+    ...(metaMinBidCap ? { minimumRequiredBidCapacity: metaMinBidCap } : {}),
+    ...(metaFormula ? { bidCapacityFormula: metaFormula } : {}),
+    ...(metaBidCapVars ? { bidCapacityVariables: metaBidCapVars } : {}),
     emd: fmtSafeVal(
-      baseHeader.emd,
-      findClauseText(normalizedAll, ['earnest money', 'emd'], 'As per NIT Document')
+      pickMetaField(tm?.emdBidSecurity) || baseHeader.emd,
+      findClauseText(normalizedAll, ['earnest money', 'emd', 'bid security'], NOT_FOUND_META)
     ),
     fee: fmtSafeVal(
-      baseHeader.fee,
-      findClauseText(normalizedAll, ['tender fee', 'document fee', 'processing fee'], 'As per NIT Document')
+      pickMetaField(tm?.tenderFee) || baseHeader.fee || baseHeader.tender_fee,
+      findClauseText(normalizedAll, ['tender fee', 'document fee', 'processing fee'], NOT_FOUND_META)
     ),
     pbg: fmtSafeVal(
-      baseHeader.security_deposit_pbg,
-      findClauseText(normalizedAll, ['security deposit', 'pbg', 'performance security'], 'As per NIT Document')
+      pickMetaField(tm?.securityDepositPbg) || baseHeader.security_deposit_pbg || baseHeader.pbg,
+      findClauseText(normalizedAll, ['security deposit', 'pbg', 'performance security', 'performance guarantee'], NOT_FOUND_META)
     ),
     solvencyRequired: fmtSafeVal(
-      baseHeader.solvency_required,
-      findClauseText(normalizedAll, ['solvency'], 'As per Financial Qualification Rules')
+      pickMetaField(tm?.solvencyRequirement) || baseHeader.solvency_required,
+      findClauseText(normalizedAll, ['solvency'], NOT_FOUND_META)
     ),
     defectLiability: fmtSafeVal(
-      baseHeader.defect_liability,
-      findClauseText(normalizedAll, ['defect liability', 'dlp'], 'As per Contract Terms')
+      pickMetaField(tm?.defectLiabilityPeriod) || baseHeader.defect_liability,
+      findClauseText(normalizedAll, ['defect liability', 'dlp'], NOT_FOUND_META)
     ),
     completionPeriod: fmtSafeVal(
-      baseHeader.completion_period,
-      findClauseText(normalizedAll, ['completion period', 'execution period'], 'As per NIT Schedule')
+      pickMetaField(tm?.completionPeriod) || baseHeader.completion_period,
+      findClauseText(normalizedAll, ['completion period', 'time for completion', 'execution period'], NOT_FOUND_META)
     ),
+    trialRunPeriod: pickMetaField(tm?.trialRunPeriod) || fmtSafeVal(baseHeader.trial_run_period, '') || undefined,
     omPeriod: fmtSafeVal(
-      baseHeader.om_period,
-      findClauseText(normalizedAll, ['o&m period', 'operation and maintenance'], 'As per NIT Schedule')
+      pickMetaField(tm?.omDuration) || baseHeader.om_period,
+      findClauseText(normalizedAll, ['o&m period', 'operation and maintenance', 'comprehensive o&m'], NOT_FOUND_META)
     ),
+    bidValidityPeriod: pickMetaField(tm?.bidValidityPeriod) || fmtSafeVal(baseHeader.bid_validity_period, '') || undefined,
     preBidDate: fmtSafeVal(
-      baseHeader.pre_bid_date,
-      findClauseText(normalizedAll, ['pre-bid', 'pre bid'], 'As per NIT Schedule')
+      pickMetaField(tm?.preBidMeeting) || baseHeader.pre_bid_date,
+      findClauseText(normalizedAll, ['pre-bid', 'pre bid'], NOT_FOUND_META)
     ),
     publishDate: fmtSafeVal(
-      baseHeader.publish_date,
-      findClauseText(normalizedAll, ['publish date', 'due date', 'opening date'], 'As per NIT Schedule')
+      pickMetaField(tm?.publishOrDownloadPeriod) || baseHeader.publish_date,
+      findClauseText(normalizedAll, ['publish date', 'due date', 'opening date'], NOT_FOUND_META)
     ),
+    bidSubmissionDeadline:
+      pickMetaField(tm?.bidSubmissionDeadline) || fmtSafeVal(baseHeader.bid_submission_deadline, '') || undefined,
+    bidOpeningDate: pickMetaField(tm?.bidOpeningDate) || fmtSafeVal(baseHeader.bid_opening_date, '') || undefined,
   };
 
   const referenceHints = Array.isArray(report?.reference_hints)

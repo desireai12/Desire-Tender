@@ -304,7 +304,7 @@ async function main() {
   const p3 = deriveVisionPerspectiveData(report, jvRes, 'combined');
 
   await runTest('5. Estimated Tender Value NEVER displays a Bid Capacity clause', () => {
-    assert.equal(p1.headerDetails.tenderValue, '₹5,34,89,36,627');
+    assert.equal(p1.headerDetails.tenderValue, '₹5,34,89,36,627.00 (₹534.89 Cr)');
     assert.ok(!/bid\s*capacity/i.test(p1.headerDetails.tenderValue));
   });
 
@@ -325,7 +325,7 @@ async function main() {
     assert.ok(labels.includes('Bid capacity formula'));
     assert.ok(labels.includes('Actual bidder available bid capacity'));
     const estRow = vm1.tenderOverview.find((r) => r.label === 'Estimated cost / Tender value')!;
-    assert.equal(estRow.value, '₹5,34,89,36,627');
+    assert.equal(estRow.value, '₹5,34,89,36,627.00 (₹534.89 Cr)');
   });
 
   await runTest('8. Option 1 (Desire Alone) displays exact standalone notice and NEVER displays "JV Consortium Active"', () => {

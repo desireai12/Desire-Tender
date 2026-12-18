@@ -105,6 +105,10 @@ export function refineMisclassifiedParameterKey(
   const fullText = `${input.clauseNumber || ''} ${input.title || ''} ${input.summary || ''} ${input.verbatimQuote || ''}`.toLowerCase();
 
   const mentionsDlp = /\bdefects?\s+liability\s+period\b|\bdlp\b/i.test(fullText);
+  const mentionsCompletionPeriod =
+    /\b(?:time\s+(?:limit|period)?\s*for\s+completion|completion\s+(?:period|timeline|time)|project\s+completion|trial\s+run)\b/i.test(
+      fullText
+    );
   const mentionsOm =
     /\b(?:operation\s*(?:&|and)\s*maintenance|comprehensive\s+o\s*&\s*m|o\s*&\s*m\s*(?:period|experience|works?|of\s+entire|for\s+\d+)|annual\s+o\s*&\s*m)\b/i.test(
       fullText
@@ -137,14 +141,25 @@ export function refineMisclassifiedParameterKey(
       fullText
     );
 
-  // 1. O&M vs Defect Liability Period (DLP)
+  // 1. O&M vs Defect Liability Period (DLP) vs Project Completion Period (Phase D4.4.64 / D4.4.66)
   if (OM_LIKE_KEYS.has(existing) || REFINABLE_COARSE_KEYS.has(existing)) {
     if ((mentionsDlp && !mentionsOm) || summaryFocusesOnDlp) {
       return 'defect_liability_period';
     }
+    if (mentionsCompletionPeriod && !mentionsDlp && !mentionsOm) {
+      return 'contract_completion_period';
+    }
   }
-  if (existing === 'defect_liability_period' && mentionsOm && !mentionsDlp) {
-    return 'om_experience';
+  if (existing === 'defect_liability_period') {
+    if (mentionsCompletionPeriod && !mentionsDlp) {
+      return 'contract_completion_period';
+    }
+    if (mentionsOm && !mentionsDlp) {
+      return 'om_experience';
+    }
+  }
+  if (existing === 'contract_completion_period' && mentionsDlp && !mentionsCompletionPeriod) {
+    return 'defect_liability_period';
   }
 
   // 2. Contractor Registration vs E-Procurement Portal / Digital Signature
@@ -263,6 +278,76 @@ function extractDigitalOrPortalSignature(c: ConflictClauseInput): {
   return { dscClasses: Array.from(found).sort(), requirement };
 }
 
+function extractKeyPersonnelSignature(c: ConflictClauseInput): {
+  roleExperienceYears: Map<string, number>;
+  roleHeadcounts: Map<string, number>;
+  isCandidateSubmissionInstruction: boolean;
+  requirement: 'REQUIRED' | 'NOT_REQUIRED';
+} {
+  const text = `${c.title || ''} ${c.summary || ''} ${c.verbatimQuote || ''}`;
+  const lower = text.toLowerCase();
+  const roleExperienceYears = new Map<string, number>();
+  const roleHeadcounts = new Map<string, number>();
+
+  const isCandidateSubmissionInstruction =
+    /\b(?:at\s+least\s+(?:two|2)\s+qualified\s+candidates|at\s+least\s+(?:two|2)\s+candidates|prime\s+candidate|alternate\s+candidate|names?\s+of\s+at\s+least\s+(?:two|2)\s+candidates)\b/i.test(
+      lower
+    );
+
+  const roleDefs: Array<{ key: string; pattern: string }> = [
+    { key: 'project_manager', pattern: 'project\\s+manager' },
+    { key: 'civil_engineer', pattern: 'civil(?:\\s*\\/\\s*(?:electro[- ]?mechanical|structural))?\\s*(?:&\\s*structural\\s*)?engineers?' },
+    { key: 'mechanical_engineer', pattern: 'mechanical\\s+engineers?' },
+    { key: 'electrical_engineer', pattern: 'electrical\\s+engineers?' },
+    { key: 'supervisor', pattern: 'supervisors?(?:\\s*\\([^)]*\\))?' },
+    { key: 'technical_assistant', pattern: 'technical\\s+assistants?(?:\\s*\\([^)]*\\))?' },
+    { key: 'procurement_engineer', pattern: 'procurement\\s+engineers?' },
+  ];
+
+  for (const role of roleDefs) {
+    // Experience years for this specific role (e.g. "Project Manager with not less than 5 (Five) years experience" or "Project Manager (10 years experience)")
+    const expRe = new RegExp(
+      `\\b${role.pattern}\\b[^.;:\\n]{0,65}?(?:not\\s+less\\s+than\\s+|min(?:imum)?\\s+|at\\s+least\\s+|\\()?(\\d+)\\s*(?:\\([a-z]+\\)\\s*)?\\+?\\s*years?\\s*(?:of\\s*)?(?:relevant\\s*)?experience`,
+      'i'
+    );
+    const expMatch = lower.match(expRe);
+    if (expMatch) {
+      const yrs = Number(expMatch[1]);
+      if (Number.isFinite(yrs) && yrs > 0) roleExperienceYears.set(role.key, yrs);
+    }
+
+    // Site headcount for this specific role (e.g. "Civil/Electromechanical Engineers (Degree holders) : 2 Nos." or "3 Supervisors")
+    if (!isCandidateSubmissionInstruction) {
+      const countAfterRe = new RegExp(
+        `\\b${role.pattern}\\b(?:\\s*\\([^)]*\\))?\\s*[:\\-–]\\s*(\\d+)\\s*(?:nos?\\.?|numbers?|personnel|staff|engineers?|supervisors?|assistants?)\\b`,
+        'i'
+      );
+      const countBeforeRe = new RegExp(
+        `\\b(\\d+)\\s*(?:nos?\\.?\\s*)?\\b${role.pattern}\\b`,
+        'i'
+      );
+      const mAfter = lower.match(countAfterRe);
+      const mBefore = lower.match(countBeforeRe);
+      const rawCnt = mAfter ? Number(mAfter[1]) : mBefore ? Number(mBefore[1]) : NaN;
+      if (Number.isFinite(rawCnt) && rawCnt > 0) {
+        roleHeadcounts.set(role.key, rawCnt);
+      }
+    }
+  }
+
+  const requirement = extractNotRequiredPolarity(
+    lower,
+    /key\s+personnel|project\s+manager|technical\s+staff/
+  );
+
+  return {
+    roleExperienceYears,
+    roleHeadcounts,
+    isCandidateSubmissionInstruction,
+    requirement,
+  };
+}
+
 function isCorrigendumClause(c: ConflictClauseInput): boolean {
   if (c.isAddendum) return true;
   const cn = String(c.clauseNumber || '').toLowerCase();
@@ -343,6 +428,31 @@ export function areConflictValuesEquivalent(
       if (sigA.dscClasses.length > 0 && sigB.dscClasses.length > 0) {
         return sigA.dscClasses.some(cls => sigB.dscClasses.includes(cls));
       }
+      return true;
+    }
+
+    if (key === 'key_personnel') {
+      const sigA = extractKeyPersonnelSignature(a);
+      const sigB = extractKeyPersonnelSignature(b);
+      if (sigA.requirement !== sigB.requirement) return false;
+
+      // Check contradictory experience years for the same role
+      for (const [role, yrsA] of sigA.roleExperienceYears.entries()) {
+        const yrsB = sigB.roleExperienceYears.get(role);
+        if (yrsB !== undefined && Math.abs(yrsA - yrsB) > 0.05) {
+          return false;
+        }
+      }
+
+      // Check contradictory headcounts for the same role
+      for (const [role, cntA] of sigA.roleHeadcounts.entries()) {
+        const cntB = sigB.roleHeadcounts.get(role);
+        if (cntB !== undefined && cntA !== cntB) {
+          return false;
+        }
+      }
+
+      // Otherwise complementary staffing / qualification / candidate-CV submission clauses
       return true;
     }
 
@@ -507,6 +617,15 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
         if (!hasPolarityDiff) {
           const withDscClass = sigs.filter(s => s.sig.dscClasses.length > 0).map(s => s.c);
           if (withDscClass.length >= 2) items = withDscClass;
+        }
+      } else if (paramKey === 'key_personnel') {
+        const sigs = items.map(c => ({ c, sig: extractKeyPersonnelSignature(c) }));
+        const hasPolarityDiff = sigs.some(s => s.sig.requirement === 'NOT_REQUIRED');
+        if (!hasPolarityDiff) {
+          const withRoleConstraints = sigs
+            .filter(s => s.sig.roleExperienceYears.size > 0 || s.sig.roleHeadcounts.size > 0)
+            .map(s => s.c);
+          if (withRoleConstraints.length >= 2) items = withRoleConstraints;
         }
       }
     }
