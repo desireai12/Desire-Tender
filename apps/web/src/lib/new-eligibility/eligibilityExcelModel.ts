@@ -797,6 +797,8 @@ export function buildEligibilityExcelViewModel(
     { label: 'Name of work', value: resolvedNameOfWork },
     { label: 'Tender ref. / ID', value: resolvedTenderRef },
     ...(hd.department ? [{ label: 'Department / Employer', value: cleanStr(hd.department) }] : []),
+    ...(hd.circleOrDivision ? [{ label: 'Circle / Division', value: cleanStr(hd.circleOrDivision) }] : []),
+    ...(hd.projectName ? [{ label: 'Project name', value: cleanStr(hd.projectName) }] : []),
     ...(hd.projectLocation ? [{ label: 'Project location', value: cleanStr(hd.projectLocation) }] : []),
     { label: 'Source file', value: filename },
     { label: 'Project category', value: resolvedProjectCategory },

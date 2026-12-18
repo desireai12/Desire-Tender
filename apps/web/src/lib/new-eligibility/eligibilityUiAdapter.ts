@@ -365,6 +365,8 @@ export interface DerivedVisionPerspectiveData {
     nameOfWork?: string;
     tenderReference?: string;
     department?: string;
+    circleOrDivision?: string;
+    projectName?: string;
     projectLocation?: string;
     projectCategoryFromDocument?: string;
     tenderValue: string;
@@ -856,6 +858,8 @@ export function deriveVisionPerspectiveData(
     nameOfWork: pickMetaField(tm?.nameOfWork) || fmtSafeVal(baseHeader.name_of_work, '') || undefined,
     tenderReference: pickMetaField(tm?.tenderNoticeNumber) || fmtSafeVal(baseHeader.tender_reference, '') || undefined,
     department: pickMetaField(tm?.departmentOrAuthority) || fmtSafeVal(baseHeader.department, '') || undefined,
+    circleOrDivision: pickMetaField(tm?.circleOrDivision) || fmtSafeVal(baseHeader.circle_or_division, '') || undefined,
+    projectName: pickMetaField(tm?.projectName) || fmtSafeVal(baseHeader.project_name, '') || undefined,
     projectLocation: pickMetaField(tm?.projectLocation) || fmtSafeVal(baseHeader.project_location, '') || undefined,
     projectCategoryFromDocument:
       pickMetaField(tm?.projectCategoryFromDocument) || fmtSafeVal(baseHeader.project_category_from_document, '') || undefined,

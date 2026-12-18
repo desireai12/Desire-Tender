@@ -190,6 +190,112 @@ async function extractPerPageTextWithUnpdf(
   return pageTexts;
 }
 
+/**
+ * D4.4.73: Memory-safe full-document digital page text extractor for metadata & clause recovery.
+ * Used during durable/precomputed pipeline finalization so pages 1..N (Cover, Tender Notice,
+ * Memorandum, Bid Capacity, etc.) always have complete digital PDF text instead of only
+ * qualification-clause quotes. Never silently hides errors — returns explicit `error` string.
+ */
+export async function extractFullPdfPageTextMap(
+  pdfBuffer: Buffer,
+  expectedTotalPages?: number
+): Promise<{
+  pageTextMap: Record<number, string>;
+  totalPages: number;
+  extractedPagesCount: number;
+  error: string | null;
+}> {
+  if (!pdfBuffer || pdfBuffer.length === 0) {
+    return {
+      pageTextMap: {},
+      totalPages: expectedTotalPages || 0,
+      extractedPagesCount: 0,
+      error: 'PDF buffer is empty; full-document digital page text could not be extracted.',
+    };
+  }
+
+  let unpdfDoc: any = null;
+  try {
+    const modName = 'unpdf';
+    const unpdf: any = await import(/* webpackIgnore: true */ modName).catch(() => null);
+    if (!unpdf || typeof unpdf.getDocumentProxy !== 'function') {
+      return {
+        pageTextMap: {},
+        totalPages: expectedTotalPages || 0,
+        extractedPagesCount: 0,
+        error: 'unpdf module unavailable in runtime environment.',
+      };
+    }
+
+    const uint8 = new Uint8Array(pdfBuffer.byteLength);
+    uint8.set(pdfBuffer);
+    unpdfDoc = await unpdf.getDocumentProxy(uint8, {
+      verbosity: 0,
+      disableFontFace: true,
+    });
+
+    const totalPages = Math.max(
+      Number(unpdfDoc?.numPages || 0),
+      Number(expectedTotalPages || 0)
+    );
+    const actualDocPages = Number(unpdfDoc?.numPages || totalPages);
+    const pageTextMap: Record<number, string> = {};
+    let extractedPagesCount = 0;
+
+    for (let p = 1; p <= actualDocPages; p++) {
+      let pageProxy: any = null;
+      try {
+        pageProxy = await unpdfDoc.getPage(p);
+        const tc = await pageProxy.getTextContent();
+        const items: any[] = Array.isArray(tc?.items) ? tc.items : [];
+        const parts: string[] = [];
+        for (const it of items) {
+          if (typeof it?.str === 'string' && it.str.length > 0) {
+            parts.push(it.str);
+          }
+        }
+        const pageStr = parts.join(' ').replace(/\s+/g, ' ').trim();
+        if (pageStr) {
+          pageTextMap[p] = pageStr;
+          extractedPagesCount++;
+        }
+      } catch {
+        // Individual page failure leaves page absent from map without crashing whole document
+      } finally {
+        try {
+          if (pageProxy && typeof pageProxy.cleanup === 'function') {
+            pageProxy.cleanup();
+          }
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    }
+
+    return {
+      pageTextMap,
+      totalPages: actualDocPages || totalPages,
+      extractedPagesCount,
+      error: null,
+    };
+  } catch (err: any) {
+    return {
+      pageTextMap: {},
+      totalPages: expectedTotalPages || 0,
+      extractedPagesCount: 0,
+      error: `PDF full-text extraction failed: ${err?.message || String(err)}`,
+    };
+  } finally {
+    try {
+      if (unpdfDoc && typeof unpdfDoc.destroy === 'function') {
+        await unpdfDoc.destroy();
+      }
+    } catch {
+      // ignore destroy error
+    }
+  }
+}
+
 function hasHighNumericDensity(text: string): boolean {
   if (!text) return false;
   const digitCount = (text.match(/\d/g) || []).length;

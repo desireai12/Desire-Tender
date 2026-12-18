@@ -125,8 +125,8 @@ async function main() {
     assert.equal(meta.tenderFee.sourcePage, 7);
 
     assert.ok(meta.securityDepositPbg.displayValue.includes('Bank Guarantee'));
-    assert.ok(meta.securityDepositPbg.displayValue.includes('Vol-1B GCC Clause 1'));
-    assert.ok(meta.securityDepositPbg.displayValue.includes('Volume-1B not uploaded'));
+    assert.ok(meta.securityDepositPbg.displayValue.includes('Vol-1 B General Condition of contract'));
+    assert.ok(meta.securityDepositPbg.displayValue.includes('Exact percentage not stated in uploaded document'));
     assert.equal(meta.securityDepositPbg.verificationStatus, 'NEEDS_HUMAN_REVIEW');
 
     assert.ok(meta.solvencyRequirement.displayValue.includes('R & B Department Resolution'));

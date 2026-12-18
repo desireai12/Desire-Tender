@@ -190,11 +190,11 @@ async function main() {
     const pbg = meta.securityDepositPbg;
     assert.equal(pbg.provenanceType, 'NEEDS_HUMAN_REVIEW');
     assert.equal(pbg.verificationStatus, 'NEEDS_HUMAN_REVIEW');
-    assert.ok(pbg.displayValue.includes('Vol-1A: Unequivocal Bank Guarantee required within 15 days of LOA'));
-    assert.ok(pbg.displayValue.includes('Vol-1B GCC Clause 1'));
-    assert.ok(pbg.displayValue.includes('Volume-1B not uploaded'));
+    assert.ok(pbg.displayValue.includes('Unequivocal Bank Guarantee required within 15 days of LOA'));
+    assert.ok(pbg.displayValue.includes('Vol-1 B General Condition of contract'));
+    assert.ok(pbg.displayValue.includes('Exact percentage not stated in uploaded document'));
     assert.ok(pbg.displayValue.includes('[NEEDS HUMAN REVIEW]'));
-    assert.ok(pbg.externalReferenceNote?.includes('Volume-1B'));
+    assert.ok(pbg.externalReferenceNote?.includes('Vol-1 B'));
     // Must NEVER invent a percentage like 5% or 10%
     assert.equal(/\b\d+\s*%/.test(pbg.displayValue), false);
   });
@@ -310,7 +310,7 @@ async function main() {
       assert.ok(ws1Text.includes('Printed: Rs 5.34,89,370.00'), `${tag}: missing literal EMD printed text`);
       assert.ok(ws1Text.includes('Normalized: ₹5,34,89,370.00 (₹5.35 Cr)'), `${tag}: missing normalized EMD`);
       assert.ok(ws1Text.includes('[Derived from scope text]'), `${tag}: missing DERIVED marker on Project Category`);
-      assert.ok(ws1Text.includes('Volume-1B not uploaded'), `${tag}: missing Vol-1B limitation on PBG`);
+      assert.ok(ws1Text.includes('Exact percentage not stated in uploaded document'), `${tag}: missing PBG limitation`);
       assert.ok(ws1Text.includes('[METADATA REVIEW]'), `${tag}: missing [METADATA REVIEW] in Section 9`);
       assert.equal(ws1Text.includes('RHDS'), false, `${tag}: upload-form RHDS must not appear`);
       assert.ok(ws2Text.includes(expectedSheet2), `${tag}: Sheet 2 missing ${expectedSheet2}`);

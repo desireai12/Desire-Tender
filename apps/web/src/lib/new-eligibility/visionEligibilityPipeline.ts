@@ -22,6 +22,7 @@ import {
   type ExtractedTenderMetadata,
 } from './tenderMetadataExtractor';
 import {
+  extractFullPdfPageTextMap,
   triagePdfPages,
   type PageTriageRecord,
   type PdfTriageReport,
@@ -515,9 +516,11 @@ export async function runVisionEligibilityPipeline(
   }
   const triagePageMap = new Map(triage.pages.map((p) => [p.pageNumber, p]));
 
-  // Phase D4.4.68: Deterministically recover omitted structured clauses (JV financial evaluation,
-  // O&M annual-payout Option 2, and full Bid Capacity formula/variables) from digital page text.
+  // Phase D4.4.68 & D4.4.73: Hydrate full-document digital page text whenever precomputedTriage
+  // (e.g. from durable hybrid checkpoints) only carried qualification-clause quotes instead of
+  // actual Cover Page, Tender Notice, Memorandum, and Bid Capacity page text.
   const combinedRecoveryPageText = new Map<number, string>();
+  let metadataPageTextExtractionError: string | null = null;
   if (triage.pageTextMap) {
     for (const [k, v] of Object.entries(triage.pageTextMap)) {
       const pn = Number(k);
@@ -531,6 +534,40 @@ export async function runVisionEligibilityPipeline(
       combinedRecoveryPageText.set(pn, pt.text);
     }
   }
+
+  const frontPagesPopulatedCount = Array.from({ length: Math.min(15, triage.totalPages || 15) }, (_, i) => i + 1)
+    .filter((pn) => (combinedRecoveryPageText.get(pn) || '').trim().length >= 80).length;
+  if (
+    options.precomputedTriage &&
+    (!options.pageTexts || options.pageTexts.length === 0) &&
+    frontPagesPopulatedCount < Math.min(3, triage.totalPages || 3) &&
+    pdfBuffer &&
+    pdfBuffer.length > 0
+  ) {
+    const hydrated = await extractFullPdfPageTextMap(pdfBuffer, triage.totalPages);
+    if (hydrated.error) {
+      metadataPageTextExtractionError = hydrated.error;
+    }
+    if (hydrated.extractedPagesCount > 0) {
+      for (const [k, v] of Object.entries(hydrated.pageTextMap)) {
+        const pn = Number(k);
+        if (!Number.isFinite(pn) || !v || !v.trim()) continue;
+        const existing = combinedRecoveryPageText.get(pn) || '';
+        if (v.length > existing.length) {
+          combinedRecoveryPageText.set(pn, v);
+          if (triage.pageTextMap) triage.pageTextMap[pn] = v;
+        }
+      }
+    }
+  } else if (
+    options.precomputedTriage &&
+    combinedRecoveryPageText.size === 0 &&
+    (!pdfBuffer || pdfBuffer.length === 0)
+  ) {
+    metadataPageTextExtractionError =
+      'PDF buffer was unavailable during finalization; full-document metadata text could not be extracted.';
+  }
+
   if (combinedRecoveryPageText.size > 0) {
     extractionResult.extraction.all_clauses = recoverMissingStructuredClausesFromPageText(
       combinedRecoveryPageText,
@@ -868,6 +905,7 @@ export async function runVisionEligibilityPipeline(
     filename: options.filename || options.tenderTitle || '',
     pageTextMap: combinedRecoveryPageText,
     clauses: extractionResult.extraction.all_clauses,
+    extractionError: metadataPageTextExtractionError,
     jvPolicySummary: evaluationReport.jvEvaluation
       ? {
           status: evaluationReport.jvEvaluation.policyStatus,
@@ -1273,6 +1311,8 @@ export function formatPipelineResponseForLegacyContract(
         name_of_work: tm.nameOfWork.displayValue,
         tender_reference: tm.tenderNoticeNumber.displayValue,
         department: tm.departmentOrAuthority.displayValue,
+        circle_or_division: tm.circleOrDivision.displayValue,
+        project_name: tm.projectName.displayValue,
         project_location: tm.projectLocation.displayValue,
         project_category_from_document: tm.projectCategoryFromDocument.displayValue,
         tender_value: tm.estimatedProjectCost.displayValue,
@@ -1827,6 +1867,32 @@ export async function runAutomaticAssessmentForDurableJob(params: {
     params.consolidated
   );
 
+  // Phase D4.4.73: Hydrate full digital PDF page text (pages 1..N) from pdfBuffer so
+  // Tender Metadata Extraction, Bid Capacity/Clause Recovery, and Quote Verification
+  // operate on complete document text rather than only qualification-clause quotes.
+  let hydratedPageTexts: VisionPipelinePageTextInput[] | undefined = params.pageTexts;
+  if ((!hydratedPageTexts || hydratedPageTexts.length === 0) && params.pdfBuffer && params.pdfBuffer.length > 0) {
+    const fullTextRes = await extractFullPdfPageTextMap(params.pdfBuffer, state.totalPages);
+    if (fullTextRes.extractedPagesCount > 0) {
+      const mergedList: VisionPipelinePageTextInput[] = [];
+      for (const [k, v] of Object.entries(fullTextRes.pageTextMap)) {
+        const pn = Number(k);
+        if (!Number.isFinite(pn) || !v) continue;
+        const existing = triage.pageTextMap[pn] || '';
+        if (v.length > existing.length) {
+          triage.pageTextMap[pn] = v;
+        }
+        mergedList.push({
+          pageNumber: pn,
+          text: triage.pageTextMap[pn],
+        });
+      }
+      if (mergedList.length > 0) {
+        hydratedPageTexts = mergedList;
+      }
+    }
+  }
+
   const resolvedJvPartnerId =
     params.envelope.jvMode === 'with_jv' && params.envelope.jvPartnerId
       ? params.envelope.jvPartnerId
@@ -1840,7 +1906,7 @@ export async function runAutomaticAssessmentForDurableJob(params: {
     filename: params.envelope.filename,
     precomputedTriage: triage,
     precomputedExtractionResult: extractionResult,
-    pageTexts: params.pageTexts,
+    pageTexts: hydratedPageTexts,
     jvPartnerId: resolvedJvPartnerId,
     knowledgeAdapter,
     geminiApiKey: params.geminiApiKey,
