@@ -788,9 +788,21 @@ export function buildEligibilityExcelViewModel(
     'Not found in uploaded tender'
   );
 
+  const requestedLeadId = cleanStr(
+    report?.lead_company_id ||
+      report?.perspectives?.lead_company_id ||
+      report?.company_profiles?.lead?.companyId,
+    'comp-desire-01'
+  );
+  const requestedLeadName = cleanStr(
+    report?.lead_company_name ||
+      report?.perspectives?.lead_company_name ||
+      report?.company_profiles?.lead?.companyName,
+    requestedLeadId === 'comp-desire-01' ? 'Desire Energy' : requestedLeadId
+  );
   const perspectiveLabel = cleanStr(
     perspective?.perspectiveLabel || perspective?.badge || perspective?.entityName,
-    'Option 1 — Desire Energy Alone'
+    `Option 1 — ${requestedLeadId === 'comp-desire-01' ? 'Desire Energy' : requestedLeadName} Alone`
   );
   const tenderOverview: ExcelKeyValueRow[] = [
     { label: 'Evaluation perspective', value: perspectiveLabel },
@@ -1135,7 +1147,7 @@ export function buildEligibilityExcelViewModel(
     }));
 
     return {
-      companyId: 'comp-desire-01',
+      companyId: master.id,
       companyName: master.name,
       roleLabel,
       cin: cleanStr(master.cin, 'Unavailable'),
@@ -1297,10 +1309,16 @@ export function buildEligibilityExcelViewModel(
         leadSnapshot,
         activePerspectiveKey === 'combined' ? 'Lead Member' : 'Standalone Bidder'
       )
-    : buildSectionFromMaster(
-        company,
-        activePerspectiveKey === 'combined' ? 'Lead Member' : 'Standalone Bidder'
-      );
+    : requestedLeadId === 'comp-desire-01' || options?.companyProfile?.id === requestedLeadId
+      ? buildSectionFromMaster(
+          company,
+          activePerspectiveKey === 'combined' ? 'Lead Member' : 'Standalone Bidder'
+        )
+      : buildUnavailablePartnerSection(
+          requestedLeadId,
+          requestedLeadName,
+          activePerspectiveKey === 'combined' ? 'Lead Member' : 'Standalone Bidder'
+        );
 
   const partnerSection = partnerSnapshot
     ? buildSectionFromSnapshot(

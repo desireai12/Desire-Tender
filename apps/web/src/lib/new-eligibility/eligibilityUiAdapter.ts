@@ -27,6 +27,87 @@ export interface JvSubmissionValidationResult {
   error: string | null;
 }
 
+export interface UiPrimaryBidderPartnerOption {
+  partnerId: string;
+  partnerName: string;
+  entityType?: string;
+  associatedProjectName?: string;
+  projectName?: string;
+  jvEntityName?: string;
+  primarySharePct?: number | null;
+  partnerSharePct?: number | null;
+  shareholdingEstablished?: boolean;
+  sourceFile?: string;
+  sourcePage?: string;
+  verificationStatus?: string;
+  standaloneCredentialsStatus?: string;
+  averageTurnover?: number | null;
+  netWorth?: number | null;
+}
+
+/**
+ * Formats a partner option label for the Primary-Bidder-aware JV Partner dropdown.
+ * - For GA Infra historical partners: shows partner name, project name, and documented JV share (or "Share not established").
+ * - For Desire Energy platform partners: preserves existing turnover/net-worth display when available.
+ */
+export function formatPrimaryBidderPartnerOptionLabel(partner: UiPrimaryBidderPartnerOption): string {
+  const proj = (partner.projectName || partner.associatedProjectName || '').trim();
+  if (proj) {
+    const shareText =
+      partner.shareholdingEstablished &&
+      typeof partner.primarySharePct === 'number' &&
+      typeof partner.partnerSharePct === 'number'
+        ? `${partner.primarySharePct}:${partner.partnerSharePct} share`
+        : 'Share not established';
+    return `${partner.partnerName} — ${proj} (${shareText})`;
+  }
+  if (typeof partner.averageTurnover === 'number' || typeof partner.netWorth === 'number') {
+    return `${partner.partnerName} (Avg ₹${partner.averageTurnover ?? 'N/A'} Cr | Net Worth: ₹${partner.netWorth ?? 'N/A'} Cr)`;
+  }
+  return partner.partnerName;
+}
+
+/**
+ * Builds a clean, validated submission payload for durable or direct tender analysis.
+ * Guarantees `lead_company_id` is always explicit and omits active `jv_partner_id` in standalone mode.
+ */
+export function buildPrimaryBidderSubmissionPayload(params: {
+  leadCompanyId?: string;
+  jvMode: EvaluationJvMode;
+  selectedJvPartnerId?: string;
+}): {
+  valid: boolean;
+  lead_company_id: string;
+  jv_mode: EvaluationJvMode;
+  jv_partner_id?: string;
+  error?: string;
+} {
+  const lead_company_id = String(params.leadCompanyId || 'comp-desire-01').trim() || 'comp-desire-01';
+  const validation = validateEligibilitySubmissionJvConfig(params.jvMode, params.selectedJvPartnerId || '');
+  if (!validation.valid) {
+    return {
+      valid: false,
+      lead_company_id,
+      jv_mode: validation.jvMode,
+      error: validation.error || undefined,
+    };
+  }
+  if (validation.jvMode === 'with_jv' && validation.effectiveJvPartnerId === lead_company_id) {
+    return {
+      valid: false,
+      lead_company_id,
+      jv_mode: validation.jvMode,
+      error: 'A company cannot be selected as its own JV partner.',
+    };
+  }
+  return {
+    valid: true,
+    lead_company_id,
+    jv_mode: validation.jvMode,
+    ...(validation.jvMode === 'with_jv' ? { jv_partner_id: validation.effectiveJvPartnerId } : {}),
+  };
+}
+
 /**
  * Validates submission-time JV configuration:
  * - Default mode `'desire_alone'` never attaches or injects a JV partner.
@@ -136,7 +217,23 @@ export function resolveJvSelection(
     (jvEval?.poolingPermitted === true || jvEval?.partnerProfileMissing === true)
   );
 
-  let policyNotice = 'No JV partner selected — evaluating Desire Energy Alone.';
+  const leadIdFromReport = String(
+    report?.lead_company_id ||
+      report?.perspectives?.lead_company_id ||
+      report?.company_profiles?.lead?.companyId ||
+      'comp-desire-01'
+  ).trim();
+  const leadLabelForNotice =
+    leadIdFromReport === 'comp-desire-01'
+      ? 'Desire Energy'
+      : String(
+          report?.lead_company_name ||
+            report?.perspectives?.lead_company_name ||
+            report?.company_profiles?.lead?.companyName ||
+            leadIdFromReport
+        ).trim();
+
+  let policyNotice = `No JV partner selected — evaluating ${leadLabelForNotice} Alone.`;
   if (hasSelectedPartner && foundPartner) {
     if (policyStatus === 'PROHIBITED') {
       policyNotice =
@@ -593,13 +690,13 @@ export function deriveVisionPerspectiveData(
   const activePerspReport = report?.perspectives?.[effectiveOption] || null;
   const effectiveReport = activePerspReport
     ? {
-        ...report,
-        ...activePerspReport,
-        completeness_audit: report?.completeness_audit,
-        conflict_report: report?.conflict_report,
-        header_summary: report?.header_summary,
-        stage_telemetry: report?.stage_telemetry,
-      }
+      ...report,
+      ...activePerspReport,
+      completeness_audit: report?.completeness_audit,
+      conflict_report: report?.conflict_report,
+      header_summary: report?.header_summary,
+      stage_telemetry: report?.stage_telemetry,
+    }
     : report;
 
   const rawClauses: any[] = Array.isArray(effectiveReport?.clauses_breakdown)
@@ -734,9 +831,9 @@ export function deriveVisionPerspectiveData(
     canonicalClassified.length > 0
       ? buildCanonicalCategorySummaryText(canonicalClassified, true)
       : fmtSafeVal(
-          effectiveReport?.executive_summary || effectiveReport?.summary_line,
-          'Deterministic Vision eligibility evaluation completed.'
-        );
+        effectiveReport?.executive_summary || effectiveReport?.summary_line,
+        'Deterministic Vision eligibility evaluation completed.'
+      );
 
   const pageNums = normalizedAll
     .map((c) => c.source_page ?? parseInt(c.page_ref.replace(/\D/g, ''), 10))
@@ -753,19 +850,19 @@ export function deriveVisionPerspectiveData(
       : [];
   const authoritativeTotalPages = Number(
     report?.processing_progress?.totalPages ??
-      report?.stage_telemetry?.triageTotalPages ??
-      report?.completeness_audit?.totalPages ??
-      0
+    report?.stage_telemetry?.triageTotalPages ??
+    report?.completeness_audit?.totalPages ??
+    0
   );
   const authoritativeProcessedPages = Number(
     report?.processing_progress?.pagesProcessed ??
-      (authoritativeTotalPages > 0
-        ? Math.max(0, authoritativeTotalPages - missingPagesForRange.length - unreadablePagesForRange.length)
-        : 0)
+    (authoritativeTotalPages > 0
+      ? Math.max(0, authoritativeTotalPages - missingPagesForRange.length - unreadablePagesForRange.length)
+      : 0)
   );
   const authoritativePendingPages = Number(
     report?.processing_progress?.pagesPending ??
-      Math.max(0, authoritativeTotalPages - authoritativeProcessedPages)
+    Math.max(0, authoritativeTotalPages - authoritativeProcessedPages)
   );
 
   let dynamicPageRange: string;
@@ -791,6 +888,22 @@ export function deriveVisionPerspectiveData(
   const corpStatus = fmtSafeVal(effectiveReport?.corporate_qualification_status, 'CANNOT_CHECK');
   const propStatus = fmtSafeVal(effectiveReport?.proposal_readiness_status, 'CANNOT_CHECK');
 
+  const leadCompanyId = String(
+    report?.lead_company_id ||
+    report?.perspectives?.lead_company_id ||
+    report?.company_profiles?.lead?.companyId ||
+    'comp-desire-01'
+  ).trim();
+  const leadDisplayName =
+    leadCompanyId === 'comp-desire-01'
+      ? 'Desire Energy'
+      : String(
+        report?.lead_company_name ||
+        report?.perspectives?.lead_company_name ||
+        report?.company_profiles?.lead?.companyName ||
+        leadCompanyId
+      ).trim();
+
   const partnerDisplayName =
     jvResolution.selectedPartner?.name ||
     report?.perspectives?.selected_partner_name ||
@@ -798,18 +911,18 @@ export function deriveVisionPerspectiveData(
 
   const effectiveBadge =
     effectiveOption === 'desire'
-      ? 'OPTION 1 — DESIRE ENERGY ALONE'
+      ? `OPTION 1 — ${leadDisplayName.toUpperCase()} ALONE`
       : effectiveOption === 'jv'
         ? `OPTION 2 — ${partnerDisplayName.toUpperCase()} ALONE`
-        : `OPTION 3 — DESIRE ENERGY + ${partnerDisplayName.toUpperCase()} (JV)`;
+        : `OPTION 3 — ${leadDisplayName.toUpperCase()} + ${partnerDisplayName.toUpperCase()} (JV)`;
 
   const perspectiveLabel =
     activePerspReport?.perspective_label ||
     (effectiveOption === 'desire'
-      ? 'Option 1 — Desire Energy Alone'
+      ? `Option 1 — ${leadDisplayName} Alone`
       : effectiveOption === 'jv'
         ? `Option 2 — ${partnerDisplayName} Alone`
-        : `Option 3 — Desire Energy + ${partnerDisplayName} (JV)`);
+        : `Option 3 — ${leadDisplayName} + ${partnerDisplayName} (JV)`);
 
   const missingPages: number[] = Array.isArray(report?.completeness_audit?.missingPages)
     ? report.completeness_audit.missingPages
@@ -949,20 +1062,20 @@ export function deriveVisionPerspectiveData(
 
   const entityName =
     effectiveOption === 'desire'
-      ? 'Desire Energy Alone'
+      ? `${leadDisplayName} Alone`
       : effectiveOption === 'jv'
         ? `${partnerDisplayName} Alone`
-        : `Desire Energy + ${partnerDisplayName} (JV)`;
+        : `${leadDisplayName} + ${partnerDisplayName} (JV)`;
 
   // D4.4.63: Keep tender JV policy and active evaluation perspective strictly separate.
   // Standalone perspectives (Option 1 / Option 2) must NEVER display "JV Consortium Active".
   const perspectivePolicyNotice =
     effectiveOption === 'desire'
-      ? `Standalone evaluation — Desire Energy Alone. Tender JV policy: ${jvResolution.policyStatus}. No consortium active in this perspective.`
+      ? `Standalone evaluation — ${leadDisplayName} Alone. Tender JV policy: ${jvResolution.policyStatus}. No consortium active in this perspective.`
       : effectiveOption === 'jv'
         ? `Standalone evaluation — ${partnerDisplayName} Alone. Tender JV policy: ${jvResolution.policyStatus}. No consortium active in this perspective.`
         : effectiveReport?.jv_evaluation?.reason ||
-          `Consortium evaluation — Desire Energy + ${partnerDisplayName} (Tender JV policy: ${jvResolution.policyStatus}). Evaluated using existing platform JV methodology.`;
+        `Consortium evaluation — ${leadDisplayName} + ${partnerDisplayName} (Tender JV policy: ${jvResolution.policyStatus}). Evaluated using existing platform JV methodology.`;
 
   const perspectiveJvResolution: JvSelectionResolution = {
     ...jvResolution,
@@ -1076,6 +1189,24 @@ export function buildPrintableEligibilityReportHtml(
     return 'badge-missing';
   };
 
+  const pdfLeadCompanyId = String(
+    report?.lead_company_id ||
+      report?.perspectives?.lead_company_id ||
+      report?.company_profiles?.lead?.companyId ||
+      'comp-desire-01'
+  ).trim();
+  const pdfLeadCompanyName = String(
+    report?.lead_company_name ||
+      report?.perspectives?.lead_company_name ||
+      report?.company_profiles?.lead?.companyName ||
+      (pdfLeadCompanyId === 'comp-desire-01' ? 'DESIRE ENERGY SOLUTIONS PRIVATE LIMITED' : pdfLeadCompanyId)
+  ).trim();
+  const pdfLeadCin = String(
+    report?.company_profiles?.lead?.cin ||
+      report?.perspectives?.desire?.company_profile?.cin ||
+      (pdfLeadCompanyId === 'comp-desire-01' ? 'U40106RJ2011PTC034878' : 'Unavailable')
+  ).trim() || 'Unavailable';
+
   return `
     <!DOCTYPE html>
     <html>
@@ -1107,7 +1238,7 @@ export function buildPrintableEligibilityReportHtml(
       <body>
         <div class="header">
           <div>
-            <div class="logo">DESIRE ENERGY SOLUTIONS</div>
+            <div class="logo">${escapeHtml(pdfLeadCompanyName.toUpperCase())}</div>
             <div class="sub-logo">TENDER QUALIFICATION & ELIGIBILITY REPORT</div>
           </div>
           <div class="report-meta">
@@ -1197,7 +1328,7 @@ export function buildPrintableEligibilityReportHtml(
         </table>
 
         <div class="footer">
-          <span>Generated by Desire Energy Deterministic Eligibility Engine (CIN: <strong>U40106RJ2011PTC034878</strong>).</span>
+          <span>Evaluated Primary Bidder: <strong>${escapeHtml(pdfLeadCompanyName)}</strong> (CIN: <strong>${escapeHtml(pdfLeadCin)}</strong>).</span>
           <span>Build: <strong>${escapeHtml(report?.build_info?.commit_sha || buildStamp?.commit_sha || 'dev')}</strong> | Env: <strong>${escapeHtml(report?.build_info?.vercel_env || buildStamp?.vercel_env || 'local')}</strong></span>
         </div>
       </body>
@@ -2063,16 +2194,16 @@ export function buildCheckEligibilityFourTabModel(
     criteria.length > 0
       ? buildCanonicalCategorySummaryText(criteria, false)
       : fmtSafeVal(
-          dualFromReport?.corporate_qualification?.summary,
-          `Financial: ${finStatus} | Technical: ${techStatus} | Others: ${othStatus}`
-        );
+        dualFromReport?.corporate_qualification?.summary,
+        `Financial: ${finStatus} | Technical: ${techStatus} | Others: ${othStatus}`
+      );
   const fullExecutiveSummary =
     criteria.length > 0
       ? buildCanonicalCategorySummaryText(criteria, true)
       : fmtSafeVal(
-          report?.executive_summary ?? perspective?.executive_summary,
-          'Deterministic tender evaluation complete.'
-        );
+        report?.executive_summary ?? perspective?.executive_summary,
+        'Deterministic tender evaluation complete.'
+      );
 
   const dualEvaluation: UnifiedDualEvaluationView = {
     corporate_qualification: {

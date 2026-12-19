@@ -20,6 +20,10 @@ import type {
   TenderStorageEnvironment,
 } from './tenderStorageIsolation';
 import {
+  DESIRE_ENERGY_COMPANY_ID,
+  validatePrimaryBidderAndPartner,
+} from './primaryBidderResolver';
+import {
   LOCK_RELEASE_SAFETY_MARGIN_MS,
   SupabaseStorageCheckpointStore,
   resolveTenderStorageEnvironment,
@@ -160,6 +164,7 @@ export interface DurableHybridStartEventData {
   filename: string;
   tenderTitle: string;
   projectCategory: string;
+  leadCompanyId?: string;
   jvMode: 'desire_alone' | 'with_jv';
   jvPartnerId?: string;
   retryDeferredBatches?: boolean;
@@ -181,6 +186,7 @@ export interface PersistedJobProgressView {
   filename: string;
   tender_title: string;
   project_category: string;
+  lead_company_id: string;
   jv_mode: 'desire_alone' | 'with_jv';
   jv_partner_id: string;
   status: DurableJobCheckpointEnvelope['status'];
@@ -343,6 +349,7 @@ export function buildPersistedJobProgressView(
     filename: env.filename,
     tender_title: env.tenderTitle,
     project_category: env.projectCategory,
+    lead_company_id: env.leadCompanyId || DESIRE_ENERGY_COMPANY_ID,
     jv_mode: env.jvMode,
     jv_partner_id: env.jvPartnerId || '',
     status: env.status,
@@ -589,6 +596,7 @@ export async function executeDurableHybridExtractionWorkflow(
       filename: payload.filename,
       tenderTitle: payload.tenderTitle,
       projectCategory: payload.projectCategory,
+      leadCompanyId: payload.leadCompanyId || DESIRE_ENERGY_COMPANY_ID,
       jvMode: payload.jvMode,
       jvPartnerId: payload.jvPartnerId,
     }
@@ -1573,9 +1581,28 @@ export async function handleStartDurableExtractionRequest(params: {
   const filename = String(body.filename || existingEnv?.filename || 'uploaded_document.pdf').trim();
   const tenderTitle = String(body.tender_title || existingEnv?.tenderTitle || filename).trim();
   const projectCategory = String(body.project_category || existingEnv?.projectCategory || 'EPC').trim();
-  const requestedJvMode: 'desire_alone' | 'with_jv' =
+  const rawLeadCompanyId = String(body.lead_company_id || existingEnv?.leadCompanyId || '').trim() || undefined;
+  const rawJvModeInput =
     body.jv_mode === 'with_jv' || existingEnv?.jvMode === 'with_jv' ? 'with_jv' : 'desire_alone';
-  const jvPartnerId = String(body.jv_partner_id || existingEnv?.jvPartnerId || '').trim() || undefined;
+  const rawJvPartnerId = String(body.jv_partner_id || existingEnv?.jvPartnerId || '').trim() || undefined;
+  const bidderValidation = validatePrimaryBidderAndPartner({
+    leadCompanyId: rawLeadCompanyId,
+    jvMode: rawJvModeInput,
+    jvPartnerId: rawJvPartnerId,
+  });
+  if (!bidderValidation.valid) {
+    return {
+      httpStatus: 400,
+      body: {
+        status: 'error',
+        error_code: 'INVALID_PRIMARY_BIDDER_OR_PARTNER',
+        message: bidderValidation.error || 'Invalid primary bidder or JV partner configuration.',
+      },
+    };
+  }
+  const leadCompanyId = bidderValidation.leadCompanyId;
+  const requestedJvMode = bidderValidation.jvMode;
+  const jvPartnerId = bidderValidation.jvPartnerId;
   const retryDeferredBatches = body.retry_deferred_batches === true;
   const retryDeferredBatchIndices = Array.isArray(body.retry_deferred_batch_indices)
     ? body.retry_deferred_batch_indices.map(Number)
@@ -1649,6 +1676,7 @@ export async function handleStartDurableExtractionRequest(params: {
     filename,
     tenderTitle,
     projectCategory,
+    leadCompanyId,
     jvMode: requestedJvMode,
     jvPartnerId,
     status: 'QUEUED',
@@ -1691,6 +1719,7 @@ export async function handleStartDurableExtractionRequest(params: {
     filename,
     tenderTitle,
     projectCategory,
+    leadCompanyId,
     jvMode: requestedJvMode,
     jvPartnerId,
     retryDeferredBatches,

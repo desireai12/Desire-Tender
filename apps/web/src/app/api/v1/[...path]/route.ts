@@ -44,6 +44,12 @@ import { handleCostingRun } from '@/lib/costing/api/costingRoute';
 import { handleSorComparisonRoute } from '@/lib/boq-sor-comparison/api/route';
 import { buildEligibilityExcelViewModel } from '@/lib/new-eligibility/eligibilityExcelModel';
 import { generateEligibilityExcelBuffer } from '@/lib/new-eligibility/eligibilityExcelExporter';
+import {
+  resolvePrimaryBidderKnowledgeAdapter,
+  resolveSelectablePartnersForPrimaryBidder,
+  validateLegacyPathPrimaryBidder,
+  validatePrimaryBidderAndPartner,
+} from '@/lib/new-eligibility/primaryBidderResolver';
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
@@ -1440,7 +1446,11 @@ function detectNumberedClauseGaps(clauses: any[]): {
 }
 
 // ═══ DETERMINISTIC SCORING ENGINE ═════════════════════════════════════════
-function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selectedJvPartnerId?: string, tenderEstimatedCostRupees?: number) {
+function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selectedJvPartnerId?: string, tenderEstimatedCostRupees?: number, leadCompanyId?: string) {
+  const legacyCheck = validateLegacyPathPrimaryBidder(leadCompanyId);
+  if (!legacyCheck.supported) {
+    throw new Error(`[${legacyCheck.errorCode}] ${legacyCheck.message}`);
+  }
   const desireComp = comps.find((c: any) => c.type === 'Desire Energy' || c.id === 'comp-desire-01') || comps[0];
   const jvPartners = comps.filter((c: any) => c.type === 'JV Partner');
 
@@ -2849,7 +2859,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
 
   try {
     let body: any = {};
-    let formCategory = '', formFilename = '', formTenderTitle = '', formJvPartnerId = '', formJvMode = '';
+    let formCategory = '', formFilename = '', formTenderTitle = '', formLeadCompanyId = '', formJvPartnerId = '', formJvMode = '';
     let formFileBuffer: Buffer | null = null;
 
     if (method === 'POST' || method === 'PATCH' || method === 'PUT') {
@@ -2861,6 +2871,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           const fileObj = fd.get('file') as File | null;
           formFilename = fileObj?.name || ((fd.get('filename') as string) || '');
           formTenderTitle = (fd.get('tender_title') as string) || '';
+          formLeadCompanyId = (fd.get('lead_company_id') as string) || '';
           formJvPartnerId = (fd.get('jv_partner_id') as string) || '';
           formJvMode = (fd.get('jv_mode') as string) || '';
           const docUrlParam = (fd.get('document_url') as string) || (fd.get('file_url') as string) || (fd.get('storage_path') as string) || '';
@@ -2887,6 +2898,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           formCategory = ((body.project_category as string) || '').toUpperCase();
           formFilename = (body.filename as string) || 'uploaded_document.pdf';
           formTenderTitle = (body.tender_title as string) || '';
+          formLeadCompanyId = (body.lead_company_id as string) || '';
           formJvPartnerId = (body.jv_partner_id as string) || '';
           const docUrlParam = body.document_url || body.file_url || body.storage_path || '';
           if (docUrlParam) {
@@ -3192,6 +3204,29 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
     if (subPath === 'companies' && method === 'GET') {
       const comps = await getCompaniesFromDatabase();
       return NextResponse.json({ status: 'success', companies: comps });
+    }
+
+    if (subPath === 'companies/partners' && method === 'GET') {
+      const primaryCompanyId = (req.nextUrl.searchParams.get('primary_company_id') || req.nextUrl.searchParams.get('lead_company_id') || '').trim();
+      const validation = validatePrimaryBidderAndPartner({
+        leadCompanyId: primaryCompanyId || undefined,
+        jvMode: 'desire_alone',
+      });
+      if (!validation.valid) {
+        return NextResponse.json(
+          { status: 'error', error_type: 'INVALID_PRIMARY_BIDDER', message: validation.error },
+          { status: 400 }
+        );
+      }
+      const resolved = await resolveSelectablePartnersForPrimaryBidder({
+        primaryCompanyId: validation.leadCompanyId,
+      });
+      return NextResponse.json({
+        status: 'success',
+        primary_company_id: resolved.primaryCompanyId,
+        source: resolved.source,
+        partners: resolved.partners,
+      });
     }
 
     if (subPath === 'companies' && method === 'POST') {
@@ -3604,20 +3639,27 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
       const requestStartedAt = Date.now();
       const filename = formFilename || body.filename || 'uploaded_document.pdf';
       const titleInput = formTenderTitle || body.tender_title || '';
+      const explicitLeadCompanyId = String(formLeadCompanyId || body.lead_company_id || '').trim();
       const explicitJvPartnerId = String(formJvPartnerId || body.jv_partner_id || '').trim();
       const rawJvMode = String(formJvMode || body.jv_mode || '').trim().toLowerCase();
-      const requestedJvMode = rawJvMode === 'with_jv' || explicitJvPartnerId.length > 0 ? 'with_jv' : 'desire_alone';
-      if (requestedJvMode === 'with_jv' && !explicitJvPartnerId) {
+      const bidderValidation = validatePrimaryBidderAndPartner({
+        leadCompanyId: explicitLeadCompanyId || undefined,
+        jvMode: rawJvMode || undefined,
+        jvPartnerId: explicitJvPartnerId || undefined,
+      });
+      if (!bidderValidation.valid) {
         return NextResponse.json(
           {
             status: 'error',
-            error_type: 'JV_PARTNER_REQUIRED',
-            message: 'Please select a JV Partner before running With JV analysis, or switch to Desire Alone.',
+            error_type: 'INVALID_PRIMARY_BIDDER_OR_PARTNER',
+            message: bidderValidation.error || 'Invalid primary bidder or JV partner configuration.',
           },
           { status: 400 }
         );
       }
-      const jvPartnerId = requestedJvMode === 'with_jv' ? explicitJvPartnerId : '';
+      const leadCompanyId = bidderValidation.leadCompanyId;
+      const requestedJvMode = bidderValidation.jvMode;
+      const jvPartnerId = bidderValidation.jvPartnerId || '';
       const inputTenderId = (body.tender_id || body.id || '').trim();
       const currentTenderId = inputTenderId || `tender-${Date.now()}`;
       const isFullMode = subPath === 'tender/analyze-full' || body.mode === 'full' || formCategory === 'full';
@@ -3762,7 +3804,11 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
         const wantsNdjsonStream =
           Boolean(req.headers.get('accept')?.includes('application/x-ndjson')) ||
           searchParams.get('stream') === 'true';
-        const visionPartnerId = requestedJvMode === 'with_jv' ? explicitJvPartnerId : undefined;
+        const visionPartnerId = requestedJvMode === 'with_jv' ? jvPartnerId : undefined;
+        const resolvedKnowledge = await resolvePrimaryBidderKnowledgeAdapter({
+          leadCompanyId,
+          jvPartnerId: visionPartnerId,
+        });
         // Strict Free-tier safeguard: only permit 'FREE' when explicitly verified via server env;
         // defaults to 'UNKNOWN' (blocked by billingSafeguards.ts) and NEVER permits paid fallback.
         const rawTierEnv = String(process.env.GEMINI_DEVELOPER_API_TIER || '').trim().toUpperCase();
@@ -3789,6 +3835,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                 filename,
                 tenderTitle: titleInput || filename,
                 projectCategory: formCategory || body.project_category || 'EPC',
+                leadCompanyId: resolvedKnowledge.leadCompanyId,
                 jvMode: requestedJvMode,
                 jvPartnerId: visionPartnerId,
               },
@@ -3901,6 +3948,8 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
                 const pipelineRes = await runVisionEligibilityPipeline(formFileBuffer, {
                   tenderTitle: titleInput || filename,
                   filename,
+                  leadCompanyId: resolvedKnowledge.leadCompanyId,
+                  knowledgeAdapter: resolvedKnowledge.adapter,
                   geminiApiKey: cleanGeminiKey,
                   developerApiProjectTier,
                   enableLiveGeminiSemanticCheck,
@@ -4174,6 +4223,8 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
           const pipelineRes = await runVisionEligibilityPipeline(formFileBuffer, {
             tenderTitle: titleInput || filename,
             filename,
+            leadCompanyId: resolvedKnowledge.leadCompanyId,
+            knowledgeAdapter: resolvedKnowledge.adapter,
             geminiApiKey: cleanGeminiKey,
             developerApiProjectTier,
             enableLiveGeminiSemanticCheck,
@@ -4221,6 +4272,20 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
         } finally {
           await cleanupUploadedStorageFile();
         }
+      }
+
+      // Phase GA-Infra-04.1: Explicitly reject non-Desire primary bidders on legacy synchronous / non-Vision paths.
+      // Never silently evaluate GA Infra using Desire Energy credentials.
+      const legacyBidderCheck = validateLegacyPathPrimaryBidder(leadCompanyId);
+      if (!legacyBidderCheck.supported) {
+        return NextResponse.json(
+          {
+            status: 'error',
+            error_type: legacyBidderCheck.errorCode,
+            message: legacyBidderCheck.message,
+          },
+          { status: 400 }
+        );
       }
 
       const useNewEngine = process.env.USE_NEW_ENGINE === 'true' || body.engine === 'new' || searchParams.get('engine') === 'new';
@@ -4502,7 +4567,7 @@ Return valid JSON only:
       }
 
       // EXECUTE DETERMINISTIC MATCHING & SCORING ENGINE
-      const deterministicResult = evaluateDeterministicMatching(aiResult.clauses_breakdown, comps, jvPartnerId);
+      const deterministicResult = evaluateDeterministicMatching(aiResult.clauses_breakdown, comps, jvPartnerId, undefined, leadCompanyId);
 
       aiResult.desire_alone = deterministicResult.desire_alone;
       aiResult.jv_alone = deterministicResult.jv_alone;
@@ -4609,7 +4674,7 @@ Return valid JSON only:
       }
 
       // Re-evaluate deterministic matching with any new window clauses
-      const postGateMatch = evaluateDeterministicMatching(aiResult.clauses_breakdown, comps, jvPartnerId);
+      const postGateMatch = evaluateDeterministicMatching(aiResult.clauses_breakdown, comps, jvPartnerId, undefined, leadCompanyId);
       aiResult.desire_alone = postGateMatch.desire_alone;
       aiResult.jv_alone = postGateMatch.jv_alone;
       aiResult.combined_jv = postGateMatch.combined_jv;

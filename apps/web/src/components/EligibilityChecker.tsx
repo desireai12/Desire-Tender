@@ -42,8 +42,10 @@ import {
   mapTopCardItems,
   deriveVisionPerspectiveData,
   buildPrintableEligibilityReportHtml,
-  validateEligibilitySubmissionJvConfig,
+  buildPrimaryBidderSubmissionPayload,
+  formatPrimaryBidderPartnerOptionLabel,
   type EvaluationJvMode,
+  type UiPrimaryBidderPartnerOption,
 } from '@/lib/new-eligibility/eligibilityUiAdapter';
 import { EligibilityExcelResultView } from './EligibilityExcelResultView';
 import { ProcessingProgressPanel } from './ProcessingProgressPanel';
@@ -402,6 +404,9 @@ export interface EligibilityCheckerProps {
 
 export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialTender }) => {
   const [companies, setCompanies] = useState<CompanyRecord[]>([]);
+  const [selectedPrimaryBidderId, setSelectedPrimaryBidderId] = useState<'comp-desire-01' | 'comp-ga-infra-01'>('comp-desire-01');
+  const [primaryBidderPartners, setPrimaryBidderPartners] = useState<UiPrimaryBidderPartnerOption[]>([]);
+  const [loadingPartners, setLoadingPartners] = useState<boolean>(false);
   const [jvMode, setJvMode] = useState<EvaluationJvMode>('desire_alone');
   const [selectedJvPartnerId, setSelectedJvPartnerId] = useState<string>('');
   const [selectedCategory, setSelectedCategory] = useState<string>('RHDS');
@@ -420,6 +425,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     filename: string;
     tender_title?: string;
     project_category?: string;
+    lead_company_id?: string;
     jv_mode?: EvaluationJvMode;
     jv_partner_id?: string;
     status: string;
@@ -481,6 +487,9 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
       setProcessingProgress(rep.processing_progress);
     } else if (!hadStreamProgress) {
       setProcessingProgress(null);
+    }
+    if (rep.lead_company_id === 'comp-ga-infra-01' || rep.lead_company_id === 'comp-desire-01') {
+      setSelectedPrimaryBidderId(rep.lead_company_id);
     }
     if (!selectedJvPartnerId || rep?.jv_evaluation?.policyStatus === 'PROHIBITED') {
       setActiveAnalysisOption('desire');
@@ -671,16 +680,63 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     fetchCompanies();
   }, []);
 
+  // Dynamically load eligible JV partners for the selected Primary Bidder from backend resolver
+  useEffect(() => {
+    let cancelled = false;
+    const fetchPartnersForPrimary = async () => {
+      setLoadingPartners(true);
+      try {
+        const res = await fetch(
+          `${API_BASE_URL}/companies/partners?primary_company_id=${encodeURIComponent(selectedPrimaryBidderId)}`
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (!cancelled && Array.isArray(data?.partners)) {
+            setPrimaryBidderPartners(data.partners);
+          }
+        } else if (!cancelled) {
+          setPrimaryBidderPartners([]);
+        }
+      } catch {
+        if (!cancelled) setPrimaryBidderPartners([]);
+      } finally {
+        if (!cancelled) setLoadingPartners(false);
+      }
+    };
+    fetchPartnersForPrimary();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPrimaryBidderId]);
+
+  const handlePrimaryBidderChange = (nextPrimaryId: 'comp-desire-01' | 'comp-ga-infra-01') => {
+    if (nextPrimaryId === selectedPrimaryBidderId) return;
+    setSelectedPrimaryBidderId(nextPrimaryId);
+    setSelectedJvPartnerId('');
+    setActiveAnalysisOption('desire');
+    setAnalysisError(null);
+  };
+
   // Run Dynamic AI Tender Analysis (or Resume a Durable Checkpoint — Phase D4)
   const handleRunAnalysis = async (e?: React.FormEvent, resumeTarget?: NonNullable<typeof resumableJob>) => {
     if (e) e.preventDefault();
+    const effectiveLeadCompanyId = resumeTarget?.lead_company_id || selectedPrimaryBidderId;
     const effectiveJvMode = resumeTarget?.jv_mode || jvMode;
     const effectiveJvPartnerId = resumeTarget?.jv_partner_id ?? selectedJvPartnerId;
-    const jvValidation = validateEligibilitySubmissionJvConfig(effectiveJvMode, effectiveJvPartnerId);
-    if (!jvValidation.valid) {
-      setAnalysisError(jvValidation.error || 'Please select a JV Partner before running With JV analysis.');
+    const submissionConfig = buildPrimaryBidderSubmissionPayload({
+      leadCompanyId: effectiveLeadCompanyId,
+      jvMode: effectiveJvMode,
+      selectedJvPartnerId: effectiveJvPartnerId,
+    });
+    if (!submissionConfig.valid) {
+      setAnalysisError(submissionConfig.error || 'Please select a valid Primary Bidder and JV Partner.');
       return;
     }
+    const jvValidation = {
+      valid: true,
+      jvMode: submissionConfig.jv_mode,
+      effectiveJvPartnerId: submissionConfig.jv_partner_id || '',
+    };
 
     if (!resumeTarget && tenderFile && tenderFile.size > MAX_TENDER_PDF_BYTES_UI) {
       const sizeMb = (tenderFile.size / (1024 * 1024)).toFixed(1);
@@ -807,8 +863,11 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
           directFormData.append('filename', tenderFile.name);
           directFormData.append('project_category', selectedCategory);
           directFormData.append('tender_title', tenderTitleInput);
+          directFormData.append('lead_company_id', submissionConfig.lead_company_id);
           directFormData.append('jv_mode', jvValidation.jvMode);
-          directFormData.append('jv_partner_id', jvValidation.effectiveJvPartnerId);
+          if (jvValidation.jvMode === 'with_jv' && jvValidation.effectiveJvPartnerId) {
+            directFormData.append('jv_partner_id', jvValidation.effectiveJvPartnerId);
+          }
         }
       }
 
@@ -827,8 +886,11 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
             filename: activeFilename,
             project_category: resumeTarget?.project_category || selectedCategory,
             tender_title: resumeTarget?.tender_title || tenderTitleInput,
+            lead_company_id: submissionConfig.lead_company_id,
             jv_mode: jvValidation.jvMode,
-            jv_partner_id: jvValidation.effectiveJvPartnerId,
+            ...(jvValidation.jvMode === 'with_jv' && jvValidation.effectiveJvPartnerId
+              ? { jv_partner_id: jvValidation.effectiveJvPartnerId }
+              : {}),
             retry_deferred_batches: Boolean(
               resumeTarget &&
                 (resumeTarget.status === 'FAILED' ||
@@ -873,8 +935,11 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
           filename: activeFilename,
           tender_title: resumeTarget?.tender_title || tenderTitleInput,
           project_category: resumeTarget?.project_category || selectedCategory,
+          lead_company_id: submissionConfig.lead_company_id,
           jv_mode: jvValidation.jvMode,
-          jv_partner_id: jvValidation.effectiveJvPartnerId,
+          ...(jvValidation.jvMode === 'with_jv' && jvValidation.effectiveJvPartnerId
+            ? { jv_partner_id: jvValidation.effectiveJvPartnerId }
+            : {}),
           status: 'QUEUED',
           workflow_status: 'QUEUED',
         };
@@ -916,8 +981,11 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
               filename: activeFilename,
               project_category: resumeTarget?.project_category || selectedCategory,
               tender_title: resumeTarget?.tender_title || tenderTitleInput,
+              lead_company_id: submissionConfig.lead_company_id,
               jv_mode: jvValidation.jvMode,
-              jv_partner_id: jvValidation.effectiveJvPartnerId
+              ...(jvValidation.jvMode === 'with_jv' && jvValidation.effectiveJvPartnerId
+                ? { jv_partner_id: jvValidation.effectiveJvPartnerId }
+                : {}),
             }),
             signal: streamAbortController.signal
           });
@@ -999,6 +1067,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
             filename: activeFilename,
             tender_title: resumeTarget?.tender_title || tenderTitleInput,
             project_category: resumeTarget?.project_category || selectedCategory,
+            lead_company_id: submissionConfig.lead_company_id,
             jv_mode: jvValidation.jvMode,
             jv_partner_id: jvValidation.effectiveJvPartnerId,
             status: pausedPayload.status,
@@ -1111,14 +1180,95 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     }
   };
 
-  const desireComp = companies.find(c => c.type === 'Desire Energy' || c.id === 'comp-desire-01') || companies[0] || {
-    id: 'comp-desire-01',
-    name: 'Desire Energy Solutions Pvt Ltd',
-    type: 'Desire Energy',
-    average_turnover: 271.94,
-    net_worth: 52.62
-  };
-  const jvResolution = resolveJvSelection(selectedJvPartnerId, companies, report);
+  const activePrimaryShortLabel =
+    selectedPrimaryBidderId === 'comp-ga-infra-01' ? 'GA Infra' : 'Desire Energy';
+  const activePrimaryLegalName =
+    selectedPrimaryBidderId === 'comp-ga-infra-01'
+      ? 'GA INFRA PRIVATE LIMITED'
+      : 'DESIRE ENERGY SOLUTIONS PRIVATE LIMITED';
+
+  // Merge platform companies with primary-bidder-resolved historical partners so resolveJvSelection
+  // always resolves partner names accurately for both Desire Energy and GA Infra.
+  const mergedPartnerCompanies: CompanyRecord[] = [
+    ...companies,
+    ...primaryBidderPartners
+      .filter((p) => !companies.some((c) => c.id === p.partnerId))
+      .map((p) => ({
+        id: p.partnerId,
+        name: p.partnerName,
+        type: p.entityType || 'JV Partner',
+      } as CompanyRecord)),
+  ];
+
+  // Fallback Desire Energy partner list only when backend partners endpoint has not responded yet
+  const desireFallbackPartners: UiPrimaryBidderPartnerOption[] = companies
+    .filter(
+      (c) =>
+        c.type === 'JV Partner' &&
+        c.id !== 'comp-desire-01' &&
+        c.id !== 'comp-ga-infra-01' &&
+        !c.id.includes('baba-construction') &&
+        !c.id.includes('ssg-jaipur') &&
+        !c.id.includes('dara-01') &&
+        !c.id.includes('brccpl') &&
+        !c.id.includes('lahoty-buildcon') &&
+        !c.id.includes('spv')
+    )
+    .map((c) => ({
+      partnerId: c.id,
+      partnerName: c.name,
+      entityType: c.type,
+      averageTurnover: typeof c.average_turnover === 'number' ? c.average_turnover : null,
+      netWorth: typeof c.net_worth === 'number' ? c.net_worth : null,
+    }));
+
+  const selectablePartnerOptions: UiPrimaryBidderPartnerOption[] =
+    primaryBidderPartners.length > 0
+      ? primaryBidderPartners.map((p) => {
+          const matchedComp = companies.find((c) => c.id === p.partnerId);
+          return {
+            ...p,
+            averageTurnover:
+              p.averageTurnover ??
+              (typeof matchedComp?.average_turnover === 'number' ? matchedComp.average_turnover : null),
+            netWorth:
+              p.netWorth ??
+              (typeof matchedComp?.net_worth === 'number' ? matchedComp.net_worth : null),
+          };
+        })
+      : selectedPrimaryBidderId === 'comp-desire-01'
+        ? desireFallbackPartners
+        : [];
+
+  const reportLeadCompanyId = String(
+    (report as any)?.lead_company_id ||
+      (report as any)?.perspectives?.lead_company_id ||
+      (report as any)?.company_profiles?.lead?.companyId ||
+      selectedPrimaryBidderId
+  ).trim();
+  const reportLeadDisplayShort =
+    reportLeadCompanyId === 'comp-desire-01'
+      ? 'Desire Energy'
+      : String(
+          (report as any)?.lead_company_name ||
+            (report as any)?.perspectives?.lead_company_name ||
+            (report as any)?.company_profiles?.lead?.companyName ||
+            'GA INFRA PRIVATE LIMITED'
+        ).trim();
+  const reportLeadLegalName = String(
+    (report as any)?.lead_company_name ||
+      (report as any)?.company_profiles?.lead?.companyName ||
+      (reportLeadCompanyId === 'comp-ga-infra-01'
+        ? 'GA INFRA PRIVATE LIMITED'
+        : 'DESIRE ENERGY SOLUTIONS PRIVATE LIMITED')
+  ).trim();
+  const reportLeadCin = String(
+    (report as any)?.company_profiles?.lead?.cin ||
+      (report as any)?.perspectives?.desire?.company_profile?.cin ||
+      (reportLeadCompanyId === 'comp-desire-01' ? 'U40106RJ2011PTC034878' : 'Unavailable')
+  ).trim() || 'Unavailable';
+
+  const jvResolution = resolveJvSelection(selectedJvPartnerId, mergedPartnerCompanies, report);
   const jvComp = jvResolution.selectedPartner;
 
   // Dynamic clause & score evaluator for each perspective (Desire alone / JV alone / Combined)
@@ -1445,7 +1595,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
           <div>
             <h1 className="text-xl font-bold text-slate-900 dark:text-white tracking-wide">Dynamic AI Tender Eligibility Engine</h1>
             <p className="text-xs text-slate-600 dark:text-slate-400 font-medium">
-              Upload ANY tender PDF to dynamically extract clauses & evaluate Desire Alone vs JV Alone vs Desire + JV.
+              Upload ANY tender PDF to dynamically extract clauses &amp; evaluate {activePrimaryShortLabel} Alone vs JV Alone vs {activePrimaryShortLabel} + JV.
             </p>
           </div>
         </div>
@@ -1507,6 +1657,67 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
           </div>
         </div>
 
+        {/* Primary Bidder Selection (Phase GA-Infra-05) */}
+        <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-400">
+              Primary Bidder
+            </span>
+            <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 font-semibold">
+              Active: {activePrimaryLegalName}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label="Primary Bidder">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={selectedPrimaryBidderId === 'comp-desire-01'}
+              onClick={() => handlePrimaryBidderChange('comp-desire-01')}
+              className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-3 ${
+                selectedPrimaryBidderId === 'comp-desire-01'
+                  ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/30 ring-2 ring-emerald-500/30'
+                  : 'border-slate-200 dark:border-[#263752] bg-slate-50 dark:bg-[#15233c] hover:border-slate-300 dark:hover:border-slate-600'
+              }`}
+            >
+              <div>
+                <div className="text-xs font-bold text-slate-900 dark:text-white">Desire Energy</div>
+                <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                  DESIRE ENERGY SOLUTIONS PRIVATE LIMITED
+                </div>
+              </div>
+              {selectedPrimaryBidderId === 'comp-desire-01' && (
+                <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-700 text-white shrink-0">
+                  SELECTED
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={selectedPrimaryBidderId === 'comp-ga-infra-01'}
+              onClick={() => handlePrimaryBidderChange('comp-ga-infra-01')}
+              className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-3 ${
+                selectedPrimaryBidderId === 'comp-ga-infra-01'
+                  ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/30 ring-2 ring-emerald-500/30'
+                  : 'border-slate-200 dark:border-[#263752] bg-slate-50 dark:bg-[#15233c] hover:border-slate-300 dark:hover:border-slate-600'
+              }`}
+            >
+              <div>
+                <div className="text-xs font-bold text-slate-900 dark:text-white">GA Infra</div>
+                <div className="text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                  GA INFRA PRIVATE LIMITED
+                </div>
+              </div>
+              {selectedPrimaryBidderId === 'comp-ga-infra-01' && (
+                <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-700 text-white shrink-0">
+                  SELECTED
+                </span>
+              )}
+            </button>
+          </div>
+        </div>
+
         {/* JV Partner Selection Toolbar */}
         <div className="flex flex-col sm:flex-row items-center justify-between gap-4 pt-3 border-t border-slate-200 dark:border-slate-800">
           <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
@@ -1524,7 +1735,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                   : 'text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                   }`}
               >
-                Desire Alone
+                {activePrimaryShortLabel} Alone
               </button>
               <button
                 type="button"
@@ -1537,14 +1748,17 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                   : 'text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                   }`}
               >
-                With JV
+                {activePrimaryShortLabel} + JV
               </button>
             </div>
             <GitMerge className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span className="text-xs text-slate-700 dark:text-slate-300 font-medium">Select JV Partner for Evaluation:</span>
+            <span className="text-xs text-slate-700 dark:text-slate-300 font-medium">
+              Select JV Partner for {activePrimaryShortLabel}:
+            </span>
             <select
               aria-label="Select JV Partner"
               value={selectedJvPartnerId}
+              disabled={loadingPartners}
               onChange={(e) => {
                 const nextId = e.target.value;
                 setSelectedJvPartnerId(nextId);
@@ -1555,19 +1769,16 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                   setActiveAnalysisOption('desire');
                 }
               }}
-              className="bg-slate-100 dark:bg-[#15233c] border border-slate-200 dark:border-[#263752] rounded-xl px-3 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono"
+              className="bg-slate-100 dark:bg-[#15233c] border border-slate-200 dark:border-[#263752] rounded-xl px-3 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono max-w-full"
             >
-              <option value="">Select JV Partner</option>
-              {companies.filter(c => c.type === 'JV Partner').map(c => (
-                <option key={c.id} value={c.id}>{c.name} (Avg ₹{c.average_turnover} Cr | Net Worth: ₹{c.net_worth} Cr)</option>
+              <option value="">
+                {loadingPartners ? `Loading ${activePrimaryShortLabel} partners...` : 'Select JV Partner'}
+              </option>
+              {selectablePartnerOptions.map((partner) => (
+                <option key={partner.partnerId} value={partner.partnerId}>
+                  {formatPrimaryBidderPartnerOptionLabel(partner)}
+                </option>
               ))}
-              {companies.filter(c => c.type === 'JV Partner').length === 0 && (
-                <>
-                  <option value="comp-vhp-04">VINOD H PATEL (Avg ₹191.39 Cr | Net Worth: ₹33.37 Cr)</option>
-                  <option value="comp-aapl-05">ADROIT ASSOCIATES PRIVATE LIMITED (Avg ₹35.22 Cr | Net Worth: ₹14.27 Cr)</option>
-                  <option value="comp-divija-02">DIVIJA CONSTRUCTION (Avg ₹37.01 Cr | Net Worth: ₹6.58 Cr)</option>
-                </>
-              )}
             </select>
             {jvMode === 'with_jv' && !selectedJvPartnerId && (
               <span className="text-[11px] font-mono text-amber-700 dark:text-amber-300 font-semibold">
@@ -1700,7 +1911,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                   }`}
               >
                 <Building2 className="w-4 h-4" />
-                <span>OPTION 1 — DESIRE ENERGY ALONE</span>
+                <span>OPTION 1 — {reportLeadDisplayShort.toUpperCase()} ALONE</span>
                 <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${activeAnalysisOption === 'desire' ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
                   }`}>
                   {perspective.tabScores.desire}
@@ -1734,7 +1945,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
                       }`}
                   >
                     <GitMerge className="w-4 h-4" />
-                    <span>OPTION 3 — DESIRE ENERGY + {jvComp.name} (JV)</span>
+                    <span>OPTION 3 — {reportLeadDisplayShort.toUpperCase()} + {jvComp.name} (JV)</span>
                     <span className={`text-[10px] font-mono px-2 py-0.5 rounded font-bold ${activeAnalysisOption === 'combined' ? 'bg-white/20 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
                       }`}>
                       {perspective.tabScores.combined}
@@ -1905,7 +2116,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
           <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0c1629] flex flex-col sm:flex-row sm:items-center justify-between text-xs text-slate-500 dark:text-slate-400 gap-3 font-mono">
             <div className="flex items-center space-x-2">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span>Desire Energy Solutions Pvt Ltd (CIN: <strong className="text-slate-700 dark:text-slate-300">U40106RJ2011PTC034878</strong>)</span>
+              <span>{reportLeadLegalName} (CIN: <strong className="text-slate-700 dark:text-slate-300">{reportLeadCin}</strong>)</span>
             </div>
             <div className="flex flex-wrap items-center gap-3 text-[11px]">
               <span>Commit: <strong className="text-emerald-600 dark:text-emerald-400 font-bold">{report.build_info?.commit_sha || report.build_info?.commit_hash || getBuildStamp().commit_sha}</strong></span>

@@ -45,6 +45,10 @@ import {
   type ExtractionCheckpointState,
 } from './extractionCheckpoint';
 import type { HybridConsolidatedResult } from './hybridExtractionEngine';
+import {
+  DESIRE_ENERGY_COMPANY_ID,
+  resolvePrimaryBidderKnowledgeAdapter,
+} from './primaryBidderResolver';
 import type {
   DurableJobCheckpointEnvelope,
   ScopedTenderStorageService,
@@ -1600,12 +1604,16 @@ export function formatPipelineResponseForLegacyContract(
               company_profile: leadCompanySnapshot,
               partner_company_profile: partnerCompanySnapshot,
             },
+            lead_company_id: pipelineResult.leadKnowledge?.companyId || DESIRE_ENERGY_COMPANY_ID,
+            lead_company_name: pipelineResult.leadKnowledge?.companyName || 'DESIRE ENERGY SOLUTIONS PRIVATE LIMITED',
             selected_partner_id: pipelineResult.perspectives.selectedPartnerId,
             selected_partner_name: pipelineResult.perspectives.selectedPartnerName,
             has_verified_partner_profile: pipelineResult.perspectives.hasVerifiedPartnerProfile,
           };
         })()
       : null,
+    lead_company_id: pipelineResult.leadKnowledge?.companyId || DESIRE_ENERGY_COMPANY_ID,
+    lead_company_name: pipelineResult.leadKnowledge?.companyName || 'DESIRE ENERGY SOLUTIONS PRIVATE LIMITED',
     company_profiles: {
       lead: pipelineResult.leadKnowledge
         ? serializeKnowledgeBundleToCompanySnapshot(pipelineResult.leadKnowledge)
@@ -1893,22 +1901,25 @@ export async function runAutomaticAssessmentForDurableJob(params: {
     }
   }
 
+  const resolvedLeadCompanyId = (params.envelope.leadCompanyId || DESIRE_ENERGY_COMPANY_ID).trim();
   const resolvedJvPartnerId =
     params.envelope.jvMode === 'with_jv' && params.envelope.jvPartnerId
       ? params.envelope.jvPartnerId
       : undefined;
-  const knowledgeAdapter = resolvedJvPartnerId
-    ? await loadReadOnlyPublicCompaniesAdapter(['comp-desire-01', resolvedJvPartnerId])
-    : defaultCompanyKnowledgeAdapter;
+  const resolvedKnowledge = await resolvePrimaryBidderKnowledgeAdapter({
+    leadCompanyId: resolvedLeadCompanyId,
+    jvPartnerId: resolvedJvPartnerId,
+  });
 
   const pipelineRes = await runVisionEligibilityPipeline(params.pdfBuffer, {
     tenderTitle: params.envelope.tenderTitle || params.envelope.filename,
     filename: params.envelope.filename,
+    leadCompanyId: resolvedKnowledge.leadCompanyId,
     precomputedTriage: triage,
     precomputedExtractionResult: extractionResult,
     pageTexts: hydratedPageTexts,
-    jvPartnerId: resolvedJvPartnerId,
-    knowledgeAdapter,
+    jvPartnerId: resolvedKnowledge.jvPartnerId,
+    knowledgeAdapter: resolvedKnowledge.adapter,
     geminiApiKey: params.geminiApiKey,
     developerApiProjectTier: params.developerApiProjectTier ?? 'UNKNOWN',
     enableLiveGeminiSemanticCheck: Boolean(params.enableLiveGeminiSemanticCheck),

@@ -40,7 +40,9 @@ export interface PublicCompanyDbRow {
   cin?: string | null;
   cin_registration?: string | null;
   pan?: string | null;
+  pan_number?: string | null;
   gst?: string | null;
+  gst_number?: string | null;
   annual_turnover?: Record<string, any> | null;
   year_wise_turnover?: Record<string, any> | null;
   average_turnover?: number | string | null;
@@ -49,6 +51,7 @@ export interface PublicCompanyDbRow {
   year_wise_net_worth?: Record<string, any> | null;
   solvency?: number | string | null;
   solvency_certificate?: Record<string, any> | null;
+  financials?: Record<string, any> | null;
   registrations?: any[] | null;
   licences?: any[] | null;
   project_register?: any[] | null;
@@ -100,8 +103,13 @@ export function mapPublicCompanyRowToKnowledgeBundle(
 
   const rowSourceDoc = row.source_file
     ? `${row.source_file}${row.source_page ? `, Page ${row.source_page}` : ''}`
-    : `public.companies (${row.id})`;
-  const fieldProv = row.field_provenance || {};
+    : typeof row.financials?.source_file === 'string' && row.financials.source_file
+      ? `${row.financials.source_file}${row.financials.source_page ? `, ${row.financials.source_page}` : ''}`
+      : `public.companies (${row.id})`;
+  const fieldProv: Record<string, { source?: string; page?: string | number; verified?: boolean }> = {
+    ...(row.financials?.field_provenance || {}),
+    ...(row.field_provenance || {}),
+  };
 
   const resolveFieldVerification = (
     fieldKey: string,
@@ -191,7 +199,7 @@ export function mapPublicCompanyRowToKnowledgeBundle(
     .filter((t) => t.isVerified && typeof t.amountCr === 'number')
     .sort((a, b) => (b.amountCr as number) - (a.amountCr as number))[0];
   const peakVal =
-    toFinitePositiveNumber(row.peak_turnover_cr) ??
+    toFinitePositiveNumber(row.peak_turnover_cr ?? row.financials?.peak_turnover_cr) ??
     (verifiedPeakEntry?.amountCr ?? null) ??
     avgVal;
   const peakVer = resolveFieldVerification(
@@ -203,7 +211,9 @@ export function mapPublicCompanyRowToKnowledgeBundle(
     recordId: `${row.id}:FIN:PEAK`,
     category: 'FINANCIAL',
     metric: 'PEAK_TURNOVER',
-    financialYear: verifiedPeakEntry?.financialYear || 'Peak FY',
+    financialYear:
+      verifiedPeakEntry?.financialYear ||
+      (typeof row.financials?.peak_turnover_year === 'string' ? row.financials.peak_turnover_year : 'Peak FY'),
     amountCr: peakVal,
     label: `${row.name} — Peak Annual Turnover`,
     sourceDocument: verifiedPeakEntry?.sourceDocument || peakVer.sourceDoc,
@@ -216,32 +226,68 @@ export function mapPublicCompanyRowToKnowledgeBundle(
     unit: 'Cr',
   };
 
-  // 4. Net Worth
+  // 4. Net Worth (supports multi-year `financials.year_wise_statements` / `year_wise_net_worth` + scalar `net_worth`)
   const nwVal = toFiniteNumber(row.net_worth);
   const nwVer = resolveFieldVerification('net_worth', nwVal !== null);
-  const netWorthRecords: FinancialKnowledgeRecord[] = [
-    {
-      recordId: `${row.id}:FIN:NETWORTH:LATEST`,
-      category: 'FINANCIAL',
-      metric: 'NET_WORTH',
-      financialYear: 'Latest Audited FY',
-      amountCr: nwVal,
-      label: `${row.name} — Net Worth`,
-      sourceDocument: nwVer.sourceDoc,
-      sourcePageOrRef: nwVer.sourceRef,
-      verificationStatus: nwVer.status,
-      isVerified: nwVer.status === 'VERIFIED',
-      validUpto: null,
-      isExpired: false,
-      relevantValue: nwVal,
-      unit: 'Cr',
-      notes: nwVer.status !== 'VERIFIED' ? `Net worth is ${nwVer.status} in public.companies.` : undefined,
-    },
-  ];
-  const latestVerifiedNetWorth = netWorthRecords.find((n) => n.isVerified) ?? null;
+  const yearlyStatements: any[] = Array.isArray(row.financials?.year_wise_statements)
+    ? row.financials.year_wise_statements
+    : [];
+  const netWorthRecords: FinancialKnowledgeRecord[] =
+    yearlyStatements.length > 0
+      ? yearlyStatements.map((stmt: any) => {
+          const fy = String(stmt?.financialYear || 'FY');
+          const stmtNw = toFiniteNumber(stmt?.netWorthCr);
+          const stmtProv = stmt?.provenance || {};
+          const stmtVer = resolveFieldVerification(
+            'net_worth',
+            stmtNw !== null,
+            stmtProv?.verificationStatus === 'VERIFIED' ? true : undefined
+          );
+          return {
+            recordId: `${row.id}:FIN:NETWORTH:${fy}`,
+            category: 'FINANCIAL',
+            metric: 'NET_WORTH',
+            financialYear: fy,
+            amountCr: stmtNw,
+            label: `${row.name} — Net Worth (${fy})`,
+            sourceDocument: String(stmtProv?.sourceFile || stmtVer.sourceDoc),
+            sourcePageOrRef: `${String(stmtProv?.sourcePage || stmtVer.sourceRef)}${stmt?.accountingStandard ? ` (${stmt.accountingStandard})` : ''}`,
+            verificationStatus: stmtVer.status,
+            isVerified: stmtVer.status === 'VERIFIED',
+            validUpto: null,
+            isExpired: false,
+            relevantValue: stmtNw,
+            unit: 'Cr',
+            notes: typeof stmtProv?.reviewNotes === 'string' ? stmtProv.reviewNotes : undefined,
+          };
+        })
+      : [
+          {
+            recordId: `${row.id}:FIN:NETWORTH:LATEST`,
+            category: 'FINANCIAL',
+            metric: 'NET_WORTH',
+            financialYear:
+              typeof row.financials?.latest_net_worth_year === 'string'
+                ? row.financials.latest_net_worth_year
+                : 'Latest Audited FY',
+            amountCr: nwVal,
+            label: `${row.name} — Net Worth`,
+            sourceDocument: nwVer.sourceDoc,
+            sourcePageOrRef: nwVer.sourceRef,
+            verificationStatus: nwVer.status,
+            isVerified: nwVer.status === 'VERIFIED',
+            validUpto: null,
+            isExpired: false,
+            relevantValue: nwVal,
+            unit: 'Cr',
+            notes: nwVer.status !== 'VERIFIED' ? `Net worth is ${nwVer.status} in public.companies.` : undefined,
+          },
+        ];
+  const latestVerifiedNetWorth =
+    [...netWorthRecords].reverse().find((n) => n.isVerified) ?? null;
 
   // 5. Solvency
-  const solObj = row.solvency_certificate || null;
+  const solObj = row.solvency_certificate || row.financials?.solvency_certificate || null;
   const solVal = toFinitePositiveNumber(solObj?.amount_cr ?? row.solvency);
   const solExpiry = evaluateValidityExpiry(
     typeof solObj?.validity === 'string' ? solObj.validity : null,
@@ -280,14 +326,20 @@ export function mapPublicCompanyRowToKnowledgeBundle(
   const similarWorks: SimilarWorkKnowledgeRecord[] = rawProjects.map((p: any, idx: number) => {
     const projId = String(p?.project_id || `${row.id}-PRJ-${idx + 1}`);
     const projName = String(p?.project_name || p?.name || `Project ${idx + 1}`);
-    const isProjVerified = p?.is_verified === true;
-    const status: KnowledgeVerificationStatus = isProjVerified ? 'VERIFIED' : 'UNVERIFIED';
+    const explicitProjStatus =
+      p?.verification_status === 'AMBIGUOUS' || p?.completionStatus === 'WORK_IN_PROGRESS_DISCREPANCY'
+        ? ('AMBIGUOUS' as KnowledgeVerificationStatus)
+        : null;
+    const isProjVerified = explicitProjStatus ? false : p?.is_verified === true;
+    const status: KnowledgeVerificationStatus =
+      explicitProjStatus ?? (isProjVerified ? 'VERIFIED' : 'UNVERIFIED');
     const contractVal = toFiniteNumber(p?.contract_value_cr ?? p?.value_cr) ?? 0;
-    const sharePct = toFinitePositiveNumber(p?.desire_share_pct ?? p?.share_pct ?? p?.entity_share_pct) ?? 100;
+    const sharePct = toFinitePositiveNumber(p?.documentedGaInfraSharePct ?? p?.desire_share_pct ?? p?.share_pct ?? p?.entity_share_pct) ?? 100;
     const shareVal =
       toFiniteNumber(p?.desire_value_cr ?? p?.entity_share_value_cr) ??
       Number(((contractVal * sharePct) / 100).toFixed(2));
     const compYear = Number(p?.completion_year) || 0;
+    const pagePrefix = typeof p?.sourcePage === 'string' && p.sourcePage ? `${p.sourcePage} — ` : '';
 
     return {
       recordId: `${row.id}:SIMILAR_WORK:${projId}`,
@@ -305,19 +357,26 @@ export function mapPublicCompanyRowToKnowledgeBundle(
       completionYear: compYear,
       actualCompletionDate: String(p?.actual_completion_date || p?.completion_date || ''),
       quantities: typeof p?.quantities === 'object' && p?.quantities !== null ? p.quantities : undefined,
-      isSubcontracted: Boolean(p?.isSubcontracted || p?.is_subcontracted),
+      isSubcontracted: Boolean(p?.isSubcontracted || p?.is_subcontracted || projId === 'GA-PRJ-06'),
       issuingAuthorityRank: typeof p?.issuingAuthorityRank === 'string' ? p.issuingAuthorityRank : undefined,
       scopeSummary: String(p?.scope_summary || projName),
       label: `${projId}: ${projName}`,
       sourceDocument: String(p?.source_file || p?.certificate_ref || rowSourceDoc),
-      sourcePageOrRef: String(p?.certificate_ref || projId),
+      sourcePageOrRef: `${pagePrefix}${String(p?.certificate_ref || projId)}`,
       verificationStatus: status,
       isVerified: isProjVerified,
       validUpto: null,
       isExpired: false,
       relevantValue: shareVal,
       unit: 'Cr',
-      notes: !isProjVerified ? `Project ${projId} is UNVERIFIED in public.companies.` : undefined,
+      notes:
+        typeof p?.reviewNotes === 'string' && p.reviewNotes
+          ? p.reviewNotes
+          : !isProjVerified
+            ? `Project ${projId} is ${status} in public.companies.`
+            : typeof p?.executionAttribution === 'string'
+              ? p.executionAttribution
+              : undefined,
     };
   });
 
@@ -403,9 +462,12 @@ export function mapPublicCompanyRowToKnowledgeBundle(
   );
 
   const cin = String(row.cin || row.cin_registration || '').trim();
-  const pan = String(row.pan || '').trim();
-  const gst = String(row.gst || '').trim();
-  const idVer = resolveFieldVerification('identifiers', Boolean(cin || pan || gst));
+  const pan = String(row.pan || row.pan_number || '').trim();
+  const gst = String(row.gst || row.gst_number || '').trim();
+  const idVer = resolveFieldVerification(
+    fieldProv['cin_registration'] ? 'cin_registration' : 'identifiers',
+    Boolean(cin || pan || gst)
+  );
 
   const bl = row.blacklisting || null;
   const blStatus: KnowledgeVerificationStatus =
@@ -519,7 +581,12 @@ export class ReadOnlyPublicCompaniesAdapter implements CompanyKnowledgeSourceAda
         evaluationDate: options?.evaluationDate,
       });
     }
-    return this.fallback.retrieveVerifiedKnowledge(cleanId, options);
+    // Fail-closed isolation (Phase GA-Infra-04): NEVER fall back to DESIRE_ENERGY_MASTER
+    // when a non-Desire primary bidder or unknown company ID is missing from public.companies.
+    if (cleanId === 'comp-vhp-04') {
+      return this.fallback.retrieveVerifiedKnowledge(cleanId, options);
+    }
+    return null;
   }
 }
 
@@ -546,8 +613,10 @@ export async function loadReadOnlyPublicCompaniesAdapter(
     }
   }
 
+  const failClosedEmptyAdapter = new ReadOnlyPublicCompaniesAdapter([], defaultCompanyKnowledgeAdapter);
+
   if (!client) {
-    return defaultCompanyKnowledgeAdapter;
+    return failClosedEmptyAdapter;
   }
 
   try {
@@ -556,10 +625,10 @@ export async function loadReadOnlyPublicCompaniesAdapter(
       .select('*')
       .in('id', uniqueIds);
     if (error || !Array.isArray(data) || data.length === 0) {
-      return defaultCompanyKnowledgeAdapter;
+      return failClosedEmptyAdapter;
     }
     return new ReadOnlyPublicCompaniesAdapter(data as PublicCompanyDbRow[], defaultCompanyKnowledgeAdapter);
   } catch {
-    return defaultCompanyKnowledgeAdapter;
+    return failClosedEmptyAdapter;
   }
 }

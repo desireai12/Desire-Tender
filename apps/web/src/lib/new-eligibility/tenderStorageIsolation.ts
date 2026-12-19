@@ -659,6 +659,7 @@ export interface DurableJobCheckpointEnvelope {
   filename: string;
   tenderTitle: string;
   projectCategory: string;
+  leadCompanyId?: string;
   jvMode: 'desire_alone' | 'with_jv';
   jvPartnerId?: string;
   status:
@@ -692,6 +693,7 @@ export class SupabaseStorageCheckpointStore implements ExtractionCheckpointStore
     filename: string;
     tenderTitle: string;
     projectCategory: string;
+    leadCompanyId?: string;
     jvMode: 'desire_alone' | 'with_jv';
     jvPartnerId?: string;
   };
@@ -706,6 +708,7 @@ export class SupabaseStorageCheckpointStore implements ExtractionCheckpointStore
       filename: string;
       tenderTitle: string;
       projectCategory: string;
+      leadCompanyId?: string;
       jvMode: 'desire_alone' | 'with_jv';
       jvPartnerId?: string;
     },
@@ -742,6 +745,7 @@ export class SupabaseStorageCheckpointStore implements ExtractionCheckpointStore
       filename: this.meta.filename,
       tenderTitle: this.meta.tenderTitle,
       projectCategory: this.meta.projectCategory,
+      ...(this.meta.leadCompanyId ? { leadCompanyId: this.meta.leadCompanyId } : {}),
       jvMode: this.meta.jvMode,
       jvPartnerId: this.meta.jvPartnerId,
       status,
