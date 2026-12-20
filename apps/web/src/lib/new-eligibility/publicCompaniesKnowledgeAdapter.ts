@@ -590,10 +590,119 @@ export class ReadOnlyPublicCompaniesAdapter implements CompanyKnowledgeSourceAda
   }
 }
 
+function sanitizeEnvSecret(val: string | undefined | null): string {
+  return String(val || '')
+    .replace(/[\r\n\t\s]/g, '')
+    .trim();
+}
+
+function resolveReadOnlySupabaseClient(
+  override?: SupabaseClient | null
+): { client: SupabaseClient | null; source: string } {
+  if (override !== undefined) {
+    return { client: override, source: override ? 'override' : 'override_null' };
+  }
+  const rawUrl = sanitizeEnvSecret(
+    process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL ?? ''
+  );
+  const rawKey = sanitizeEnvSecret(
+    process.env.SUPABASE_SERVICE_ROLE_KEY ??
+      process.env.SUPABASE_KEY ??
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ??
+      ''
+  );
+  if (!rawUrl || !rawKey) {
+    return { client: null, source: !rawUrl ? 'missing_supabase_url' : 'missing_supabase_key' };
+  }
+  return {
+    client: createClient(rawUrl, rawKey, { auth: { persistSession: false } }),
+    source: process.env.SUPABASE_SERVICE_ROLE_KEY
+      ? 'service_role_key'
+      : process.env.SUPABASE_KEY
+        ? 'supabase_key'
+        : 'anon_key',
+  };
+}
+
+async function queryPublicCompaniesViaReadOnlyPg(
+  uniqueIds?: string[]
+): Promise<{ rows: PublicCompanyDbRow[] | null; errorReason?: string }> {
+  const dbUrl = String(process.env.DATABASE_URL || '').trim();
+  if (!dbUrl) {
+    return { rows: null, errorReason: 'missing_database_url' };
+  }
+  try {
+    // Dynamic require so client bundles never pull in `pg`
+    const { Client } = require('pg');
+    const isLocal = /localhost|127\.0\.0\.1/i.test(dbUrl);
+    const pgClient = new Client({
+      connectionString: dbUrl,
+      connectionTimeoutMillis: 5000,
+      ...(isLocal ? {} : { ssl: { rejectUnauthorized: false } }),
+    });
+    await pgClient.connect();
+    try {
+      const res =
+        uniqueIds && uniqueIds.length > 0
+          ? await pgClient.query(
+              'SELECT * FROM public.companies WHERE id = ANY($1::text[]) ORDER BY id ASC',
+              [uniqueIds]
+            )
+          : await pgClient.query('SELECT * FROM public.companies ORDER BY created_at DESC');
+      return { rows: Array.isArray(res?.rows) ? (res.rows as PublicCompanyDbRow[]) : [] };
+    } finally {
+      await pgClient.end().catch(() => {});
+    }
+  } catch (err: any) {
+    return { rows: null, errorReason: String(err?.code || err?.message || 'pg_query_failed').slice(0, 120) };
+  }
+}
+
+/**
+ * Strictly read-only server-side loader that fetches ALL rows from `public.companies`
+ * for the Company Master DB listing (SELECT only; zero writes or mutations).
+ */
+export async function fetchAllPublicCompaniesReadOnly(options?: {
+  supabaseClientOverride?: SupabaseClient | null;
+}): Promise<PublicCompanyDbRow[]> {
+  const { client, source } = resolveReadOnlySupabaseClient(options?.supabaseClientOverride);
+  if (client) {
+    try {
+      const { data, error } = await client
+        .from('companies')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (!error && Array.isArray(data) && data.length > 0) {
+        return data as PublicCompanyDbRow[];
+      }
+      console.warn(
+        `[PUBLIC_COMPANIES_READONLY] fetchAll supabase query returned empty/error (source=${source}, code=${error?.code || 'none'}, rows=${Array.isArray(data) ? data.length : 0})`
+      );
+    } catch (err: any) {
+      console.warn(
+        `[PUBLIC_COMPANIES_READONLY] fetchAll supabase exception (source=${source}, reason=${String(err?.message || err).slice(0, 120)})`
+      );
+    }
+  }
+
+  // Strictly read-only PostgreSQL SELECT fallback (only when no explicit clientOverride was passed)
+  if (options?.supabaseClientOverride === undefined) {
+    const pgRes = await queryPublicCompaniesViaReadOnlyPg();
+    if (pgRes.rows && pgRes.rows.length > 0) {
+      return pgRes.rows;
+    }
+    if (pgRes.errorReason && pgRes.errorReason !== 'missing_database_url') {
+      console.warn(`[PUBLIC_COMPANIES_READONLY] fetchAll pg fallback failed (reason=${pgRes.errorReason})`);
+    }
+  }
+
+  return [];
+}
+
 /**
  * Strictly read-only server-side loader that fetches requested company IDs from
  * `public.companies` via Supabase (never writes, never exposes secrets to client).
- * Safely returns the offline fallback adapter when Supabase credentials are absent.
+ * Fails closed (`null` for missing non-Desire IDs) while logging secret-free diagnostics.
  */
 export async function loadReadOnlyPublicCompaniesAdapter(
   companyIds: string[],
@@ -604,31 +713,46 @@ export async function loadReadOnlyPublicCompaniesAdapter(
     return defaultCompanyKnowledgeAdapter;
   }
 
-  let client = options?.supabaseClientOverride ?? null;
-  if (!client) {
-    const rawUrl = (process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL ?? '').trim();
-    const rawKey = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim();
-    if (rawUrl && rawKey) {
-      client = createClient(rawUrl, rawKey, { auth: { persistSession: false } });
-    }
-  }
-
   const failClosedEmptyAdapter = new ReadOnlyPublicCompaniesAdapter([], defaultCompanyKnowledgeAdapter);
+  const { client, source } = resolveReadOnlySupabaseClient(options?.supabaseClientOverride);
 
-  if (!client) {
-    return failClosedEmptyAdapter;
-  }
-
-  try {
-    const { data, error } = await client
-      .from('companies')
-      .select('*')
-      .in('id', uniqueIds);
-    if (error || !Array.isArray(data) || data.length === 0) {
-      return failClosedEmptyAdapter;
+  if (client) {
+    try {
+      const { data, error } = await client
+        .from('companies')
+        .select('*')
+        .in('id', uniqueIds);
+      if (!error && Array.isArray(data) && data.length > 0) {
+        return new ReadOnlyPublicCompaniesAdapter(data as PublicCompanyDbRow[], defaultCompanyKnowledgeAdapter);
+      }
+      console.warn(
+        `[PUBLIC_COMPANIES_ADAPTER] Supabase SELECT failed or returned 0 rows for [${uniqueIds.join(', ')}] (source=${source}, code=${error?.code || 'none'}, rows=${Array.isArray(data) ? data.length : 0})`
+      );
+    } catch (err: any) {
+      console.warn(
+        `[PUBLIC_COMPANIES_ADAPTER] Supabase SELECT threw for [${uniqueIds.join(', ')}] (source=${source}, reason=${String(err?.message || err).slice(0, 120)})`
+      );
     }
-    return new ReadOnlyPublicCompaniesAdapter(data as PublicCompanyDbRow[], defaultCompanyKnowledgeAdapter);
-  } catch {
-    return failClosedEmptyAdapter;
+  } else {
+    console.warn(
+      `[PUBLIC_COMPANIES_ADAPTER] Supabase client unavailable for [${uniqueIds.join(', ')}] (reason=${source})`
+    );
   }
+
+  // Strictly read-only PostgreSQL SELECT fallback when Supabase REST is unavailable/errored
+  // (skipped if caller passed an explicit supabaseClientOverride, e.g. in unit tests)
+  if (options?.supabaseClientOverride === undefined) {
+    const pgRes = await queryPublicCompaniesViaReadOnlyPg(uniqueIds);
+    if (pgRes.rows && pgRes.rows.length > 0) {
+      console.info(
+        `[PUBLIC_COMPANIES_ADAPTER] Resolved ${pgRes.rows.length}/${uniqueIds.length} company row(s) via read-only PG fallback for [${uniqueIds.join(', ')}]`
+      );
+      return new ReadOnlyPublicCompaniesAdapter(pgRes.rows, defaultCompanyKnowledgeAdapter);
+    }
+    console.warn(
+      `[PUBLIC_COMPANIES_ADAPTER] Read-only PG fallback did not resolve [${uniqueIds.join(', ')}] (reason=${pgRes.errorReason || '0_rows'})`
+    );
+  }
+
+  return failClosedEmptyAdapter;
 }

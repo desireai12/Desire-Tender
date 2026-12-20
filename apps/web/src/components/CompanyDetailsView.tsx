@@ -27,6 +27,11 @@ import {
 } from 'lucide-react';
 import { API_BASE_URL } from '@/lib/api';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
+import {
+  COMPANY_MASTER_FILTER_OPTIONS,
+  filterCompanyMasterRecords,
+  formatCompanyFinancialMetric,
+} from '@/lib/new-eligibility/eligibilityUiAdapter';
 
 export interface CompanyRegistration {
   id?: string;
@@ -43,7 +48,7 @@ export interface CompanyRegistration {
 export interface CompanyRecord {
   id: string;
   name: string;
-  type: 'Desire Energy' | 'JV Partner' | 'Competitor' | 'Other';
+  type: 'Desire Energy' | 'Primary Bidder' | 'JV Partner' | 'Competitor' | 'Project Concessionaire / SPV' | 'Other';
   profile: string;
   registered_address: string;
   corporate_address: string;
@@ -52,17 +57,18 @@ export interface CompanyRecord {
     mobile?: string;
     email?: string;
     contact_person?: string;
+    authorized_signatory?: string;
   };
   cin_registration: string;
   gst_number: string;
   pan_number: string;
-  annual_turnover: Record<string, number>;
+  annual_turnover: Record<string, any>;
   average_turnover: number;
   net_worth: number;
   solvency: number;
   solvency_amount?: number;
   technical_experience: string;
-  past_projects: string[];
+  past_projects: any[];
   work_orders: any[];
   client_details: string[];
   sector_experience: string[];
@@ -71,7 +77,7 @@ export interface CompanyRecord {
   certifications: string[];
   statutory_docs: string[];
   registrations?: CompanyRegistration[];
-  uploaded_documents: string[];
+  uploaded_documents: any[];
 }
 
 export const CompanyDetailsView: React.FC = () => {
@@ -479,13 +485,7 @@ export const CompanyDetailsView: React.FC = () => {
     setRegValidity('');
   };
 
-  const filteredCompanies = companies.filter(c => {
-    const matchesSearch = c.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
-                          c.profile.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                          c.gst_number.toLowerCase().includes(searchQuery.toLowerCase());
-    const matchesType = selectedTypeFilter === 'All' || c.type === selectedTypeFilter;
-    return matchesSearch && matchesType;
-  });
+  const filteredCompanies = filterCompanyMasterRecords(companies, selectedTypeFilter, searchQuery);
 
   return (
     <div className="space-y-6">
@@ -528,7 +528,7 @@ export const CompanyDetailsView: React.FC = () => {
         </div>
 
         <div className="flex items-center space-x-2 w-full sm:w-auto overflow-x-auto">
-          {['All', 'Desire Energy', 'JV Partner', 'Competitor', 'Other'].map((type) => (
+          {COMPANY_MASTER_FILTER_OPTIONS.map((type) => (
             <button
               key={type}
               onClick={() => setSelectedTypeFilter(type)}
@@ -574,10 +574,14 @@ export const CompanyDetailsView: React.FC = () => {
                       className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold tracking-wider ${
                         comp.type === 'Desire Energy'
                           ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800'
+                          : comp.type === 'Primary Bidder'
+                          ? 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300 border border-sky-300 dark:border-sky-800'
                           : comp.type === 'JV Partner'
                           ? 'bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 border border-purple-300 dark:border-purple-800'
                           : comp.type === 'Competitor'
                           ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 border border-rose-300 dark:border-rose-800'
+                          : comp.type === 'Project Concessionaire / SPV'
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-800'
                           : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-slate-300 dark:border-slate-700'
                       }`}
                     >
@@ -596,7 +600,7 @@ export const CompanyDetailsView: React.FC = () => {
                     >
                       <Edit3 className="w-3.5 h-3.5" />
                     </button>
-                    {comp.type !== 'Desire Energy' && (
+                    {comp.type !== 'Desire Energy' && comp.type !== 'Primary Bidder' && (
                       <button
                         onClick={() => handleDeleteCompany(comp.id)}
                         className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-100 text-slate-600 hover:text-rose-800 font-bold transition-all"
@@ -616,15 +620,15 @@ export const CompanyDetailsView: React.FC = () => {
                 <div className="grid grid-cols-3 gap-2 p-3 rounded-xl bg-slate-100 border border-slate-200 border border-slate-200 text-center">
                   <div>
                     <span className="text-[10px] font-mono text-slate-700 font-medium uppercase block">Avg Turnover</span>
-                    <span className="text-xs font-bold text-teal-800">₹{comp.average_turnover || 0} Cr</span>
+                    <span className="text-xs font-bold text-teal-800">{formatCompanyFinancialMetric(comp.average_turnover)}</span>
                   </div>
                   <div>
                     <span className="text-[10px] font-mono text-slate-700 font-medium uppercase block">Net Worth</span>
-                    <span className="text-xs font-bold text-teal-800 font-bold">₹{comp.net_worth || 0} Cr</span>
+                    <span className="text-xs font-bold text-teal-800 font-bold">{formatCompanyFinancialMetric(comp.net_worth)}</span>
                   </div>
                   <div>
                     <span className="text-[10px] font-mono text-slate-700 font-medium uppercase block">Solvency</span>
-                    <span className="text-xs font-bold text-amber-900 font-bold">₹{comp.solvency || 0} Cr</span>
+                    <span className="text-xs font-bold text-amber-900 font-bold">{formatCompanyFinancialMetric(comp.solvency)}</span>
                   </div>
                 </div>
 
@@ -705,7 +709,7 @@ export const CompanyDetailsView: React.FC = () => {
                   <div className="bg-slate-100 border border-slate-200 p-3.5 rounded-xl border border-slate-200 space-y-2">
                     <div className="flex items-center space-x-2">
                       <Users className="w-4 h-4 text-teal-800 font-semibold shrink-0" />
-                      <span>Contact: {selectedCompany.contact_details?.contact_person || 'N/A'}</span>
+                      <span>Contact: {selectedCompany.contact_details?.contact_person || selectedCompany.contact_details?.authorized_signatory || 'N/A'}</span>
                     </div>
                     <div className="flex items-center space-x-2">
                       <Phone className="w-4 h-4 text-teal-800 font-semibold shrink-0" />
@@ -725,15 +729,15 @@ export const CompanyDetailsView: React.FC = () => {
                   <div className="bg-slate-100 border border-slate-200 p-3.5 rounded-xl border border-slate-200 space-y-2 font-mono">
                     <div className="flex justify-between border-b border-slate-200 pb-1">
                       <span className="text-slate-700 font-medium">3-Year Average Turnover:</span>
-                      <span className="font-bold text-teal-800">₹{selectedCompany.average_turnover} Cr</span>
+                      <span className="font-bold text-teal-800">{formatCompanyFinancialMetric(selectedCompany.average_turnover)}</span>
                     </div>
                     <div className="flex justify-between border-b border-slate-200 pb-1">
                       <span className="text-slate-700 font-medium">Audited Net Worth:</span>
-                      <span className="font-bold text-teal-800 font-bold">₹{selectedCompany.net_worth} Cr</span>
+                      <span className="font-bold text-teal-800 font-bold">{formatCompanyFinancialMetric(selectedCompany.net_worth)}</span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-700 font-medium">Bank Solvency Limit:</span>
-                      <span className="font-bold text-amber-900 font-bold">₹{selectedCompany.solvency} Cr</span>
+                      <span className="font-bold text-amber-900 font-bold">{formatCompanyFinancialMetric(selectedCompany.solvency)}</span>
                     </div>
                   </div>
                 </div>
@@ -841,8 +845,10 @@ export const CompanyDetailsView: React.FC = () => {
                   className="w-full bg-slate-100 border border-slate-200 border border-slate-200 rounded-xl px-3 py-2 text-slate-900 focus:outline-none focus:border-cyan-500"
                 >
                   <option value="Desire Energy">Desire Energy</option>
+                  <option value="Primary Bidder">Primary Bidder</option>
                   <option value="JV Partner">JV Partner</option>
                   <option value="Competitor">Competitor</option>
+                  <option value="Project Concessionaire / SPV">Project Concessionaire / SPV</option>
                   <option value="Other">Other</option>
                 </select>
               </div>

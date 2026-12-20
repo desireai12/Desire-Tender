@@ -27,6 +27,51 @@ export interface JvSubmissionValidationResult {
   error: string | null;
 }
 
+export const COMPANY_MASTER_FILTER_OPTIONS = [
+  'All',
+  'Primary Bidder',
+  'Desire Energy',
+  'JV Partner',
+  'Competitor',
+  'Other',
+] as const;
+
+export function formatCompanyFinancialMetric(val: number | null | undefined): string {
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return `₹${val} Cr`;
+  }
+  return 'Unavailable';
+}
+
+export function filterCompanyMasterRecords<T extends {
+  id: string;
+  name?: string | null;
+  type?: string | null;
+  profile?: string | null;
+  gst_number?: string | null;
+  cin_registration?: string | null;
+}>(
+  companies: T[],
+  selectedTypeFilter: string,
+  searchQuery: string
+): T[] {
+  const q = (searchQuery || '').trim().toLowerCase();
+  return companies.filter((c) => {
+    const matchesSearch =
+      !q ||
+      String(c.name || '').toLowerCase().includes(q) ||
+      String(c.profile || '').toLowerCase().includes(q) ||
+      String(c.gst_number || '').toLowerCase().includes(q) ||
+      String(c.cin_registration || '').toLowerCase().includes(q);
+    if (!matchesSearch) return false;
+    if (selectedTypeFilter === 'All') return true;
+    if (selectedTypeFilter === 'Other') {
+      return c.type === 'Other' || c.type === 'Project Concessionaire / SPV';
+    }
+    return c.type === selectedTypeFilter;
+  });
+}
+
 export interface UiPrimaryBidderPartnerOption {
   partnerId: string;
   partnerName: string;

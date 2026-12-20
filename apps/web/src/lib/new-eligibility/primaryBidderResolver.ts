@@ -218,8 +218,17 @@ export function validatePrimaryBidderAndPartner(params: {
 
 function getReadOnlySupabaseClient(override?: SupabaseClient | null): SupabaseClient | null {
   if (override !== undefined) return override;
-  const rawUrl = (process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL ?? '').trim();
-  const rawKey = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim();
+  const rawUrl = String(process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL ?? '')
+    .replace(/[\r\n\t\s]/g, '')
+    .trim();
+  const rawKey = String(
+    process.env.SUPABASE_SERVICE_ROLE_KEY ??
+      process.env.SUPABASE_KEY ??
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ??
+      ''
+  )
+    .replace(/[\r\n\t\s]/g, '')
+    .trim();
   if (!rawUrl || !rawKey) return null;
   return createClient(rawUrl, rawKey, { auth: { persistSession: false } });
 }

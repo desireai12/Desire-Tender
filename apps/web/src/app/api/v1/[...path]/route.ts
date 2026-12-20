@@ -50,6 +50,7 @@ import {
   validateLegacyPathPrimaryBidder,
   validatePrimaryBidderAndPartner,
 } from '@/lib/new-eligibility/primaryBidderResolver';
+import { fetchAllPublicCompaniesReadOnly } from '@/lib/new-eligibility/publicCompaniesKnowledgeAdapter';
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
@@ -1151,7 +1152,7 @@ async function getCompaniesFromDatabase(): Promise<any[]> {
     return cachedCompanies;
   }
 
-  // 1. Try Supabase
+  // 1. Try shared Supabase client (active in Production / staging)
   if (supabase) {
     try {
       const { data, error } = await supabase.from('companies').select('*').order('created_at', { ascending: false });
@@ -1165,23 +1166,16 @@ async function getCompaniesFromDatabase(): Promise<any[]> {
     }
   }
 
-  // 2. Try PostgreSQL direct connection only when explicitly configured and permitted by Preview/Production DB guard
-  const dbUrl = (process.env.DATABASE_URL || '').trim();
-  const pgIsolation = getPreviewDatabaseIsolationBlock({ customUrl: dbUrl });
-  if (dbUrl && !pgIsolation.blocked) {
-    try {
-      const { Pool } = require('pg');
-      const pool = new Pool({ connectionString: dbUrl, connectionTimeoutMillis: 5000 });
-      const res = await pool.query('SELECT * FROM public.companies ORDER BY created_at DESC');
-      await pool.end();
-      if (res && res.rows && res.rows.length > 0) {
-        cachedCompanies = normalizeCompaniesFromDB(res.rows);
-        lastCompanyFetch = now;
-        return cachedCompanies;
-      }
-    } catch (pgErr) {
-      console.warn('[COMPANIES_DB] Direct Postgres fetch warning:', pgErr);
+  // 2. Strictly read-only public.companies SELECT fallback (works in Preview without enabling writes)
+  try {
+    const readOnlyRows = await fetchAllPublicCompaniesReadOnly();
+    if (readOnlyRows && readOnlyRows.length > 0) {
+      cachedCompanies = normalizeCompaniesFromDB(readOnlyRows);
+      lastCompanyFetch = now;
+      return cachedCompanies;
     }
+  } catch (roErr) {
+    console.warn('[COMPANIES_DB] Read-only companies fetch warning:', roErr);
   }
 
   return cachedCompanies;
@@ -1204,14 +1198,20 @@ function normalizeCompaniesFromDB(rows: any[]): any[] {
       }
     }
 
+    const parseNullableNum = (v: any): number | null => {
+      if (v === null || v === undefined || v === '') return null;
+      const n = typeof v === 'number' ? v : parseFloat(String(v));
+      return Number.isFinite(n) ? n : null;
+    };
+
     return {
       ...r,
-      cin: r.cin || r.cin_registration,
+      cin: r.cin || r.cin_registration || null,
       year_wise_turnover: yearWiseTurnover,
       annual_turnover: annualTurnover,
-      average_turnover: r.average_turnover ? parseFloat(r.average_turnover) : 0,
-      net_worth: r.net_worth ? parseFloat(r.net_worth) : 0,
-      solvency: r.solvency ? parseFloat(r.solvency) : 0,
+      average_turnover: parseNullableNum(r.average_turnover),
+      net_worth: parseNullableNum(r.net_worth),
+      solvency: parseNullableNum(r.solvency),
       registrations: Array.isArray(r.registrations) ? r.registrations : [],
       licences: Array.isArray(r.licences) ? r.licences : [],
       project_register: Array.isArray(r.project_register) ? r.project_register : (Array.isArray(r.past_projects) ? r.past_projects : [])
