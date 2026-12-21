@@ -78,7 +78,56 @@ const REFINABLE_COARSE_KEYS = new Set([
   'eligibility',
   'qualification',
   'contract_term',
+  'financial',
+  'financial_requirement',
+  'financial_criteria',
+  'other_financial',
+  'technical',
+  'technical_requirement',
+  'procedural',
 ]);
+
+const SEMANTIC_KEY_CANONICAL_MAP: Record<string, string> = {
+  tender_fee: 'tender_fee',
+  document_fee: 'tender_fee',
+  bid_document_fee: 'tender_fee',
+  processing_fee: 'tender_fee',
+  emd: 'earnest_money_deposit',
+  earnest_money_deposit: 'earnest_money_deposit',
+  bid_security: 'earnest_money_deposit',
+  proposal_security: 'earnest_money_deposit',
+  performance_guarantee: 'performance_guarantee',
+  performance_security: 'performance_guarantee',
+  security_deposit: 'performance_guarantee',
+  pbg: 'performance_guarantee',
+  estimated_cost: 'estimated_cost',
+  estimated_contract_value: 'estimated_cost',
+  tender_value: 'estimated_cost',
+  annual_turnover: 'annual_turnover',
+  average_annual_turnover: 'annual_turnover',
+  turnover: 'annual_turnover',
+  net_worth: 'net_worth',
+  net_cash_accrual: 'net_cash_accrual',
+  cash_accrual: 'net_cash_accrual',
+  net_working_capital: 'net_working_capital',
+  working_capital: 'net_working_capital',
+  solvency_certificate: 'solvency_certificate',
+  solvency: 'solvency_certificate',
+  bid_capacity: 'bid_capacity',
+  available_bid_capacity: 'bid_capacity',
+  bid_validity: 'bid_validity',
+  tender_validity: 'bid_validity',
+  physical_submission_timeline: 'physical_submission_timeline',
+  contractor_registration: 'contractor_registration',
+  contractor_registration_aa: 'contractor_registration',
+  power_of_attorney: 'power_of_attorney',
+  e_procurement_portal: 'e_procurement_portal',
+  digital_signature: 'digital_signature',
+  defect_liability_period: 'defect_liability_period',
+  contract_completion_period: 'contract_completion_period',
+  completion_period: 'contract_completion_period',
+  om_experience: 'om_experience',
+};
 
 const OM_LIKE_KEYS = new Set([
   'om_experience',
@@ -162,9 +211,47 @@ export function refineMisclassifiedParameterKey(
     return 'defect_liability_period';
   }
 
-  // 2. Contractor Registration vs E-Procurement Portal / Digital Signature
+  const mentionsTenderFee =
+    /\b(?:tender\s+fee|bid\s+document\s+fee|document\s+fee|cost\s+of\s+tender(?:\s+document)?|bid\s+processing\s+fee)\b/i.test(
+      fullText
+    );
+  const mentionsEmd =
+    /\b(?:earnest\s+money(?:\s+deposit)?|bid\s+security|proposal\s+security|\bemd\b)\b/i.test(fullText);
+  const mentionsPerformanceGuarantee =
+    /\b(?:performance\s+(?:security|guarantee|bond)|security\s+deposit|\bpbg\b)\b/i.test(fullText);
+  const mentionsEstimatedCost =
+    /\b(?:estimated\s+(?:cost|contract\s+value|project\s+cost)|probable\s+amount\s+of\s+contract|\bpac\b|put\s+to\s+tender)\b/i.test(
+      fullText
+    );
+  const mentionsAnnualTurnover =
+    /\b(?:average\s+annual\s+(?:financial\s+)?turnover|annual\s+(?:financial\s+)?turnover|gross\s+(?:annual\s+)?receipts|revenue\s+from\s+operations)\b/i.test(
+      fullText
+    );
+  const mentionsNetWorth = /\b(?:net\s*worth|shareholders?'?\s+funds)\b/i.test(fullText);
+  const mentionsNetCashAccrual = /\b(?:net\s+cash\s+accruals?|cash\s+accruals?)\b/i.test(fullText);
+  const mentionsNetWorkingCapital = /\b(?:net\s+working\s+capital|working\s+capital)\b/i.test(fullText);
+  const mentionsSolvency =
+    /\b(?:solvency(?:\s+certificate)?|bank(?:er)?'?s\s+solvency|financial\s+soundness)\b/i.test(fullText);
+  const mentionsBidCapacity =
+    /\b(?:bid\s+capacity|assessed\s+available\s+bid\s+capacity|available\s+bid\s+capacity)\b/i.test(fullText);
+  const mentionsBidValidity =
+    /\b(?:bid\s+validity|tender\s+validity|offer\s+shall\s+(?:be|remain)\s+valid|bids?\s+shall\s+remain\s+valid)\b/i.test(
+      fullText
+    );
+  const mentionsPhysicalSubmissionTimeline =
+    /\b(?:rpad|speed\s+post|hand\s+delivery|physical\s+submission)\b/i.test(fullText) &&
+    /\b(?:within\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+days?|last\s+date\s+of\s+bidding|bid\s+closing|office\s+hours)\b/i.test(
+      fullText
+    );
+
+  // 2. Contractor Registration vs non-registration concepts (when text does NOT mention contractor registration/class)
   if (existing === 'contractor_registration' || existing === 'contractor_registration_aa') {
     if (!mentionsContractorClassReg) {
+      if (mentionsPhysicalSubmissionTimeline) return 'physical_submission_timeline';
+      if (mentionsTenderFee && !mentionsEmd) return 'tender_fee';
+      if (mentionsEmd && !mentionsTenderFee) return 'earnest_money_deposit';
+      if (mentionsPerformanceGuarantee && !mentionsEmd && !mentionsTenderFee) return 'performance_guarantee';
+      if (mentionsPowerOfAttorney) return 'power_of_attorney';
       if (mentionsEProcurementPortal) return 'e_procurement_portal';
       if (mentionsDigitalSignature) return 'digital_signature';
     }
@@ -180,8 +267,41 @@ export function refineMisclassifiedParameterKey(
     return existing;
   }
 
-  // 4. Coarse/empty keys for POA, Contractor Registration, Portal, and Digital Signature
+  // 4. General-purpose semantic disambiguation (GA-Infra-10):
+  //    When an existing key is a coarse bucket OR semantically contradicted by the actual clause text,
+  //    remap ONLY if EXACTLY ONE canonical semantic concept matches unambiguously.
+  //    If 0 or >= 2 concepts match (uncertain/mixed clause), preserve `existing` for human review!
+  const semanticMatches: string[] = [];
+  if (mentionsPhysicalSubmissionTimeline) semanticMatches.push('physical_submission_timeline');
+  else {
+    if (mentionsTenderFee) semanticMatches.push('tender_fee');
+    if (mentionsEmd) semanticMatches.push('earnest_money_deposit');
+  }
+  if (mentionsPerformanceGuarantee) semanticMatches.push('performance_guarantee');
+  if (mentionsEstimatedCost) semanticMatches.push('estimated_cost');
+  if (mentionsAnnualTurnover) semanticMatches.push('annual_turnover');
+  if (mentionsNetWorth) semanticMatches.push('net_worth');
+  if (mentionsNetCashAccrual) semanticMatches.push('net_cash_accrual');
+  if (mentionsNetWorkingCapital) semanticMatches.push('net_working_capital');
+  if (mentionsSolvency) semanticMatches.push('solvency_certificate');
+  if (mentionsBidCapacity) semanticMatches.push('bid_capacity');
+  if (mentionsBidValidity) semanticMatches.push('bid_validity');
+  if (mentionsPowerOfAttorney) semanticMatches.push('power_of_attorney');
+  if (mentionsContractorClassReg) semanticMatches.push('contractor_registration');
+  if (mentionsEProcurementPortal) semanticMatches.push('e_procurement_portal');
+  if (mentionsDigitalSignature) semanticMatches.push('digital_signature');
+
+  const canonicalExisting = SEMANTIC_KEY_CANONICAL_MAP[existing] || null;
+  if (canonicalExisting && !semanticMatches.includes(canonicalExisting)) {
+    // Existing semantic key is NOT supported by the clause text; remap ONLY if unambiguous (exactly 1 match)
+    if (semanticMatches.length === 1) {
+      return semanticMatches[0];
+    }
+  }
+
+  // 5. Coarse/empty keys
   if (REFINABLE_COARSE_KEYS.has(existing)) {
+    if (semanticMatches.length === 1) return semanticMatches[0];
     if (mentionsPowerOfAttorney) return 'power_of_attorney';
     if (mentionsContractorClassReg) return 'contractor_registration';
     if (mentionsEProcurementPortal) return 'e_procurement_portal';

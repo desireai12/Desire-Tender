@@ -151,13 +151,12 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
             }
             aria-valuemin={0}
             aria-valuemax={100}
-            className={`h-full transition-all duration-300 ${
-              isFailed
+            className={`h-full transition-all duration-300 ${isFailed
                 ? 'bg-rose-600'
                 : isPaused || isIncomplete
                   ? 'bg-amber-500'
                   : 'bg-emerald-600'
-            }`}
+              }`}
             style={{
               width: `${Math.min(
                 100,
@@ -194,35 +193,89 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
         )}
       </div>
 
-      {/* Explicit Paused / Failed / Incomplete Notice */}
-      {(isFailed || isPaused || isIncomplete) && (
+      {/* Three-Dimension Coverage Breakdown (Phase GA-Infra-09) */}
+      {progress.coverageDimensions && (
         <div
-          className={`p-3 rounded-xl border text-xs flex items-start gap-2.5 ${
-            isFailed
-              ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200'
-              : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200'
-          }`}
+          data-testid="coverage-dimensions-summary"
+          className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] font-mono"
         >
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <div>
-            <strong className="uppercase font-mono">
-              {isFailed ? 'Processing Failed' : isPaused ? 'Processing Paused' : 'Incomplete Coverage'}
-            </strong>
-            <p className="mt-0.5">
-              {progress.errorMessage ||
-                'Document extraction or verification did not cover 100% of tender pages. Overall progress is held below 100% and definitive eligibility cannot be confirmed.'}
-            </p>
+          <div className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#111c33]/70">
+            <span className="text-[10px] uppercase font-bold text-slate-500 block">
+              Document Reading Coverage
+            </span>
+            <span className="font-bold text-slate-900 dark:text-white">
+              {progress.coverageDimensions.documentReading.percent}% ({progress.coverageDimensions.documentReading.pagesProcessed}/{progress.coverageDimensions.documentReading.totalPages} pages)
+            </span>
+          </div>
+          <div className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#111c33]/70">
+            <span className="text-[10px] uppercase font-bold text-slate-500 block">
+              Qualification Extraction
+            </span>
+            <span className="font-bold text-slate-900 dark:text-white">
+              {typeof progress.coverageDimensions.qualificationExtraction.percent === 'number'
+                ? `${progress.coverageDimensions.qualificationExtraction.percent}% (${progress.coverageDimensions.qualificationExtraction.resolvedUnits ?? 0}/${progress.coverageDimensions.qualificationExtraction.totalUnits ?? 0})`
+                : progress.coverageDimensions.qualificationExtraction.isComplete
+                  ? 'Complete'
+                  : 'Incomplete'}
+              {progress.coverageDimensions.qualificationExtraction.unresolvedConflictsCount > 0
+                ? ` • ${progress.coverageDimensions.qualificationExtraction.unresolvedConflictsCount} conflict`
+                : ''}
+            </span>
+          </div>
+          <div className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#111c33]/70">
+            <span className="text-[10px] uppercase font-bold text-slate-500 block">
+              Evidence Verification
+            </span>
+            <span className="font-bold text-slate-900 dark:text-white">
+              {progress.coverageDimensions.evidenceVerification.percentEvaluated}% ({progress.coverageDimensions.evidenceVerification.evaluatedCount}/{progress.coverageDimensions.evidenceVerification.totalQualificationCriteria} • {progress.coverageDimensions.evidenceVerification.cannotCheckCount} CANNOT CHECK)
+            </span>
           </div>
         </div>
       )}
+
+      {/* Explicit Paused / Failed / Incomplete Notice */}
+      {(isFailed || isPaused || isIncomplete) && (() => {
+        const isConflictReviewOnly =
+          isIncomplete &&
+          progress.pagesPending === 0 &&
+          progress.failedBatches === 0 &&
+          (progress.unresolvedConflictsCount ?? 0) > 0 &&
+          progress.coverageDimensions?.qualificationExtraction?.isComplete !== false;
+        return (
+          <div
+            className={`p-3 rounded-xl border text-xs flex items-start gap-2.5 ${isFailed
+                ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200'
+                : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200'
+              }`}
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <strong className="uppercase font-mono">
+                {isFailed
+                  ? 'Processing Failed'
+                  : isPaused
+                    ? 'Processing Paused'
+                    : isConflictReviewOnly
+                      ? 'Unresolved Tender Conflict — Review Required'
+                      : 'Incomplete Coverage'}
+              </strong>
+              <p className="mt-0.5">
+                {progress.errorMessage ||
+                  (isConflictReviewOnly
+                    ? 'All tender pages were read and classified, but one or more conflicting tender clauses require human review before a definitive eligibility verdict can be confirmed.'
+                    : 'Document extraction or verification did not cover 100% of tender pages. Overall progress is held below 100% and definitive eligibility cannot be confirmed.')}
+              </p>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 9-Stage Pipeline Checklist */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
         {progress.stages.map((st) => (
           <div
             key={st.key}
-            className={`px-3 py-2 rounded-xl border text-[11px] flex items-start gap-2 ${
-              st.status === 'COMPLETED'
+            className={`px-3 py-2 rounded-xl border text-[11px] flex items-start gap-2 ${st.status === 'COMPLETED'
                 ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/60 text-emerald-950 dark:text-emerald-200'
                 : st.status === 'RUNNING'
                   ? 'bg-sky-50/70 dark:bg-sky-950/30 border-sky-300 dark:border-sky-800 text-sky-950 dark:text-sky-200'
@@ -231,7 +284,7 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
                     : st.status === 'PAUSED'
                       ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200'
                       : 'bg-slate-50/60 dark:bg-[#111c33]/60 border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400'
-            }`}
+              }`}
           >
             <div className="mt-0.5">{renderStageIcon(st.status)}</div>
             <div className="min-w-0">

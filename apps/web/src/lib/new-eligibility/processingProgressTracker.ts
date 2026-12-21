@@ -38,6 +38,41 @@ export interface ProcessingStageState {
   completedAt: string | null;
 }
 
+/**
+ * Explicit separation of the three coverage dimensions (Phase GA-Infra-09):
+ *  - Document Reading Coverage: pages processed & classified vs total pages
+ *  - Qualification Extraction Coverage: qualification sections/tables extracted & classified
+ *  - Eligibility Evidence Verification Coverage: qualification criteria evaluated vs CANNOT CHECK
+ */
+export interface CoverageDimensionsSnapshot {
+  documentReading: {
+    pagesProcessed: number;
+    totalPages: number;
+    pagesPending?: number;
+    pagesFailedOrUnreadable?: number;
+    percent: number;
+    isComplete: boolean;
+  };
+  qualificationExtraction: {
+    resolvedUnits?: number;
+    totalUnits?: number;
+    percent?: number;
+    isComplete: boolean;
+    extractedClausesCount: number;
+    unreliableQualificationTablesCount: number;
+    excludedBidderProformaCount: number;
+    unresolvedConflictsCount: number;
+  };
+  evidenceVerification: {
+    totalQualificationCriteria: number;
+    evaluatedCount: number;
+    passCount: number;
+    failCount: number;
+    cannotCheckCount: number;
+    percentEvaluated: number;
+  };
+}
+
 export interface TenderProcessingProgressSnapshot {
   filename: string;
   overallStatus: OverallProcessingStatus;
@@ -69,6 +104,8 @@ export interface TenderProcessingProgressSnapshot {
   currentPageRange: string | null;
   statusMessage: string;
   errorMessage: string | null;
+  unresolvedConflictsCount?: number;
+  coverageDimensions?: CoverageDimensionsSnapshot;
   stages: ProcessingStageState[];
   updatedAt: string;
 }
@@ -123,6 +160,8 @@ export class ProcessingProgressTracker {
   private currentStage: ProcessingStageKey = 'PDF_UPLOADED';
   private statusMessage = 'PDF received by Check Eligibility pipeline.';
   private errorMessage: string | null = null;
+  private unresolvedConflictsCount = 0;
+  private coverageDimensions?: CoverageDimensionsSnapshot;
   private readonly stages: Map<ProcessingStageKey, ProcessingStageState> = new Map();
   private readonly listeners: ProcessingProgressListener[] = [];
 
@@ -381,7 +420,13 @@ export class ProcessingProgressTracker {
     extractionComplete: boolean;
     verificationComplete: boolean;
     reason?: string;
+    unresolvedConflictsCount?: number;
+    coverageDimensions?: CoverageDimensionsSnapshot;
   }): TenderProcessingProgressSnapshot {
+    this.unresolvedConflictsCount = Math.max(0, Math.trunc(options.unresolvedConflictsCount ?? 0));
+    if (options.coverageDimensions) {
+      this.coverageDimensions = options.coverageDimensions;
+    }
     const pagesPending = Math.max(0, this.totalPages - this.completedPages.size);
     const hasIncompleteWork =
       this.totalPages <= 0 ||
@@ -396,18 +441,31 @@ export class ProcessingProgressTracker {
 
     if (hasIncompleteWork) {
       this.overallStatus = 'INCOMPLETE';
+      const isConflictOnlyBlock =
+        this.totalPages > 0 &&
+        pagesPending === 0 &&
+        this.failedBatchIndices.size === 0 &&
+        options.extractionComplete &&
+        !options.verificationComplete &&
+        this.unresolvedConflictsCount > 0;
       const st = this.stages.get('FINAL_REPORT_GENERATION');
       if (st) {
         st.status = 'COMPLETED';
         st.completedAt = new Date().toISOString();
-        st.detail =
-          options.reason ||
-          `Report generated with incomplete extraction (${this.completedPages.size}/${this.totalPages} pages processed, ${pagesPending} pending).`;
+        st.detail = isConflictOnlyBlock
+          ? options.reason ||
+            `All ${this.completedPages.size}/${this.totalPages} pages read; ${this.unresolvedConflictsCount} unresolved tender conflict(s) require human review.`
+          : options.reason ||
+            `Report generated with incomplete extraction (${this.completedPages.size}/${this.totalPages} pages processed, ${pagesPending} pending).`;
       }
       this.currentStage = 'FINAL_REPORT_GENERATION';
-      this.statusMessage =
-        options.reason ||
-        `Processing finished with incomplete coverage (${this.completedPages.size}/${this.totalPages} pages processed).`;
+      this.statusMessage = isConflictOnlyBlock
+        ? `Document reading complete (${this.completedPages.size}/${this.totalPages} pages); ${this.unresolvedConflictsCount} unresolved tender conflict(s) require human review.`
+        : options.reason ||
+          `Processing finished with incomplete coverage (${this.completedPages.size}/${this.totalPages} pages processed).`;
+      if (isConflictOnlyBlock) {
+        this.errorMessage = options.reason || this.statusMessage;
+      }
       return this.emit();
     }
 
@@ -497,6 +555,8 @@ export class ProcessingProgressTracker {
       currentPageRange: this.currentPageRange,
       statusMessage: this.statusMessage,
       errorMessage: this.errorMessage,
+      ...(this.unresolvedConflictsCount > 0 ? { unresolvedConflictsCount: this.unresolvedConflictsCount } : {}),
+      ...(this.coverageDimensions ? { coverageDimensions: this.coverageDimensions } : {}),
       stages: PROCESSING_STAGE_DEFINITIONS.map((def) => ({ ...this.stages.get(def.key)! })),
       updatedAt: new Date().toISOString(),
     };

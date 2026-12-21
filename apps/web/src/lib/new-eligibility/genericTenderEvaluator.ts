@@ -3374,7 +3374,10 @@ export function evaluateGenericTender(
   };
 
   const completenessGatePassed =
-    (spec.completenessReport ? spec.completenessReport.canProduceDefinitiveVerdict : true) &&
+    (spec.completenessReport
+      ? (spec.completenessReport.qualificationExtractionComplete ??
+          spec.completenessReport.canProduceDefinitiveVerdict)
+      : true) &&
     financialItems.length > 0 &&
     technicalItems.length > 0;
 
@@ -3634,7 +3637,10 @@ function buildMissingPartnerStandaloneReport(
   const allItems = [...financialItems, ...technicalItems, ...otherItems];
 
   const completenessGatePassed =
-    (spec.completenessReport ? spec.completenessReport.canProduceDefinitiveVerdict : true) &&
+    (spec.completenessReport
+      ? (spec.completenessReport.qualificationExtractionComplete ??
+          spec.completenessReport.canProduceDefinitiveVerdict)
+      : true) &&
     financialItems.length > 0 &&
     technicalItems.length > 0;
   const conflictGatePassed = !spec.conflictReport || !spec.conflictReport.hasUnresolvedConflicts;

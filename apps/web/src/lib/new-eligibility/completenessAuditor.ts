@@ -89,8 +89,29 @@ export interface CompletenessAuditOptions {
   checkpointCoverage?: CheckpointCoverageReport;
 }
 
+export interface QualificationExtractionMetrics {
+  /** Numerator: reviewed qualification anchors + reliable qualification tables + resolved mandatory categories. */
+  resolvedUnits: number;
+  /** Denominator: total qualification anchors + total qualification tables + mandatory categories + unresolved pages (missing/failed/unreadable). */
+  totalUnits: number;
+  /** Percentage of relevant qualification content extracted & classified (clamped <= 99 if qualificationExtractionComplete is false). */
+  percent: number;
+  qualAnchorsReviewed: number;
+  qualAnchorsTotal: number;
+  qualTablesReliable: number;
+  qualTablesTotal: number;
+  excludedBidderProformaCount: number;
+  unresolvedPagesCount: number;
+}
+
 export interface CompletenessAuditReport {
   isComplete: boolean;
+  /** Dimension A (GA-Infra-09/10): true iff all 1..N PDF pages reached terminal disposition with 0 missing/unreadable/failed pages or batches. */
+  documentReadingComplete: boolean;
+  /** Dimension B (GA-Infra-09/10): true iff document reading + qualification sections/tables are complete (independent of cross-page conflicts & company evidence). */
+  qualificationExtractionComplete: boolean;
+  /** Explicit Dimension B numerator/denominator metrics (GA-Infra-10). */
+  qualificationExtractionMetrics?: QualificationExtractionMetrics;
   canProduceDefinitiveVerdict: boolean;
   verdictOverrideReason?: string;
   canonicalVerdictOverride?: 'INCOMPLETE EXTRACTION' | 'CANNOT DETERMINE';
@@ -464,6 +485,7 @@ export function auditExtractionCompleteness(
   //  are classified as BIDDER_PROFORMA_FORM and do NOT independently trigger INCOMPLETE EXTRACTION.)
   const unreliableQualificationTables: UnreliableTableAuditSummary[] = [];
   const bidderProformaForms: BidderProformaFormAuditSummary[] = [];
+  let qualTablesTotalCount = 0;
   for (const tbl of options?.tables || []) {
     const tableRole = classifyExtractedTableRole(tbl);
     if (tableRole.role === 'BIDDER_PROFORMA_FORM') {
@@ -487,6 +509,9 @@ export function auditExtractionCompleteness(
     const overlapsQualAnchor = qualAnchors.some(
       a => a.pageNumber >= tbl.startPage && a.pageNumber <= tbl.endPage
     );
+    if (isQualCat || overlapsQualAnchor) {
+      qualTablesTotalCount++;
+    }
     if ((isQualCat || overlapsQualAnchor) && qc.reliabilityStatus === 'UNRELIABLE') {
       unreliableQualificationTables.push({
         tableIdentifier: tbl.tableIdentifier,
@@ -564,7 +589,7 @@ export function auditExtractionCompleteness(
     qualAnchors.some(a => Math.abs(a.pageNumber - p.pageNumber) <= 3)
   );
 
-  const canProduceDefinitiveVerdict =
+  const qualificationExtractionComplete =
     hasFinancialOrTechnicalReviewed &&
     finResolved &&
     techResolved &&
@@ -572,11 +597,13 @@ export function auditExtractionCompleteness(
     missingOrUnresolvedCategories.length === 0 &&
     unreviewedAnchors.length === 0 &&
     unreliableQualificationTables.length === 0 &&
-    unresolvedConflicts.length === 0 &&
     missingPages.length === 0 &&
     missingOrFailedBatches.length === 0 &&
     failedPageNumbers.length === 0 &&
     !hasUnreadableInCriticalSection;
+
+  const canProduceDefinitiveVerdict =
+    qualificationExtractionComplete && unresolvedConflicts.length === 0;
 
   let verdictOverrideReason: string | undefined;
   let canonicalVerdictOverride: CompletenessAuditReport['canonicalVerdictOverride'];
@@ -640,8 +667,36 @@ export function auditExtractionCompleteness(
     }
   }
 
+  const qualAnchorsTotal = qualAnchors.length;
+  const qualAnchorsReviewed = Math.max(0, qualAnchorsTotal - unreviewedAnchors.length);
+  const qualTablesReliable = Math.max(0, qualTablesTotalCount - unreliableQualificationTables.length);
+  const mandatoryCategoriesTotal = 2; // Financial + Technical
+  const mandatoryCategoriesResolved = (finResolved ? 1 : 0) + (techResolved ? 1 : 0);
+  const unresolvedPagesCount =
+    missingPages.length + failedPageNumbers.length + unreadablePageNumbers.length;
+  const resolvedUnits = qualAnchorsReviewed + qualTablesReliable + mandatoryCategoriesResolved;
+  const totalUnits =
+    qualAnchorsTotal + qualTablesTotalCount + mandatoryCategoriesTotal + unresolvedPagesCount;
+  const rawQualPercent = totalUnits > 0 ? Math.round((resolvedUnits / totalUnits) * 100) : 0;
+  const qualificationExtractionMetrics: QualificationExtractionMetrics = {
+    resolvedUnits,
+    totalUnits,
+    percent: qualificationExtractionComplete
+      ? Math.min(100, rawQualPercent)
+      : Math.min(99, rawQualPercent),
+    qualAnchorsReviewed,
+    qualAnchorsTotal,
+    qualTablesReliable,
+    qualTablesTotal: qualTablesTotalCount,
+    excludedBidderProformaCount: bidderProformaForms.length,
+    unresolvedPagesCount,
+  };
+
   return {
     isComplete: canProduceDefinitiveVerdict,
+    documentReadingComplete: isDiscoveryComplete,
+    qualificationExtractionComplete,
+    qualificationExtractionMetrics,
     canProduceDefinitiveVerdict,
     verdictOverrideReason,
     canonicalVerdictOverride,

@@ -296,6 +296,7 @@ export function recordBatchSuccess(
   const nextDispositions: Record<number, PageDisposition> = { ...state.pageDispositions };
   const ocrSet = new Set<number>(state.ocrFallbackPages);
   const processedMap = new Map((output.pagesProcessed || []).map(p => [p.page_number, p]));
+  const omittedPages: number[] = [];
 
   for (const pageNum of target.pageNumbers) {
     const info = processedMap.get(pageNum);
@@ -312,21 +313,37 @@ export function recordBatchSuccess(
       }
     } else if (hasClausesOnPage || hasTablesOnPage || info?.has_qualification_criteria || info?.has_tables) {
       nextDispositions[pageNum] = 'RELEVANT';
-    } else if (existing !== 'RELEVANT' && existing !== 'NEEDS_REVIEW') {
-      nextDispositions[pageNum] = 'REVIEWED_NO_CRITERIA';
+    } else if (info) {
+      // Explicit per-page result confirms page was examined and has no qualification criteria
+      if (existing !== 'RELEVANT' && existing !== 'NEEDS_REVIEW') {
+        nextDispositions[pageNum] = 'REVIEWED_NO_CRITERIA';
+      }
+    } else if (existing === 'RELEVANT' || existing === 'REVIEWED_NO_CRITERIA') {
+      // Already verified by a prior completed overlap batch (e.g. CHECKPOINT_REUSED)
+      nextDispositions[pageNum] = existing;
+    } else {
+      // Phase GA-Infra-10.1: Page omitted from `pagesProcessed` with no extracted clauses/tables
+      // must NOT be marked `REVIEWED_NO_CRITERIA`; keep unresolved so coverage stays < 100% and retryable.
+      omittedPages.push(pageNum);
+      if (existing !== 'NEEDS_REVIEW' && existing !== 'UNREADABLE' && existing !== 'FAILED') {
+        nextDispositions[pageNum] = 'PENDING';
+      }
     }
   }
 
+  const hasOmittedPages = omittedPages.length > 0;
   const nextBatches = state.batches.map(b =>
     b.batchIndex === batchIndex
       ? {
           ...b,
-          status: 'COMPLETED' as const,
+          status: hasOmittedPages ? ('RETRY_PENDING' as const) : ('COMPLETED' as const),
           attemptCount: b.attemptCount + 1,
           modelUsed: output.modelUsed || b.modelUsed || null,
           extractionMethod: output.extractionMethod || b.extractionMethod || 'GEMINI_VISION',
-          completedAt: now,
-          lastError: null,
+          completedAt: hasOmittedPages ? null : now,
+          lastError: hasOmittedPages
+            ? `Batch response omitted explicit per-page accounting for page(s): [${omittedPages.join(', ')}].`
+            : null,
           deferredReason: null,
           clausesCount: newClauses.length,
           tablesCount: newTables.length
@@ -334,13 +351,18 @@ export function recordBatchSuccess(
       : b
   );
 
+  // Deduplicate by `_batchIndex` when retrying a previously incomplete batch so retries never duplicate clauses/tables/anchors
+  const priorClauses = state.extractedClauses.filter(c => c._batchIndex !== batchIndex);
+  const priorTables = state.extractedTables.filter(t => t._batchIndex !== batchIndex);
+  const priorAnchors = state.extractedAnchors.filter(a => a._batchIndex !== batchIndex);
+
   return {
     ...state,
     pageDispositions: nextDispositions,
     batches: nextBatches,
-    extractedClauses: [...state.extractedClauses, ...newClauses],
-    extractedTables: [...state.extractedTables, ...newTables],
-    extractedAnchors: [...state.extractedAnchors, ...newAnchors],
+    extractedClauses: [...priorClauses, ...newClauses],
+    extractedTables: [...priorTables, ...newTables],
+    extractedAnchors: [...priorAnchors, ...newAnchors],
     ocrFallbackPages: Array.from(ocrSet).sort((a, b) => a - b),
     totalPromptTokens: state.totalPromptTokens + (output.promptTokens || 0),
     totalOutputTokens: state.totalOutputTokens + (output.outputTokens || 0),

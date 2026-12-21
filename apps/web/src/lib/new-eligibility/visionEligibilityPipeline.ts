@@ -349,6 +349,8 @@ export async function runVisionEligibilityPipeline(
 
     const deferredCompletenessReport: CompletenessAuditReport = {
       isComplete: false,
+      documentReadingComplete: false,
+      qualificationExtractionComplete: false,
       canProduceDefinitiveVerdict: false,
       verdictOverrideReason: deferralReason,
       canonicalVerdictOverride: 'INCOMPLETE EXTRACTION',
@@ -920,9 +922,66 @@ export async function runVisionEligibilityPipeline(
       : null,
   });
 
+  const qualItemsForCoverage = [
+    ...evaluationReport.sections.Financial,
+    ...evaluationReport.sections.Technical,
+    ...evaluationReport.sections.Others,
+  ].filter((i) => i.readinessDomain === 'CORPORATE_QUALIFICATION');
+  const passQualCount = qualItemsForCoverage.filter((i) => i.status === 'PASS').length;
+  const failQualCount = qualItemsForCoverage.filter((i) => i.status === 'FAIL').length;
+  const cannotCheckQualCount = qualItemsForCoverage.filter((i) => i.status === 'CANNOT_CHECK').length;
+  const evaluatedQualCount = passQualCount + failQualCount;
+  const totalQualCount = qualItemsForCoverage.length;
+  const docReadPages = tracker.getSnapshot().pagesProcessed;
+  const docReadPct =
+    triage.totalPages > 0 ? Math.min(100, Math.round((docReadPages / triage.totalPages) * 100)) : 0;
+
   const processingProgress: TenderProcessingProgressSnapshot = tracker.finalize({
-    extractionComplete: Boolean(completenessReport.isComplete && extractionIsComplete),
-    verificationComplete: Boolean(completenessReport.isComplete && extractionIsComplete),
+    extractionComplete: Boolean(
+      (completenessReport.qualificationExtractionComplete ?? completenessReport.isComplete) &&
+        extractionIsComplete
+    ),
+    verificationComplete: Boolean(
+      completenessReport.canProduceDefinitiveVerdict && extractionIsComplete
+    ),
+    reason: completenessReport.verdictOverrideReason,
+    unresolvedConflictsCount: conflictReport.unresolvedConflicts.length,
+    coverageDimensions: {
+      documentReading: {
+        pagesProcessed: docReadPages,
+        totalPages: triage.totalPages,
+        pagesPending: Math.max(0, triage.totalPages - docReadPages),
+        pagesFailedOrUnreadable:
+          completenessReport.failedPagesCount + completenessReport.unreadablePagesCount,
+        percent: docReadPct,
+        isComplete: Boolean(
+          (completenessReport.documentReadingComplete ?? completenessReport.isDiscoveryComplete) &&
+            extractionIsComplete
+        ),
+      },
+      qualificationExtraction: {
+        resolvedUnits: completenessReport.qualificationExtractionMetrics?.resolvedUnits,
+        totalUnits: completenessReport.qualificationExtractionMetrics?.totalUnits,
+        percent: completenessReport.qualificationExtractionMetrics?.percent,
+        isComplete: Boolean(
+          (completenessReport.qualificationExtractionComplete ?? completenessReport.isComplete) &&
+            extractionIsComplete
+        ),
+        extractedClausesCount: extractionResult.extraction.all_clauses.length,
+        unreliableQualificationTablesCount: completenessReport.unreliableQualificationTables.length,
+        excludedBidderProformaCount: (completenessReport.bidderProformaForms || []).length,
+        unresolvedConflictsCount: conflictReport.unresolvedConflicts.length,
+      },
+      evidenceVerification: {
+        totalQualificationCriteria: totalQualCount,
+        evaluatedCount: evaluatedQualCount,
+        passCount: passQualCount,
+        failCount: failQualCount,
+        cannotCheckCount: cannotCheckQualCount,
+        percentEvaluated:
+          totalQualCount > 0 ? Math.round((evaluatedQualCount / totalQualCount) * 100) : 0,
+      },
+    },
   });
 
   return {
@@ -1267,12 +1326,16 @@ export function formatPipelineResponseForLegacyContract(
   const missingProposalItems = [...rep.sections.Financial, ...rep.sections.Technical, ...rep.sections.Others]
     .filter((i) => i.readinessDomain === 'PROPOSAL_READINESS' && i.status !== 'PASS')
     .map((i) => `${i.ruleId} (p.${i.sourcePage ?? 'N/A'}): ${i.title} — ${i.reasoning}`);
-  const canonicalOverallVerdict =
+  const extractionGateFailed =
     pipelineResult.evaluationDeferred ||
-      rep.overallVerdict === 'INCOMPLETE_EXTRACTION' ||
-      !pipelineResult.completenessReport.canProduceDefinitiveVerdict ||
-      !pipelineResult.completenessReport.isComplete
-      ? 'INCOMPLETE EXTRACTION'
+    rep.overallVerdict === 'INCOMPLETE_EXTRACTION' ||
+    pipelineResult.completenessReport.canonicalVerdictOverride === 'INCOMPLETE EXTRACTION' ||
+    !(pipelineResult.completenessReport.qualificationExtractionComplete ?? pipelineResult.completenessReport.isComplete);
+  const canonicalOverallVerdict = extractionGateFailed
+    ? 'INCOMPLETE EXTRACTION'
+    : pipelineResult.completenessReport.canonicalVerdictOverride === 'CANNOT DETERMINE' ||
+        !pipelineResult.completenessReport.canProduceDefinitiveVerdict
+      ? 'CANNOT DETERMINE'
       : rep.overallVerdict === 'QUALIFIED_AND_READY'
         ? 'ELIGIBLE'
         : rep.overallVerdict === 'DISQUALIFIED'
@@ -1394,10 +1457,17 @@ export function formatPipelineResponseForLegacyContract(
       pipelineResult.extractionResult.extraction.table_quality_summary || null,
     completeness_audit: {
       isComplete: pipelineResult.completenessReport.isComplete,
+      documentReadingComplete:
+        pipelineResult.completenessReport.documentReadingComplete ??
+        pipelineResult.completenessReport.isDiscoveryComplete,
+      qualificationExtractionComplete:
+        pipelineResult.completenessReport.qualificationExtractionComplete ??
+        pipelineResult.completenessReport.isComplete,
       canProduceDefinitiveVerdict: pipelineResult.completenessReport.canProduceDefinitiveVerdict,
       verdictOverrideReason: pipelineResult.completenessReport.verdictOverrideReason,
       missingPages: pipelineResult.completenessReport.missingPages,
       unreadablePages: pipelineResult.completenessReport.unreadablePageNumbers,
+      coverageDimensions: pipelineResult.processingProgress.coverageDimensions ?? null,
     },
     conflict_report: {
       hasUnresolvedConflicts: pipelineResult.conflictReport.hasUnresolvedConflicts,
@@ -1523,9 +1593,10 @@ export function formatPipelineResponseForLegacyContract(
               technical: buildTopCardSummary(pRep.sections.Technical, 'Technical'),
               others: buildTopCardSummary(pRep.sections.Others, 'Others'),
             };
-            const pCanonicalVerdict =
-              !pRep.completenessGatePassed || !pRep.conflictGatePassed
-                ? 'INCOMPLETE EXTRACTION'
+            const pCanonicalVerdict = !pRep.completenessGatePassed
+              ? 'INCOMPLETE EXTRACTION'
+              : !pRep.conflictGatePassed
+                ? 'CANNOT DETERMINE'
                 : pRep.corporateQualificationStatus === 'FAIL'
                   ? 'NOT ELIGIBLE'
                   : pRep.corporateQualificationStatus === 'CANNOT_CHECK'
