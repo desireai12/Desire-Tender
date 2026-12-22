@@ -807,12 +807,39 @@ export async function runVisionEligibilityPipeline(
 
   // Stage 8: Authoritative Rule Evaluation + Autonomous AI Evidence Verification
   tracker.startStage('AI_ELIGIBILITY_VERIFICATION', 'Comparing tender criteria with verified company evidence & applying authoritative rules');
+  // GA-Infra-12: Pre-extract structured tender metadata so percentage-of-estimated-cost qualification
+  // clauses (e.g. MAAT 50%, Net Worth 25%, Credit Facilities 25%, Similar Work 80%/50%/40%) receive the
+  // verified document Estimated Cost even when the caller did not manually supply options.estimatedCostCr.
+  const prelimTenderMetadata = extractStructuredTenderMetadata({
+    filename: options.filename || options.tenderTitle || '',
+    pageTextMap: combinedRecoveryPageText,
+    clauses: extractionResult.extraction.all_clauses,
+    extractionError: metadataPageTextExtractionError,
+    jvPolicySummary: null,
+  });
+  const derivedEstimatedCostCr =
+    options.estimatedCostCr ??
+    (typeof prelimTenderMetadata.estimatedProjectCost.extractedValue === 'number' &&
+    Number.isFinite(prelimTenderMetadata.estimatedProjectCost.extractedValue) &&
+    prelimTenderMetadata.estimatedProjectCost.extractedValue > 0
+      ? Number((prelimTenderMetadata.estimatedProjectCost.extractedValue / 1e7).toFixed(4))
+      : undefined);
+  const resolvedTenderTitleForSpec =
+    prelimTenderMetadata.nameOfWork.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT'
+      ? prelimTenderMetadata.nameOfWork.displayValue
+      : options.tenderTitle;
+  const resolvedTenderRefForSpec =
+    options.tenderReference ||
+    (prelimTenderMetadata.tenderNoticeNumber.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT'
+      ? prelimTenderMetadata.tenderNoticeNumber.displayValue
+      : undefined);
+
   const tenderSpec =
     options.explicitTenderSpec ??
     runBuildGenericTenderSpec({
-      tenderTitle: options.tenderTitle,
-      tenderReference: options.tenderReference,
-      estimatedCostCr: options.estimatedCostCr,
+      tenderTitle: resolvedTenderTitleForSpec,
+      tenderReference: resolvedTenderRefForSpec,
+      estimatedCostCr: derivedEstimatedCostCr,
       escalationMultipliers: options.escalationMultipliers,
       verifiedCriteria,
       completenessReport,
@@ -1392,6 +1419,9 @@ export function formatPipelineResponseForLegacyContract(
         security_deposit_pbg: tm.securityDepositPbg.displayValue,
         pbg: tm.securityDepositPbg.displayValue,
         solvency_required: tm.solvencyRequirement.displayValue,
+        ...(tm.contractorRegistration && tm.contractorRegistration.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT'
+          ? { contractor_registration: tm.contractorRegistration.displayValue }
+          : {}),
         completion_period: tm.completionPeriod.displayValue,
         trial_run_period: tm.trialRunPeriod.displayValue,
         om_period: tm.omDuration.displayValue,

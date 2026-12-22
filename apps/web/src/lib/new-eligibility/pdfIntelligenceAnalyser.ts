@@ -663,7 +663,18 @@ function buildGroupedBatches(
       chunkChars += mapByPage.get(prevLast)?.charCount || 0;
     }
 
-    while (i < sorted.length && chunk.length < maxBatchSize) {
+    const firstRecord = mapByPage.get(firstPage);
+    const isDenseQualTable = Boolean(
+      firstRecord &&
+        (firstRecord.hasTableSignals || firstRecord.tableContinuationMarker) &&
+        (firstRecord.financialSignals.length + firstRecord.technicalSignals.length >= 2 ||
+          /\b(?:All\s+parties\s+Combined|Each\s+Member|One\s+Member|Compliance\s+Requirements|Eligibility\s+(?:Criteria|Technical))\b/i.test(
+            firstRecord.textPreview || ''
+          ))
+    );
+    const effectiveMaxBatchSize = isDenseQualTable ? Math.min(maxBatchSize, 2) : maxBatchSize;
+
+    while (i < sorted.length && chunk.length < effectiveMaxBatchSize) {
       const candidate = sorted[i];
       const candidateChars = mapByPage.get(candidate)?.charCount || 0;
       if (chunk.length > 0 && candidate - chunk[chunk.length - 1] > 3) {

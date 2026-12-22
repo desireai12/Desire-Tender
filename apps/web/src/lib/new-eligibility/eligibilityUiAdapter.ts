@@ -516,6 +516,7 @@ export interface DerivedVisionPerspectiveData {
     fee: string;
     pbg: string;
     solvencyRequired: string;
+    contractorRegistration?: string;
     defectLiability: string;
     completionPeriod: string;
     trialRunPeriod?: string;
@@ -1044,6 +1045,8 @@ export function deriveVisionPerspectiveData(
       pickMetaField(tm?.solvencyRequirement) || baseHeader.solvency_required,
       findClauseText(normalizedAll, ['solvency'], NOT_FOUND_META)
     ),
+    contractorRegistration:
+      pickMetaField(tm?.contractorRegistration) || fmtSafeVal(baseHeader.contractor_registration, '') || undefined,
     defectLiability: fmtSafeVal(
       pickMetaField(tm?.defectLiabilityPeriod) || baseHeader.defect_liability,
       findClauseText(normalizedAll, ['defect liability', 'dlp'], NOT_FOUND_META)

@@ -108,6 +108,23 @@ export type HybridExtractionMode =
 export const MAX_TEXT_ONLY_PROMPT_CHARS = 28_000;
 export const DEFAULT_TEXT_ONLY_MAX_OUTPUT_TOKENS = 8192;
 
+export interface JvAllocationBreakdown {
+  combined_requirement: string | null;
+  each_member_minimum: string | null;
+  lead_partner_minimum: string | null;
+  other_partner_minimum: string | null;
+  equity_or_share_percentage: number | null;
+  applicability:
+    | 'ALL_MEMBERS'
+    | 'ANY_ONE_MEMBER'
+    | 'COMBINED'
+    | 'LEAD_PARTNER'
+    | 'PROPORTIONATE'
+    | 'NOT_SPECIFIED';
+  domain: 'FINANCIAL' | 'TECHNICAL' | 'LEGAL';
+  source_table_column: string | null;
+}
+
 export interface HybridClauseRecord extends ExtractedClauseItem {
   criterion_id: string;
   requirement_status: 'MANDATORY' | 'OPTIONAL' | 'NOT_SPECIFIED';
@@ -115,11 +132,257 @@ export interface HybridClauseRecord extends ExtractedClauseItem {
   table_references: string[];
   review_status: 'VERIFIED' | 'NEEDS_REVIEW' | 'NEEDS_VISION_ESCALATION';
   extraction_method: BatchExtractionMethod;
+  jv_allocation?: JvAllocationBreakdown | null;
   is_addendum?: boolean;
   corrigendum_sequence?: number | null;
   supersedes_clause_number?: string | null;
   amendment_status?: 'ACTIVE' | 'ACTIVE_AMENDMENT' | 'SUPERSEDED_BY_CORRIGENDUM' | 'CONFLICT_NEEDS_REVIEW';
   superseded_by_page?: number | null;
+}
+
+export interface AdaptiveQualificationBatchPlan {
+  batchIndex: number;
+  pageNumbers: number[];
+  isDenseQualificationTable: boolean;
+  reason: string;
+}
+
+export interface QualificationCompletenessGap {
+  pageNumber: number;
+  signalCategory:
+    | 'CREDIT_LIMIT_OR_SOLVENCY'
+    | 'FINANCIAL_STABILITY_OR_PROFITABILITY'
+    | 'NON_BLACKLISTING_OR_DEBARMENT'
+    | 'BID_CAPACITY'
+    | 'JV_MEMBER_ALLOCATION'
+    | 'SIMILAR_WORK_DEFINITION'
+    | 'MULTI_TIER_BID_SECURITY'
+    | 'PERSONNEL_OR_EQUIPMENT';
+  description: string;
+  recommendedAction: 'NEEDS_REVIEW' | 'NEEDS_VISION_ESCALATION';
+}
+
+export interface QualificationCompletenessReconciliation {
+  isComplete: boolean;
+  pagesAudited: number;
+  extractedClausesCount: number;
+  structuredJvAllocationsCount: number;
+  missingSignals: QualificationCompletenessGap[];
+  unresolvedPages: number[];
+  duplicateCriterionKeys: string[];
+  summary: string;
+}
+
+/**
+ * Generic structural detector for dense multi-column qualification tables.
+ * Uses only reusable structural & procurement layout cues (never tender names or fixed page numbers).
+ */
+export function isDenseQualificationTablePage(text: string): boolean {
+  const s = String(text || '');
+  if (s.trim().length < 200) return false;
+  const hasMultiColumnJvHeaders =
+    /\b(?:All\s+parties\s+Combined|Each\s+Member|One\s+Member|Single\s+Entity|Compliance\s+Requirements|Submission\s+Requirements)\b/i.test(s);
+  const numberedSubClauses = (s.match(/(?:^|\s)[1-4]\.\d(?:\.\d)?\s+[A-Z]/g) || []).length;
+  const hasColumnNumbering = /\(1\)\s*\(2\)\s*\(3\)\s*\(4\)/.test(s);
+  const thresholdMentions = (
+    s.match(/(?:Rs\.?|₹|INR)\s*[\d.,]+\s*(?:Cr|Lakh|Lac)|[\d.]+\s*%\s*of\s+(?:the\s+)?(?:estimated|bid|project)/gi) || []
+  ).length;
+  return (
+    hasMultiColumnJvHeaders ||
+    hasColumnNumbering ||
+    numberedSubClauses >= 3 ||
+    (numberedSubClauses >= 2 && thresholdMentions >= 3)
+  );
+}
+
+/**
+ * Adaptive batch planner for qualification pages:
+ * - Dense multi-column qualification tables -> 1–2 pages per batch (prevents row/column truncation).
+ * - Standard prose qualification pages -> up to `proseMaxPages` (default 4) per batch.
+ * Preserves logical section locality without excessive overlap duplication.
+ */
+export function planAdaptiveQualificationBatches(
+  pages: Array<{ pageNumber: number; text: string }>,
+  options?: { denseMaxPages?: number; proseMaxPages?: number; maxCharsPerBatch?: number }
+): AdaptiveQualificationBatchPlan[] {
+  const denseMax = Math.max(1, Math.min(2, options?.denseMaxPages ?? 2));
+  const proseMax = Math.max(2, options?.proseMaxPages ?? 4);
+  const maxChars = Math.max(4000, options?.maxCharsPerBatch ?? 14000);
+  const sorted = [...pages].sort((a, b) => a.pageNumber - b.pageNumber);
+  const plans: AdaptiveQualificationBatchPlan[] = [];
+  let i = 0;
+
+  while (i < sorted.length) {
+    const first = sorted[i];
+    const firstDense = isDenseQualificationTablePage(first.text);
+    const limit = firstDense ? denseMax : proseMax;
+    const chunk: number[] = [first.pageNumber];
+    let chars = (first.text || '').length;
+    i++;
+
+    while (i < sorted.length && chunk.length < limit) {
+      const next = sorted[i];
+      const nextDense = isDenseQualificationTablePage(next.text);
+      // Do not mix dense table pages with prose batches, and split on non-adjacent section jumps (> 2 pages)
+      if (nextDense !== firstDense) break;
+      if (next.pageNumber - chunk[chunk.length - 1] > 2) break;
+      const nextChars = (next.text || '').length;
+      if (chars + nextChars > maxChars) break;
+      chunk.push(next.pageNumber);
+      chars += nextChars;
+      i++;
+    }
+
+    plans.push({
+      batchIndex: plans.length,
+      pageNumbers: chunk,
+      isDenseQualificationTable: firstDense,
+      reason: firstDense
+        ? `Dense multi-column qualification table (${chunk.length} page(s)) capped at <= ${denseMax} pages/batch for full row & JV column recall`
+        : `Standard prose qualification section (${chunk.length} page(s))`,
+    });
+  }
+
+  return plans;
+}
+
+/**
+ * Post-extraction qualification completeness reconciliation.
+ * Compares discovered structural qualification signals in the source page text against
+ * extracted clauses so silent omissions (e.g. missed Credit Limit, Financial Stability,
+ * Non-Blacklisting, or JV member allocation rules) are surfaced as NEEDS_REVIEW instead
+ * of declaring extraction complete merely because Gemini returned SUCCESS.
+ */
+export function reconcileQualificationExtractionCompleteness(params: {
+  pages: Array<{ pageNumber: number; text: string }>;
+  extractedClauses: HybridClauseRecord[];
+  escalationPages?: number[];
+}): QualificationCompletenessReconciliation {
+  const clausesByPage = new Map<number, HybridClauseRecord[]>();
+  const allClauses = params.extractedClauses || [];
+  for (const c of allClauses) {
+    const arr = clausesByPage.get(c.source_page) || [];
+    arr.push(c);
+    clausesByPage.set(c.source_page, arr);
+  }
+
+  const missingSignals: QualificationCompletenessGap[] = [];
+  const escalationSet = new Set(params.escalationPages || []);
+
+  const hasClauseMatching = (pageNum: number, re: RegExp): boolean => {
+    const pageClauses = clausesByPage.get(pageNum) || [];
+    return pageClauses.some((c) =>
+      re.test(`${c.parameter_key || ''} ${c.summary || ''} ${c.verbatim_quote || ''} ${c.clause_number || ''}`)
+    );
+  };
+
+  for (const pg of params.pages) {
+    const txt = String(pg.text || '');
+    if (txt.trim().length < 80) continue;
+    const isEsc = escalationSet.has(pg.pageNumber);
+    const recAction: 'NEEDS_REVIEW' | 'NEEDS_VISION_ESCALATION' = isEsc
+      ? 'NEEDS_VISION_ESCALATION'
+      : 'NEEDS_REVIEW';
+
+    if (
+      /\b(?:unutilized\s+)?credit\s+limit\b|\bcredit\s+facilit(?:y|ies)\b|\bliquid\s+assets\b/i.test(txt) &&
+      /\d+\s*%|\b(?:Rs\.?|₹|INR)\s*[\d.,]+/i.test(txt) &&
+      !hasClauseMatching(pg.pageNumber, /credit[_ ]limit|credit[_ ]facilit|solvency|working[_ ]capital|liquid[_ ]asset/i)
+    ) {
+      missingSignals.push({
+        pageNumber: pg.pageNumber,
+        signalCategory: 'CREDIT_LIMIT_OR_SOLVENCY',
+        description: `Page ${pg.pageNumber} states a Credit Limit / Credit Facility requirement with numeric threshold, but no matching criterion was extracted.`,
+        recommendedAction: recAction,
+      });
+    }
+
+    if (
+      /\bfinancial\s+stability\b|\bprofit\s+making\s+in\s+at\s+least\b|\binsolvency\b[\s\S]{0,120}\b(?:NCLT|IBC|DRT|winding\s+up)\b/i.test(txt) &&
+      !hasClauseMatching(pg.pageNumber, /financial_stability|profitab|insolvency|bankrupt|winding/i)
+    ) {
+      missingSignals.push({
+        pageNumber: pg.pageNumber,
+        signalCategory: 'FINANCIAL_STABILITY_OR_PROFITABILITY',
+        description: `Page ${pg.pageNumber} states Financial Stability / profitability / insolvency restrictions, but no matching criterion was extracted.`,
+        recommendedAction: recAction,
+      });
+    }
+
+    if (
+      /\b(?:history\s+of\s+non[- ]?performing\s+contracts|blacklisted\s*\/?\s*debarred|debarred\s+in\s+the\s+departments)\b/i.test(txt) &&
+      !hasClauseMatching(pg.pageNumber, /blacklist|debar|non_performing|litigation|disqualif/i)
+    ) {
+      missingSignals.push({
+        pageNumber: pg.pageNumber,
+        signalCategory: 'NON_BLACKLISTING_OR_DEBARMENT',
+        description: `Page ${pg.pageNumber} states a non-blacklisting / debarment / non-performing contract declaration, but no matching criterion was extracted.`,
+        recommendedAction: recAction,
+      });
+    }
+
+    if (
+      /\b(?:Each\s+Member|Lead\s+Partner|Any\s+Partner)\b[\s\S]{0,90}\b(?:at\s+least\s+\d+\s*%|must\s+meet)|\bequity\s+share\s+(?:capital\s+)?(?:of\s+)?(?:at\s+least|not\s+less\s+than)\s*\d+\s*%/i.test(txt)
+    ) {
+      const pageClauses = clausesByPage.get(pg.pageNumber) || [];
+      const hasStructuredJv = pageClauses.some(
+        (c) =>
+          Boolean(c.jv_allocation) ||
+          /jv_policy|jv_equity|jv_allocation|jv_shareholding/i.test(String(c.parameter_key || ''))
+      );
+      if (!hasStructuredJv) {
+        missingSignals.push({
+          pageNumber: pg.pageNumber,
+          signalCategory: 'JV_MEMBER_ALLOCATION',
+          description: `Page ${pg.pageNumber} contains explicit JV member allocation / equity shareholding thresholds, but no structured jv_allocation or JV criterion was extracted.`,
+          recommendedAction: recAction,
+        });
+      }
+    }
+
+    if (
+      /\b(?:at\s+least\s+2\s*\(two\)\s*key\s+component|similar\s+works?\s+means|definition\s+of\s+similar)\b/i.test(txt) &&
+      !hasClauseMatching(pg.pageNumber, /similar_work_definition|key_component|physical_/i)
+    ) {
+      missingSignals.push({
+        pageNumber: pg.pageNumber,
+        signalCategory: 'SIMILAR_WORK_DEFINITION',
+        description: `Page ${pg.pageNumber} defines mandatory physical/key-component scope for Similar Work, but no separate definition or physical sub-criterion was extracted.`,
+        recommendedAction: recAction,
+      });
+    }
+  }
+
+  // Detect duplicate (page + parameter_key + numeric_value + alt_group) emissions
+  const seenKeys = new Set<string>();
+  const duplicateKeys: string[] = [];
+  for (const c of allClauses) {
+    const k = `${c.source_page}|${c.parameter_key || ''}|${c.extracted_numeric_value ?? ''}|${c.alternative_group_id || ''}`;
+    if (c.parameter_key && seenKeys.has(k)) {
+      duplicateKeys.push(k);
+    } else {
+      seenKeys.add(k);
+    }
+  }
+
+  const unresolvedPages = Array.from(
+    new Set([...missingSignals.map((g) => g.pageNumber), ...Array.from(escalationSet)])
+  ).sort((a, b) => a - b);
+  const structuredJvCount = allClauses.filter((c) => Boolean(c.jv_allocation)).length;
+  const isComplete = missingSignals.length === 0 && escalationSet.size === 0;
+
+  return {
+    isComplete,
+    pagesAudited: params.pages.length,
+    extractedClausesCount: allClauses.length,
+    structuredJvAllocationsCount: structuredJvCount,
+    missingSignals,
+    unresolvedPages,
+    duplicateCriterionKeys: Array.from(new Set(duplicateKeys)),
+    summary: isComplete
+      ? `All ${params.pages.length} audited qualification page(s) reconciled (${allClauses.length} clauses, ${structuredJvCount} structured JV allocations, 0 uncovered signals).`
+      : `${missingSignals.length} uncovered qualification signal(s) and ${escalationSet.size} Vision-escalated page(s) across ${params.pages.length} audited page(s).`,
+  };
 }
 
 export interface TextOnlyPagePayload {
@@ -422,10 +685,15 @@ export function buildTextOnlyExtractionPrompt(input: TextOnlyBatchInput): string
 CRITICAL RULES:
 1. Preserve EXACT original 1-indexed page numbers from [${pageListStr}] in every "page_number", "source_page", "start_page", and "end_page".
 2. Classify every requirement strictly into "FINANCIAL", "TECHNICAL", or "OTHERS".
-3. Preserve EXACT unrounded numeric values, currency/measurement units ("Cr", "Lakhs", "INR", "%", "MLD", "km", "Years"), clause numbers, and periods.
-4. NEVER invent missing table cells, figures, or requirements not present in the provided text.
-5. GRANULAR KEYS & ALTERNATIVES: Assign a distinct, specific "parameter_key" per independent criterion ("annual_turnover", "net_worth", "net_cash_accrual", "net_working_capital", "bid_capacity", "similar_work_value", "physical_metallic_pipeline", "physical_non_metallic_pipeline", "physical_pumping_machinery", "physical_wtp", "physical_esr", "physical_storage_sump", "physical_intake_well", "om_experience", "defect_liability_period", "assured_pipe_supply_mou", "contractor_registration", "e_procurement_portal", "digital_signature", "power_of_attorney", "key_personnel", "jv_policy"). NEVER collapse separate physical criteria under "similar_work" or "physical_qualification", and NEVER group Defect Liability Period under "om_experience" or e-procurement portal / digital signature clauses under "contractor_registration" or "power_of_attorney". When a clause gives mutually alternative routes (e.g. 1x60% OR 2x35% OR 3x25%, or O&M Option 1 project cost OR Option 2 annual O&M payout), emit EACH alternative separately sharing the same "alternative_group_id". Extract complete Bid Capacity formulas (including [(A x N x 2) - B], A, N, B definitions and escalation notes), all JV financial/technical evaluation subclauses (e.g. proportionate stakes), every physical/O&M criterion, and Manufacturer MOU / Assured Pipe Supply forms (e.g. Form-23/24) separately.
-6. Set "needs_vision_escalation": true (and list affected pages in "escalation_pages") if ANY page has broken table layout, garbled/non-Unicode font encoding, illegible fragments, missing table columns, or visual ambiguity${wasInputTruncated ? ' (note: text exceeded single-prompt safety cap and was bounded)' : ''}.
+3. Preserve EXACT unrounded numeric values, currency/measurement units ("Cr", "Lakhs", "INR", "%", "MLD", "km", "m", "mm", "kW", "Years", "Months"), clause numbers, and periods. Never extract a percentage without stating what base it applies to.
+4. NEVER invent missing table cells, figures, JV percentages, or requirements not present in the provided text.
+5. EXHAUSTIVE QUALIFICATION RECALL — DO NOT STOP AFTER THE MAIN THRESHOLD. Extract EVERY independent requirement across ALL rows, sub-clauses, footnotes, and continuation rows, including:
+   (a) Every financial criterion: Annual Turnover ("annual_turnover"), Net Worth ("net_worth"), Net Cash Accrual ("net_cash_accrual"), Net Working Capital ("net_working_capital"), Unutilized Credit Limit / Bank Credit Facilities ("credit_limit"), Solvency ("solvency"), Bid Capacity formula & variables ("bid_capacity"), Profitability & Financial Stability / insolvency / IBC / NCLT / DRT / CDR / winding-up ("financial_stability").
+   (b) Every technical & physical criterion: Similar Work value & count ("similar_work_value"), Similar Work scope / N-of-M key-component definition ("similar_work_definition"), metallic/non-metallic pipelines ("physical_metallic_pipeline", "physical_non_metallic_pipeline"), pumping machinery/station ("physical_pumping_machinery"), WTP ("physical_wtp"), ESR ("physical_esr"), storage sump ("physical_storage_sump"), intake well ("physical_intake_well"), O&M experience ("om_experience"), Defect Liability Period ("defect_liability_period").
+   (c) Every general, legal, registration, personnel, equipment & submission criterion: Contractor Registration ("contractor_registration"), Non-Blacklisting / Debarment / History of Non-Performing Contracts ("non_blacklisting"), Litigation ("litigation_history"), Key Personnel ("key_personnel"), Machinery & Equipment ("equipment_capability"), Multi-tier Bid Security / EMD ("bid_security"), Performance Security ("performance_security"), Manufacturer MOU / Assured Pipe Supply ("assured_pipe_supply_mou"), Affidavits / CA Certificates / UDIN / Forms ("affidavit_declaration"), E-Procurement Portal ("e_procurement_portal"), Digital Signature ("digital_signature"), Power of Attorney ("power_of_attorney"), JV Policy & SPV Equity ("jv_policy").
+6. ALTERNATIVES (OR) vs CUMULATIVE (AND): When a clause gives mutually alternative routes (e.g. 1x80% OR 2x50% OR 3x40%, or 3x30% OR 2x40% OR 1x50%), emit EACH alternative as its own criterion sharing the exact same "alternative_group_id". Never convert OR alternatives into cumulative AND requirements.
+7. STRUCTURED JV ALLOCATION DECOMPOSITION: Whenever a criterion or table specifies Joint Venture columns or rules (e.g. All Parties Combined, Each Member minimum %, Lead Partner minimum %, Any One Member, SPV equity share >= X% for Y years), populate "jv_allocation" with the exact printed rules AND emit any standalone JV equity/composition clause under "jv_policy". Never infer missing JV percentages.
+8. Set "needs_vision_escalation": true (and list affected pages in "escalation_pages") if ANY page has broken table layout, garbled/non-Unicode font encoding, illegible fragments, missing table columns, or visual ambiguity${wasInputTruncated ? ' (note: text exceeded single-prompt safety cap and was bounded)' : ''}.
 
 Return ONE valid JSON object matching this exact schema:
 {
@@ -451,7 +719,15 @@ Return ONE valid JSON object matching this exact schema:
       "confidence": <number between 0 and 1>
     }
   ],
-  "structured_tables": [],
+  "structured_tables": [
+    {
+      "table_id": <string>,
+      "title": <string>,
+      "source_page": <number in [${pageListStr}]>,
+      "headers": [<string>],
+      "rows": [[<string>]]
+    }
+  ],
   "extracted_clauses": [
     {
       "criterion_id": <string e.g. "FIN_01" or "TECH_02">,
@@ -463,13 +739,23 @@ Return ONE valid JSON object matching this exact schema:
       "summary": <string: concise requirement description>,
       "requirement_status": <"MANDATORY" | "OPTIONAL" | "NOT_SPECIFIED">,
       "materiality": <"MANDATORY" | "EVALUATED_SCORE" | "INFORMATIONAL" | "DISQUALIFYING">,
-      "parameter_key": <string or null e.g. "annual_turnover" | "bid_capacity" | "similar_work_value" | "physical_metallic_pipeline" | "physical_pumping_machinery" | "om_experience" | "assured_pipe_supply_mou">,
+      "parameter_key": <string or null>,
       "alternative_group_id": <string or null>,
       "extracted_numeric_value": <number or null>,
       "extracted_unit": <string or null>,
       "required_period": <string or null>,
       "reference_period": <string or null>,
       "measurement_conditions": <string or null>,
+      "jv_allocation": {
+        "combined_requirement": <string or null>,
+        "each_member_minimum": <string or null>,
+        "lead_partner_minimum": <string or null>,
+        "other_partner_minimum": <string or null>,
+        "equity_or_share_percentage": <number or null>,
+        "applicability": <"ALL_MEMBERS" | "ANY_ONE_MEMBER" | "COMBINED" | "LEAD_PARTNER" | "PROPORTIONATE" | "NOT_SPECIFIED">,
+        "domain": <"FINANCIAL" | "TECHNICAL" | "LEGAL">,
+        "source_table_column": <string or null>
+      },
       "cross_references": [<string>],
       "table_references": [<string>],
       "is_addendum": <boolean>,
@@ -699,6 +985,62 @@ export function validateTextOnlyExtractionSchema(
           ? 'NEEDS_REVIEW'
           : 'VERIFIED';
 
+    const rawJv = c.jv_allocation && typeof c.jv_allocation === 'object' ? c.jv_allocation : null;
+    const validJvApp = new Set([
+      'ALL_MEMBERS',
+      'ANY_ONE_MEMBER',
+      'COMBINED',
+      'LEAD_PARTNER',
+      'PROPORTIONATE',
+      'NOT_SPECIFIED',
+    ]);
+    const validJvDom = new Set(['FINANCIAL', 'TECHNICAL', 'LEGAL']);
+    const jvAllocation: JvAllocationBreakdown | null =
+      rawJv &&
+      (rawJv.combined_requirement ||
+        rawJv.each_member_minimum ||
+        rawJv.lead_partner_minimum ||
+        rawJv.other_partner_minimum ||
+        typeof rawJv.equity_or_share_percentage === 'number' ||
+        (rawJv.applicability && rawJv.applicability !== 'NOT_SPECIFIED'))
+        ? {
+            combined_requirement:
+              typeof rawJv.combined_requirement === 'string' && rawJv.combined_requirement.trim()
+                ? rawJv.combined_requirement.trim()
+                : null,
+            each_member_minimum:
+              typeof rawJv.each_member_minimum === 'string' && rawJv.each_member_minimum.trim()
+                ? rawJv.each_member_minimum.trim()
+                : null,
+            lead_partner_minimum:
+              typeof rawJv.lead_partner_minimum === 'string' && rawJv.lead_partner_minimum.trim()
+                ? rawJv.lead_partner_minimum.trim()
+                : null,
+            other_partner_minimum:
+              typeof rawJv.other_partner_minimum === 'string' && rawJv.other_partner_minimum.trim()
+                ? rawJv.other_partner_minimum.trim()
+                : null,
+            equity_or_share_percentage:
+              typeof rawJv.equity_or_share_percentage === 'number' && Number.isFinite(rawJv.equity_or_share_percentage)
+                ? rawJv.equity_or_share_percentage
+                : null,
+            applicability: validJvApp.has(String(rawJv.applicability || '').toUpperCase())
+              ? (String(rawJv.applicability).toUpperCase() as JvAllocationBreakdown['applicability'])
+              : 'NOT_SPECIFIED',
+            domain: validJvDom.has(String(rawJv.domain || '').toUpperCase())
+              ? (String(rawJv.domain).toUpperCase() as JvAllocationBreakdown['domain'])
+              : critType === 'FINANCIAL'
+                ? 'FINANCIAL'
+                : critType === 'TECHNICAL'
+                  ? 'TECHNICAL'
+                  : 'LEGAL',
+            source_table_column:
+              typeof rawJv.source_table_column === 'string' && rawJv.source_table_column.trim()
+                ? rawJv.source_table_column.trim()
+                : null,
+          }
+        : null;
+
     validatedClauses.push({
       criterion_id:
         typeof c.criterion_id === 'string' && c.criterion_id.trim()
@@ -726,6 +1068,7 @@ export function validateTextOnlyExtractionSchema(
       table_references: Array.isArray(c.table_references) ? c.table_references.map(String) : [],
       review_status: reviewStatus,
       extraction_method: extractionMethod,
+      jv_allocation: jvAllocation,
       is_addendum: Boolean(c.is_addendum),
       corrigendum_sequence:
         typeof c.corrigendum_sequence === 'number' && Number.isFinite(c.corrigendum_sequence)
@@ -734,6 +1077,26 @@ export function validateTextOnlyExtractionSchema(
       supersedes_clause_number:
         typeof c.supersedes_clause_number === 'string' ? c.supersedes_clause_number : null,
     });
+  }
+
+  const validatedTables: ExtractedTableItem[] = [];
+  for (const t of Array.isArray(raw.structured_tables) ? raw.structured_tables : []) {
+    if (!t || typeof t !== 'object') continue;
+    const pg = Number(t.source_page || t.start_page || startPage);
+    if (!allowedSet.has(pg)) continue;
+    const headers = Array.isArray(t.headers) ? t.headers.map(String) : [];
+    const rows = Array.isArray(t.rows)
+      ? t.rows.filter((r: any) => Array.isArray(r)).map((r: any[]) => r.map(String))
+      : [];
+    if (headers.length === 0 && rows.length === 0) continue;
+    validatedTables.push({
+      table_id: String(t.table_id || `TBL_P${pg}_${validatedTables.length + 1}`),
+      table_title: String(t.title || t.table_title || `Qualification Table p.${pg}`),
+      start_page: pg,
+      end_page: Number(t.end_page || pg),
+      headers,
+      rows,
+    } as any);
   }
 
   const degradedPages = validatedPages
@@ -765,7 +1128,7 @@ export function validateTextOnlyExtractionSchema(
     escalationPages: Array.from(escalationPagesSet).sort((a, b) => a - b),
     pagesProcessed: validatedPages,
     structuralAnchors: validatedAnchors,
-    structuredTables: [],
+    structuredTables: validatedTables,
     extractedClauses: validatedClauses,
     errors,
   };

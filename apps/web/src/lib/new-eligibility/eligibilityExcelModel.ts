@@ -832,6 +832,9 @@ export function buildEligibilityExcelViewModel(
     { label: 'Tender fee', value: cleanStr(hd.fee || hs.tender_fee, 'Not found in uploaded tender') },
     { label: 'Security deposit / PBG', value: cleanStr(hd.pbg || hs.pbg, 'Not found in uploaded tender') },
     { label: 'Solvency required', value: cleanStr(hd.solvencyRequired || hs.solvency_required, 'Not found in uploaded tender') },
+    ...(hd.contractorRegistration || hs.contractor_registration
+      ? [{ label: 'Contractor registration', value: cleanStr(hd.contractorRegistration || hs.contractor_registration) }]
+      : []),
     { label: 'Completion period', value: completionStr },
     ...(hd.trialRunPeriod ? [{ label: 'Trial-run period', value: cleanStr(hd.trialRunPeriod) }] : []),
     { label: 'O&M duration', value: omStr },

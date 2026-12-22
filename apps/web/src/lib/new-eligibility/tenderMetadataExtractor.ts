@@ -79,6 +79,7 @@ export interface ExtractedTenderMetadata {
   tenderFee: TenderMetadataField;
   securityDepositPbg: TenderMetadataField;
   solvencyRequirement: TenderMetadataField;
+  contractorRegistration?: TenderMetadataField;
 
   // C. Timeline & Contract
   publishOrDownloadPeriod: TenderMetadataField;
@@ -128,6 +129,35 @@ export const NOT_FOUND_DISPLAY = 'Not found in uploaded tender';
 
 function cleanWs(s: string): string {
   return String(s || '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Generic form-template / placeholder detector (Phase GA-Infra-12).
+ * Rejects bidder-fillable form labels (e.g. "A. Name B. Designation C. Company D"),
+ * blank underscores, bullet placeholders ("[●]"), and contact-form instructions so
+ * template boilerplate is never mistaken for actual tender metadata values.
+ */
+export function isFormTemplatePlaceholder(value: string, surroundingContext?: string): boolean {
+  const v = cleanWs(value);
+  if (!v) return true;
+  if (/_{3,}|\.{4,}|\[●\]|\[\s*to\s+be\s+filled/i.test(v)) return true;
+  // Lettered/numbered form-field sequences like "A. Name B. Designation C. Company"
+  if (/\bA\.\s*Name\b/i.test(v) || /\bName\b[^a-z0-9]{0,6}\b(?:B\.|2\.)?\s*Designation\b/i.test(v)) {
+    return true;
+  }
+  if (/(?:^|\s)[A-E]\.\s*(?:Name|Designation|Company|Address|Telephone|Mobile|E-?Mail)\b/i.test(v)) {
+    return true;
+  }
+  const ctx = cleanWs(surroundingContext || '');
+  if (
+    ctx &&
+    /\b(?:point\s+of\s+contact|communication\s+for\s+the\s+employer|particulars\s+of\s+(?:individual|the\s+authorised\s+signatory)|to\s+be\s+prepared\s+on\s+the\s+letterhead\s+of\s+the\s+bidder|to\s+be\s+filled\s+(?:up\s+)?by\s+the\s+bidder)\b/i.test(
+      ctx
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -453,7 +483,7 @@ function extractStateFromDocumentContext(pages: Array<[number, string]>): string
 
   for (const [, txt] of pages) {
     const govMatch = txt.match(
-      /\bGovernment\s+of\s+([A-Za-z]+(?:\s+(?!Undertaking\b|Department\b|Water\b|Public\b|State\b|Clause\b|Section\b|Enterprise\b|Company\b)[A-Za-z]+)?)\b/i
+      /\bGovernment\s+of\s+([A-Za-z]+(?:\s+(?!Undertaking\b|Department\b|Water\b|Public\b|State\b|Clause\b|Section\b|Enterprise\b|Company\b|Has\b|Have\b|Had\b|Is\b|Are\b|Was\b|Were\b|Will\b|Shall\b|May\b|Can\b|Invites\b|Entrusted\b|Through\b|For\b|In\b|At\b|To\b|Of\b|And\b|The\b)[A-Za-z]+)?)\b/i
     );
     if (govMatch) {
       const candidate = cleanWs(govMatch[1]);
@@ -461,7 +491,14 @@ function extractStateFromDocumentContext(pages: Array<[number, string]>): string
         return titleCase(candidate);
       }
     }
-    const pinStateMatch = txt.match(/,\s*([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*[-–]?\s*\d{6}\b/);
+    const postPinStateMatch = txt.match(/\b\d{6}\s*,?\s*([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*,\s*India\b/i);
+    if (postPinStateMatch) {
+      const candidate = cleanWs(postPinStateMatch[1]);
+      if (candidate.length >= 3 && !/^(?:India|Pin|Code|Dist|District|Taluka|Sector|Road)$/i.test(candidate)) {
+        return titleCase(candidate);
+      }
+    }
+    const pinStateMatch = txt.match(/,\s*([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*[-–]?\s*\d{6}\b(?!\s*,?\s*[A-Za-z]+\s*,\s*India)/i);
     if (pinStateMatch) {
       const candidate = cleanWs(pinStateMatch[1]);
       if (candidate.length >= 3 && !/^(?:India|Pin|Code|Dist|District|Taluka|Sector|Road)$/i.test(candidate)) {
@@ -530,7 +567,20 @@ export function extractStructuredTenderMetadata(params: {
 
   // ─── A. IDENTITY & PROJECT INFORMATION ────────────────────────────────────
 
-  // 1. Name of Work
+  // 1. Name of Work (supports labeled prose, IFB table rows, BDS "The Project is for:", and quoted Project titles; rejects table column headers)
+  const isTableHeaderRow = (val: string): boolean => {
+    const lower = cleanWs(val).toLowerCase();
+    if (/^and\s+site\b/.test(lower)) return true;
+    const headerHits = [
+      /\bestimated\s+cost\s+of\s+work\b/.test(lower),
+      /\bcompletion\s+period\b/.test(lower),
+      /\bvalidity\s+period\s+of\s+bids?\b/.test(lower),
+      /\bprice\s+of\s+bidding\s+document\b/.test(lower),
+      /\bamount\s+of\s+bid\s+security\b/.test(lower),
+    ].filter(Boolean).length;
+    return headerHits >= 2;
+  };
+
   let nameOfWork = makeMissingField('name_of_work', 'Name of Work');
   for (const [pg, txt] of pages) {
     const m =
@@ -538,9 +588,15 @@ export function extractStructuredTenderMetadata(params: {
         /Name\s+of\s+Work\s*[:\-–]\s*[“"']?(?:Bid\s+Documents\s+for\s*[“"']?(?:Name\s+of\s+Work\s*[:\-–]\s*)?)?([^”"']{25,1200}?)(?:[”"’']{1,2}|Estimated\s+Cost|2\.\s*Name\s+of\s+Employer|\b6\s+Estimated\s+Contract|Taluka\s*[:\-–]|Department\s*[:\-–]|CLAUSE\s+\d|$)/i
       ) ||
       txt.match(
-        /(?:Work\s+Description|Description\s+of\s+Work)\s*[:\-–]\s*([^\n]{25,900}?)(?=\s+(?:Estimated|Department|Tender\s+Ref|NIT|CLAUSE\s+\d)|$)/i
+        /\bName\s+of\s+Project\s*[:\-–]?\s*[“"']([^”"']{25,1200}?)[”"']/i
+      ) ||
+      txt.match(
+        /\bName\s+of\s+work\s+([A-Z][^\n]{25,900}?)(?=\s+\d+\s+(?:Approximate\s+)?Estimated\b|\s+Approximate\s+estimated\b|\s+Estimated\s+(?:Cost|Contract|Value)\b|\s+Bid\s+security\b|$)/i
+      ) ||
+      txt.match(
+        /(?:The\s+Project\s+is\s+for|Work\s+Description|Description\s+of\s+Work)\s*[:\-–]\s*([^\n]{25,900}?)(?=\s+(?:\d+\.\s*ITB|Estimated|Department|Tender\s+Ref|NIT|CLAUSE\s+\d|Joint\s+Venture)|$)/i
       );
-    if (m && cleanWs(m[1]).length >= 25) {
+    if (m && cleanWs(m[1]).length >= 25 && !isFormTemplatePlaceholder(m[1], m[0]) && !isTableHeaderRow(m[1])) {
       const val = cleanWs(m[1]).replace(/^[“"‘']+|[”"’'.\s]+$/g, '');
       nameOfWork = makeVerifiedField('name_of_work', 'Name of Work', val, val, pg, m[0], {
         sourceClause: detectSourceClauseLabel(txt, m.index, pg),
@@ -550,12 +606,15 @@ export function extractStructuredTenderMetadata(params: {
     }
   }
 
-  // 2. Tender / NIT / Bid Reference Number
+  // 2. Tender / NIT / NIB / Contract Identification Reference Number
   let tenderNoticeNumber = makeMissingField('tender_notice_number', 'Tender Notice No. / Ref');
   for (const [pg, txt] of pages) {
     const m =
       txt.match(
-        /(?:Tender\s+Reference\s+No\.?|Bid\s+Reference\s+No\.?|NIB\s+No\.?|NIT\s+No\.?)\s*[:\-–]\s*([A-Za-z0-9/.,\-_]{4,80})(?=\s+(?:Project|Department|Name|Date|Estimated|CLAUSE)|$)/i
+        /(?:Contract\s+Identification\s+(?:Number|No\.?)|Bid\s+Identification\s+(?:Number|No\.?)|RFP\s+(?:Reference\s+)?No\.?|IFB\s+No\.?)\s*[:\-–]\s*([A-Za-z0-9][A-Za-z0-9/.,\-_\s]{3,80}?)(?=\s+(?:Request\s+for|Project|Department|Name|Date|Estimated|Tender\s+for|Invitation|CLAUSE)|$)/i
+      ) ||
+      txt.match(
+        /(?:Tender\s+Reference\s+No\.?|Bid\s+Reference\s+No\.?|Notice\s+Inviting\s+Bid\s+No\.?|NIB\s+No\.?|NIT\s+No\.?)\s*[:\-–]?\s*([A-Za-z0-9][A-Za-z0-9/.,\-_]{3,80})(?=\s+(?:Project|Department|Name|Date|Estimated|CLAUSE|\d+\.\s)|\.|\s|$)/i
       ) ||
       txt.match(
         /(?:E-?Tender\s+Notice\s+No\.?,?\s*[\w./-]+\s*(?:of\s*\d{4}[-–]\d{2,4})?|Tender\s+Notice\s+No\.?\s*[:\-–]?\s*([A-Za-z0-9/.,\-\s]{3,60}?)(?=\s+\d+\s+Name\s+of|\s+Name\s+of|$))/i
@@ -565,9 +624,11 @@ export function extractStructuredTenderMetadata(params: {
       const rawRef = rawOriginal
         .replace(/No\.,/gi, 'No.')
         .replace(/No,\./gi, 'No. ')
+        .replace(/\s*\/\s*/g, '/')
+        .replace(/(\d{4})\s*[-–]\s*(\d{2,4})/g, '$1-$2')
         .replace(/\s+/g, ' ')
         .trim();
-      if (rawRef.length >= 4 && !/^as\s+per/i.test(rawRef)) {
+      if (rawRef.length >= 4 && !/^as\s+per/i.test(rawRef) && !isFormTemplatePlaceholder(rawRef, m[0])) {
         const isIncomplete = /^of\s+\d{4}(?:[-–]\d{2,4})?$/i.test(rawRef);
         const wasNormalized = rawRef !== rawOriginal;
         tenderNoticeNumber = makeVerifiedField(
@@ -597,30 +658,49 @@ export function extractStructuredTenderMetadata(params: {
     }
   }
 
-  // 3. Department / Procuring Entity / Employer
+  // 3. Department / Procuring Entity / Employer (rejects bidder-fillable form placeholders)
   let departmentOrAuthority = makeMissingField('department_or_authority', 'Department / Employer');
   for (const [pg, txt] of pages) {
-    const m =
-      txt.match(/Department\s+Name\s*[:\-–]?\s*([A-Za-z0-9 &.,()-]{5,140}?)(?=\s+\d+\s+Circle|\s+Circle\/Division|\s+CLAUSE\s+\d|$)/i) ||
-      txt.match(/(?:Department|Procuring\s+Entity|Name\s+of\s+Employer|Employer)\s*[:\-–]\s*([A-Za-z0-9 &.,()-]{5,140}?)(?=\s+(?:\d+\.\s*Name|Address|CLAUSE\s+\d|SECTION\s+\d|Circle\/Division|Project\s+Name)|$)/i);
-    if (m) {
-      const val = cleanWs(m[1]).replace(/[,.\s]+$/, '');
-      if (val.length >= 5) {
+    const candidates: Array<{ raw: string; val: string; idx: number }> = [];
+    const mDept = txt.match(/Department\s+Name\s*[:\-–]?\s*([A-Za-z0-9 &.,()-]{5,140}?)(?=\s+\d+\s+Circle|\s+Circle\/Division|\s+CLAUSE\s+\d|$)/i);
+    if (mDept) candidates.push({ raw: mDept[0], val: mDept[1], idx: mDept.index ?? 0 });
+
+    const mInvites = txt.match(/\bThe\s+([A-Z][A-Za-z0-9 &.,()-]{4,120}?)\s+invites\s+(?:online\s+)?bids\s+for\b/);
+    if (mInvites) candidates.push({ raw: mInvites[0], val: mInvites[1], idx: mInvites.index ?? 0 });
+
+    const mEmpIs = txt.match(/The\s+Employer\s+is\s*[:\-–]\s*([A-Za-z0-9 &.,()-]{5,140}?)(?=\s+(?:\d+\s*(?:st|nd|rd|th)\s+Floor\b|Block\s+No\.?|Address\b|Fax\b|Phone\b|Corporate\b|CIN\b|E-?mail\b|2\.\s*ITB)|$)/i);
+    if (mEmpIs) candidates.push({ raw: mEmpIs[0], val: mEmpIs[1], idx: mEmpIs.index ?? 0 });
+
+    const mLabeled = txt.match(/(?:Department|Procuring\s+Entity|Name\s+of\s+Employer|Employer)\s*[:\-–]\s*([A-Za-z0-9 &.,()-]{5,140}?)(?=\s+(?:\d+\.\s*Name|Address|CLAUSE\s+\d|SECTION\s+\d|Circle\/Division|Project\s+Name|\d+\s*(?:st|nd|rd|th)\s+Floor)|$)/i);
+    if (mLabeled) candidates.push({ raw: mLabeled[0], val: mLabeled[1], idx: mLabeled.index ?? 0 });
+
+    const mHeaderDept = txt.match(
+      /\b((?:Public\s+Health\s+Engineering\s+Department|Public\s+Works\s+Department|Water\s+Resources\s+Department|Irrigation\s+Department|Municipal\s+Corporation|Urban\s+Development\s+Authority)(?:[,\s]+(?:Region\s+)?[A-Za-z][A-Za-z\s-]{2,45}?)?)(?=\s+(?:Notice\s+Inviting|NIB\b|NIT\b|Ph\.?\s*No|E-?mail|Email|S\.?\s*No|Date\b|Invitation|$))/i
+    );
+    if (mHeaderDept) candidates.push({ raw: mHeaderDept[0], val: mHeaderDept[1], idx: mHeaderDept.index ?? 0 });
+
+    for (const cand of candidates) {
+      const surrounding = txt.slice(Math.max(0, cand.idx - 90), Math.min(txt.length, cand.idx + cand.raw.length + 60));
+      const val = cleanWs(cand.val)
+        .replace(/\(\s+([A-Za-z0-9]+)\s+\)/g, '($1)')
+        .replace(/[,.\s]+$/, '');
+      if (val.length >= 5 && !isFormTemplatePlaceholder(val, surrounding)) {
         departmentOrAuthority = makeVerifiedField(
           'department_or_authority',
           'Department / Employer',
           val,
           val,
           pg,
-          m[0],
+          cand.raw,
           {
-            sourceClause: detectSourceClauseLabel(txt, m.index, pg),
+            sourceClause: detectSourceClauseLabel(txt, cand.idx, pg),
             provenanceType: 'EXPLICITLY_STATED',
           }
         );
         break;
       }
     }
+    if (departmentOrAuthority.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT') break;
   }
 
   // 4. Circle / Division
@@ -792,6 +872,67 @@ export function extractStructuredTenderMetadata(params: {
     }
   }
 
+  // Strategy E: Generic "District <Name>" or "in <Location/Region>" inside verified Name of Work / Project Name
+  if (projectLocation.extractionStatus === 'NOT_FOUND_IN_DOCUMENT' && nameOfWork.extractedValue) {
+    const workText = String(nameOfWork.extractedValue);
+    const distInWorkMatch =
+      workText.match(/\bDistrict\s+([A-Z][A-Za-z &,-]{2,50}?)(?=\s+(?:including|under|from|for|with|in|on|based|and\s+\d)|[,.)]|$)/) ||
+      workText.match(/\b([A-Z][A-Za-z]+(?:\s*,\s*[A-Z][A-Za-z]+)*(?:\s*&\s*[A-Z][A-Za-z]+)?)\s+Districts?\b/);
+    if (distInWorkMatch) {
+      const candidateLoc = cleanWs(distInWorkMatch[0]).replace(/[,.\s]+$/, '');
+      const appendedState = Boolean(
+        documentState && !candidateLoc.toLowerCase().includes(documentState.toLowerCase())
+      );
+      const fullLoc = appendedState && documentState ? `${candidateLoc}, ${documentState}` : candidateLoc;
+      projectLocation = makeVerifiedField(
+        'project_location',
+        'Project Location',
+        fullLoc,
+        fullLoc,
+        nameOfWork.sourcePage,
+        distInWorkMatch[0],
+        {
+          sourceClause: nameOfWork.sourceClause || 'Tender Scope',
+          provenanceType: appendedState ? 'NORMALIZED' : 'EXPLICITLY_STATED',
+          rawPrintedText: candidateLoc,
+          normalizedValue: appendedState ? fullLoc : null,
+        }
+      );
+    }
+  }
+  if (projectLocation.extractionStatus === 'NOT_FOUND_IN_DOCUMENT' && nameOfWork.extractedValue) {
+    const workText = String(nameOfWork.extractedValue);
+    const inLocMatch = workText.match(
+      /\bin\s+([A-Z][A-Za-z0-9 &.,()/-]{4,95}?)(?=\s+(?:on\s+EPC\b|for\s+the\b|with\s+(?:Pumping|Operation|Comprehensive)|under\b|including\b)|$)/
+    );
+    if (inLocMatch) {
+      const candidateLoc = cleanWs(inLocMatch[1]).replace(/[,.\s]+$/, '');
+      const isNonGeo = /^(?:accordance|respect|terms|line|connection|compliance|addition|excess|case|lieu|view|pursuance|favour|favor|detail|full|part|advance|writing|duplicate|triplicate|physical|electronic|online|crore|lakhs?|lacs?|inr|rs\.?|months?|years?|days?|percent)\b/i.test(
+        candidateLoc
+      );
+      if (candidateLoc.length >= 4 && !isNonGeo && !isFormTemplatePlaceholder(candidateLoc)) {
+        const appendedState = Boolean(
+          documentState && !candidateLoc.toLowerCase().includes(documentState.toLowerCase())
+        );
+        const fullLoc = appendedState && documentState ? `${candidateLoc}, ${documentState}` : candidateLoc;
+        projectLocation = makeVerifiedField(
+          'project_location',
+          'Project Location',
+          fullLoc,
+          fullLoc,
+          nameOfWork.sourcePage,
+          inLocMatch[0],
+          {
+            sourceClause: nameOfWork.sourceClause || 'Tender Scope',
+            provenanceType: appendedState ? 'NORMALIZED' : 'EXPLICITLY_STATED',
+            rawPrintedText: candidateLoc,
+            normalizedValue: appendedState ? fullLoc : null,
+          }
+        );
+      }
+    }
+  }
+
   // 7. Source-backed Project Category (STRICTLY DERIVED — distinguishes pure O&M vs EPC+O&M vs EPC vs Solar)
   let projectCategoryFromDocument = makeMissingField('project_category', 'Project Category / Type');
   const scopeSource = nameOfWork.extractedValue
@@ -808,7 +949,7 @@ export function extractStructuredTenderMetadata(params: {
       /comprehensive\s+o\s*&\s*m|operation\s*(?:&|and)\s*maintenance|\bo\s*&\s*m\b/i.test(scopeLower);
     const hasSolar = /solar\s+(?:water\s+)?pump|photovoltaic/i.test(scopeLower);
     const hasWaterSupply =
-      /water\s+supply\s+scheme|\brwss\b|rising\s+main\s+pipeline|intake\s+well|water\s+treatment\s+plant|\bwtp\b|water\s+supply/i.test(
+      /water\s+supply\s+scheme|\brwss\b|\buwss\b|drinking\s+water\s+supply|rising\s+main\s+pipeline|intake\s+well|water\s+treatment\s+plant|\bwtp\b|water\s+supply|water\s+storage\s+reservoir|raw\s+water\s+storage|raw\s+water\s+reservoir|pumping\s+station/i.test(
         scopeLower
       );
     const hasSewerage = /sewerage|\bstp\b|underground\s+drainage/i.test(scopeLower);
@@ -865,9 +1006,12 @@ export function extractStructuredTenderMetadata(params: {
   }> = [];
   for (const [pg, txt] of pages) {
     const re =
-      /(?:Estimated\s+(?:Contract\s+Value|Project\s+Cost|Tender\s+Value|Cost(?:\s+of\s+Work)?|Value)\s*(?:\(INR\))?\s*[:\-–]?\s*(?:Rs\.?\s*)?(?:₹\s*)?(?:INR\s*)?([\d.,]+)(?:\s*(Cr(?:ore)?s?|Lakhs?|Lacs?))?)/gi;
+      /(?:(?:Approximate\s+)?Estimated\s+(?:Contract\s+Value|Project\s+Cost|Tender\s+Value|Cost(?:\s+of\s+Works?)?|Value(?:\s+of\s+Works?)?)\s*(?:\(\s*INR\s*\))?\s*(?:(?:Excluding|Including)\s+GST\.?\s*)?[:\-–]?\s*(?:Rs\.?\s*)?(?:₹\s*)?(?:INR\s*)?([\d.,]+)(?:\s*(Cr(?:ore)?s?|Lakhs?|Lacs?))?)/gi;
     let m: RegExpExecArray | null;
     while ((m = re.exec(txt)) !== null) {
+      // Reject percentage-of-estimated-cost qualification thresholds (e.g. "30% of estimated cost Rs. 494.56 Cr")
+      const prefix = txt.slice(Math.max(0, m.index - 24), m.index);
+      if (/\d+\s*%\s*of\s+(?:the\s+)?$/i.test(prefix)) continue;
       const parsed = parseIndianRupeeAmountDetailed(m[1], m[2]);
       if (parsed.amount && parsed.amount >= 100000) {
         estCostCandidates.push({
@@ -911,44 +1055,81 @@ export function extractStructuredTenderMetadata(params: {
   );
 
   // 9–11. Bid Capacity (Minimum Required, Arbitrary Formula, Variables A/N/B + Countersignature/Escalation)
+  // Prefer authoritative tender specification pages over bidder-submission letterhead templates (e.g., APPENDIX forms).
   let minimumBidCapacity = makeMissingField('minimum_bid_capacity', 'Minimum Required Bid Capacity');
   let bidCapacityFormula = makeMissingField('bid_capacity_formula', 'Bid Capacity Formula');
   let bidCapacityVariables = makeMissingField('bid_capacity_variables', 'Bid Capacity Variables (A, N, B)');
 
-  for (const [pg, txt] of pages) {
+  const isBidderTemplatePage = (pageTxt: string): boolean =>
+    /to\s+be\s+(?:prepared|submitted)\s+on\s+the\s+letterhead\s+of\s+the\s+bidder|format\s+for\s+(?:calculation|assessment)\s+of\s+(?:available\s+)?bid\s+capacity/i.test(
+      pageTxt
+    );
+
+  const scoreBidCapPage = (pg: number, pageTxt: string): number => {
+    let score = 0;
+    const prevTxt = pageMap.get(pg - 1) || '';
+    const nextTxt = pageMap.get(pg + 1) || '';
+    const combined = `${pageTxt} ${nextTxt}`;
+    if (isBidderTemplatePage(pageTxt) || isBidderTemplatePage(prevTxt)) score -= 10;
+    if (/(?:Assessed\s+)?Available\s+Bid\s+Capacity\s*=/i.test(combined)) score += 5;
+    const varHits = [/\bA\s*=/i.test(combined), /\bN\s*=/i.test(combined), /\bB\s*=/i.test(combined)].filter(Boolean).length;
+    score += varHits * 3;
+    return score;
+  };
+
+  const bidCapOrderedPages = [...pages]
+    .filter(([, t]) => /\bavailable\s+bid\s+capacity\b|\bbidding\s+capacity\b|\bbid\s+capacity\b/i.test(t))
+    .sort((a, b) => scoreBidCapPage(b[0], b[1]) - scoreBidCapPage(a[0], a[1]) || a[0] - b[0]);
+
+  for (const [pg, txt] of bidCapOrderedPages) {
     if (!/\bavailable\s+bid\s+capacity\b|\bbidding\s+capacity\b|\bbid\s+capacity\b/i.test(txt)) continue;
     const nextTxt = pageMap.get(pg + 1) || '';
     const combined = `${txt} ${nextTxt}`;
     const detectedClause = detectSourceClauseLabel(txt, txt.search(/\b(?:available\s+)?bid(?:ding)?\s+capacity\b/i), pg);
 
-    const minCapMatch = txt.match(
-      /(?:bid(?:ding)?|bidder(?:'s)?)\s+capacity\s+(?:of\s+any\s+(?:tender\/?\s*)?Bidder\s+)?(?:is\s+required\s+to\s+be|shall\s+be)\s+(?:more\s+than\s+or\s+equal\s+to|at\s+least|not\s+less\s+than)\s+(?:the\s+estimated\s+cost\s+of\s+the\s+work\s*)?(?:i\.e\.?\s*)?(?:Rs\.?\s*)?(?:₹\s*)?(?:INR\s*)?([\d.,]+)?(?:\s*(Cr(?:ore)?s?|Lakhs?|Lacs?))?/i
-    );
+    const minCapMatch =
+      txt.match(
+        /(?:bid(?:ding)?|bidder(?:'s)?)\s+capacity\s+(?:of\s+(?:any\s+(?:tender\/?\s*)?|the\s+)Bidder\s+)?(?:calculated[\s\S]{0,90}?)?(?:is\s+required\s+to\s+be|shall\s+(?:not\s+be\s+less\s+than|be)|should\s+be|is)\s+(?:(?:more\s+than(?:\s+or\s+equal\s+to)?|at\s+least(?:\s+equal\s+to)?|not\s+less\s+than|equal\s+to)\s+)?(?:the\s+)?(?:(?:approximate\s+)?estimated\s+(?:project\s+|contract\s+)?(?:cost|value)(?:\s+of\s+the\s+works?)?|bid\s+cost(?:\s+of\s+(?:the\s+)?works?)?|project\s+cost)\s*(?:i\.e\.?\s*)?(?:Rs\.?\s*)?(?:₹\s*)?(?:INR\s*)?([\d.,]+)?(?:\s*(Cr(?:ore)?s?|Lakhs?|Lacs?))?/i
+      ) ||
+      txt.match(
+        /(?:bid(?:ding)?|bidder(?:'s)?)\s+capacity\s+(?:of\s+any\s+(?:tender\/?\s*)?Bidder\s+)?(?:is\s+required\s+to\s+be|shall\s+be|should\s+be)\s+(?:more\s+than(?:\s+or\s+equal\s+to)?|at\s+least|not\s+less\s+than)\s+(?:Rs\.?\s*|₹\s*|INR\s*)([\d.,]+)(?:\s*(Cr(?:ore)?s?|Lakhs?|Lacs?))?/i
+      );
     if (minCapMatch && minimumBidCapacity.extractionStatus === 'NOT_FOUND_IN_DOCUMENT') {
       const amt = minCapMatch[1] ? parseIndianRupeeAmount(minCapMatch[1], minCapMatch[2]) : null;
-      const disp = amt
-        ? `>= Estimated Cost (${formatIndianCurrencyWithCr(amt)})`
+      const derivedEstAmt =
+        !amt &&
+        /(?:estimated\s+(?:project\s+|contract\s+)?(?:cost|value)|bid\s+cost|project\s+cost)/i.test(minCapMatch[0]) &&
+        typeof estimatedProjectCost.extractedValue === 'number'
+          ? estimatedProjectCost.extractedValue
+          : null;
+      const effectiveAmt = amt ?? derivedEstAmt;
+      const disp = effectiveAmt
+        ? `>= Estimated Cost (${formatIndianCurrencyWithCr(effectiveAmt)})`
         : cleanWs(minCapMatch[0]);
       minimumBidCapacity = makeVerifiedField(
         'minimum_bid_capacity',
         'Minimum Required Bid Capacity',
-        amt ?? disp,
+        effectiveAmt ?? disp,
         disp,
         pg,
         minCapMatch[0],
         {
           sourceClause: detectedClause,
-          unitOrCurrency: amt ? 'INR' : null,
-          provenanceType: amt ? 'NORMALIZED' : 'EXPLICITLY_STATED',
+          unitOrCurrency: effectiveAmt ? 'INR' : null,
+          provenanceType: amt ? 'NORMALIZED' : derivedEstAmt ? 'DERIVED' : 'EXPLICITLY_STATED',
           rawPrintedText: cleanWs(minCapMatch[0]),
-          normalizedValue: amt ? disp : null,
+          normalizedValue: effectiveAmt ? disp : null,
+          isDerived: Boolean(derivedEstAmt),
+          derivationNote: derivedEstAmt
+            ? `Threshold derived from verified Estimated Cost (${formatIndianCurrencyWithCr(derivedEstAmt)}) per clause wording "${cleanWs(minCapMatch[0])}".`
+            : null,
         }
       );
     }
 
     // Extract ANY printed bid-capacity equation (not restricted to [(A × N × k) - B])
     const formulaMatch = combined.match(
-      /(?:Assessed\s+)?Available\s+Bid\s+Capacity\s*=\s*([^\n]{5,90}?)(?=\s+Where\b|\s+A\s*=|\s+Note\b|\.(?:\s|$)|$)/i
+      /(?:(?:Assessed\s+)?Available\s+)?Bid(?:ding)?\s+Capacity\s*=\s*([^\n]{5,90}?)(?=\s+Where\b|\s+Must\s+meet\b|\s+A\s*=|\s+Note\b|\s+\d+\.\s+[A-Z]|\.(?:\s|$)|$)/i
     );
     if (formulaMatch && bidCapacityFormula.extractionStatus === 'NOT_FOUND_IN_DOCUMENT') {
       const rawExpr = cleanWs(formulaMatch[1]);
@@ -976,12 +1157,12 @@ export function extractStructuredTenderMetadata(params: {
       );
     }
 
-    const aDef = combined.match(/\bA\s*=\s*[\s\S]{10,240}?\.(?=\s|$)/i);
+    const aDef = combined.match(/\bA\s*=\s*[\s\S]{10,420}?(?:\.(?=\s|$)|(?=\s+N\s*=|\s+B\s*=))/i);
     const nDef = combined.match(
-      /\bN\s*=\s*[\s\S]{5,180}?(?:\(\s*[\d.]+\s*Years?\s*\)\s*i\.e\.,?\s*N\s*=\s*[\d.]+|\.(?=\s+[A-Z]|\s*$))/i
+      /\bN\s*=\s*[\s\S]{5,200}?(?:\(\s*[\d.]+\s*Years?\s*\)\s*i\.e\.,?\s*N\s*=\s*[\d.]+|\(\s*N\s*=\s*[\d.]+\s*\)|(?=\s+\d+\.\s+[A-Z])|(?=\s+B\s*=)|\.(?=\s+[A-Z]|\s*$))/i
     );
     const bDef = combined.match(
-      /\bB\s*=\s*[\s\S]{10,260}?(?:\d+(?:\.\d+)?\s*Years?\s*(?:\([^)]+\))?\.?|\.(?=\s+[A-Z]|\s*$)|(?=\s+N\s*=))/i
+      /\bB\s*=\s*[\s\S]{10,280}?(?:\d+(?:\.\d+)?\s*(?:Years?|Months?)\s*(?:\([^)]+\))?\.?|\.(?=\s+[A-Z]|\s*$)|(?=\s+N\s*=|\s+\d+\.\s+[A-Z]|\s+Note\b))/i
     );
     const counterSignDef = combined.match(
       /countersigned\s+by\s+(?:the\s+)?officer\s+not\s+below\s+the\s+rank\s+of\s+[^.]{5,80}\./i
@@ -1011,18 +1192,19 @@ export function extractStructuredTenderMetadata(params: {
       );
     }
     if (
-      minimumBidCapacity.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT' ||
-      bidCapacityFormula.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT'
+      minimumBidCapacity.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT' &&
+      bidCapacityFormula.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT' &&
+      bidCapacityVariables.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT'
     ) {
       break;
     }
   }
 
-  // 12. Annual Turnover Requirement (supports raw rupees AND Crores/Lakhs)
+  // 12. Annual Turnover Requirement (supports raw rupees, Crores/Lakhs, AND percentage of Estimated Cost)
   let annualTurnoverRequirement = makeMissingField('annual_turnover_requirement', 'Annual Turnover Requirement');
   for (const [pg, txt] of pages) {
     const m = txt.match(
-      /(?:minimum|average)\s+annual\s+(?:financial\s+)?turnover[\s\S]{0,180}?(?:Rs\.?\s*)?(?:₹\s*)?(?:INR\s*)?([\d.,]+)\s*(Cr(?:ore)?s?|Lakhs?|Lacs?)?[^.]{0,260}\./i
+      /(?:minimum|average)\s+annual\s+(?:financial\s+|construction\s+)?turnover[\s\S]{0,180}?(?:Rs\.?\s*)?(?:₹\s*)?(?:INR\s*)?([\d.,]+)\s*(Cr(?:ore)?s?|Lakhs?|Lacs?)?[^.]{0,260}\./i
     );
     if (m) {
       const amt = parseIndianRupeeAmount(m[1], m[2]);
@@ -1047,6 +1229,44 @@ export function extractStructuredTenderMetadata(params: {
           }
         );
         break;
+      }
+    }
+  }
+  if (annualTurnoverRequirement.extractionStatus === 'NOT_FOUND_IN_DOCUMENT') {
+    const estCostNumForTurnover =
+      typeof estimatedProjectCost.extractedValue === 'number' ? estimatedProjectCost.extractedValue : null;
+    for (const [pg, txt] of pages) {
+      const mPct = txt.match(
+        /(?:Minimum\s+Average\s+Annual\s+(?:Construction\s+)?Turnover\s*(?:\(MAAT\))?|Average\s+Annual\s+(?:Financial\s+|Construction\s+)?Turnover)[\s\S]{0,180}?([\d.]+)\s*%\s*of\s+(?:the\s+)?(?:Estimated\s+(?:Project\s+|Contract\s+)?(?:Cost|Value)|Contract\s+Value)[^.\n]{0,140}\.?/i
+      );
+      if (mPct) {
+        const pct = Number(mPct[1]);
+        if (Number.isFinite(pct) && pct > 0 && pct <= 500) {
+          const derivedAmt = estCostNumForTurnover ? (estCostNumForTurnover * pct) / 100 : null;
+          const disp = derivedAmt
+            ? `${pct}% of Estimated Cost (Derived: ${formatIndianCurrencyWithCr(derivedAmt)})`
+            : `${pct}% of Estimated Cost`;
+          annualTurnoverRequirement = makeVerifiedField(
+            'annual_turnover_requirement',
+            'Annual Turnover Requirement',
+            derivedAmt ?? `${pct}% of Estimated Cost`,
+            disp,
+            pg,
+            mPct[0],
+            {
+              sourceClause: detectSourceClauseLabel(txt, mPct.index, pg),
+              unitOrCurrency: derivedAmt ? 'INR' : '%',
+              provenanceType: derivedAmt ? 'DERIVED' : 'EXPLICITLY_STATED',
+              rawPrintedText: cleanWs(mPct[0]),
+              normalizedValue: derivedAmt ? disp : null,
+              isDerived: Boolean(derivedAmt),
+              derivationNote: derivedAmt
+                ? `Calculated as ${pct}% of verified Estimated Cost (${formatIndianCurrencyWithCr(estCostNumForTurnover!)}).`
+                : null,
+            }
+          );
+          break;
+        }
       }
     }
   }
@@ -1104,10 +1324,54 @@ export function extractStructuredTenderMetadata(params: {
     () => makeMissingField('emd_bid_security', 'EMD / Bid Security')
   );
   const emdBidSecurity: TenderMetadataField = (() => {
-    if (
-      emdBidSecurityRaw.extractionStatus === 'NOT_FOUND_IN_DOCUMENT' ||
-      (emdBidSecurityRaw.conflictingValues && emdBidSecurityRaw.conflictingValues.length > 1)
-    ) {
+    if (emdBidSecurityRaw.extractionStatus === 'NOT_FOUND_IN_DOCUMENT') {
+      // Fallback: detect multi-tier conditional EMD / Bid Security clauses (e.g. 0.5% enlisted vs 2.0% other/JV)
+      for (const [pg, txt] of pages) {
+        if (!/\bbid\s+security\b|\bearnest\s+money\b|\bemd\b/i.test(txt)) continue;
+        const tierRe =
+          /(?:(?:equal\s+to|of)\s+|(?:^|[\s;(])(?:[ivx]{1,4}\)|\([a-z0-9]+\))\s*)([\d.]+)\s*%\s*of\s+(?:the\s+)?(?:estimated|project)\s+cost[^\n]{0,35}?(?:i\.e\.?|:)\s*(?:Rs\.?\s*|₹\s*|INR\s*)([\d.,]+)(?:\s*(Cr(?:ore)?s?|Lakhs?|Lacs?))?/gi;
+        const tiers: Array<{ pct: string; amt: number; raw: string }> = [];
+        let tmMatch: RegExpExecArray | null;
+        while ((tmMatch = tierRe.exec(txt)) !== null) {
+          const amt = parseIndianRupeeAmount(tmMatch[2], tmMatch[3]);
+          if (amt && amt >= 10000) {
+            if (!tiers.some((t) => Math.abs(t.amt - amt) < 1 && t.pct === tmMatch![1])) {
+              tiers.push({ pct: tmMatch[1], amt, raw: cleanWs(tmMatch[0]) });
+            }
+          }
+        }
+        if (tiers.length > 0) {
+          const summary = tiers
+            .map((t) => `${t.pct}% = ${formatIndianCurrencyWithCr(t.amt)}`)
+            .join(' | ');
+          const rawCombined = tiers.map((t) => t.raw).join(' ; ');
+          return makeVerifiedField(
+            'emd_bid_security',
+            'EMD / Bid Security',
+            tiers.length === 1 ? tiers[0].amt : summary,
+            tiers.length > 1
+              ? `Multi-tier conditional Bid Security: ${summary} [NEEDS HUMAN REVIEW — applicability depends on bidder enlistment/JV status]`
+              : summary,
+            pg,
+            rawCombined,
+            {
+              sourceClause: detectSourceClauseLabel(txt, txt.search(/\bbid\s+security\b|\bemd\b/i), pg),
+              unitOrCurrency: 'INR',
+              status: tiers.length > 1 ? 'NEEDS_HUMAN_REVIEW' : 'VERIFIED',
+              provenanceType: tiers.length > 1 ? 'NEEDS_HUMAN_REVIEW' : 'NORMALIZED',
+              rawPrintedText: rawCombined,
+              normalizedValue: summary,
+              discrepancyNote:
+                tiers.length > 1
+                  ? `Tender specifies ${tiers.length} conditional Bid Security tiers (${summary}); confirm applicable bidder tier before submission.`
+                  : null,
+            }
+          );
+        }
+      }
+      return emdBidSecurityRaw;
+    }
+    if (emdBidSecurityRaw.conflictingValues && emdBidSecurityRaw.conflictingValues.length > 1) {
       return emdBidSecurityRaw;
     }
     const emdAmt = typeof emdBidSecurityRaw.extractedValue === 'number' ? emdBidSecurityRaw.extractedValue : null;
@@ -1154,7 +1418,7 @@ export function extractStructuredTenderMetadata(params: {
     };
   })();
 
-  // 14. Tender Fee / Bid Document Fee
+  // 14. Tender Fee / Bid Document Fee (prose + multi-column NIB summary table support)
   const feeCandidates: Array<{
     amountInr: number;
     sourcePage: number;
@@ -1164,7 +1428,7 @@ export function extractStructuredTenderMetadata(params: {
   }> = [];
   for (const [pg, txt] of pages) {
     const re =
-      /(?:Bid\s+Document\s+Fee\s*\/\s*Bid\s+Processing\s+Fees?\s*\/\s*Tender\s+Fee|Tender\s+(?:Document\s+)?Fee|Bid\s+Document\s+Fee|Cost\s+of\s+(?:Tender|Bid)\s+Document)\s*[:\-–]?\s*(?:Rs\.?\s*)?(?:₹\s*)?(?:INR\s*)?([\d.,]+)\/?-?/gi;
+      /(?:Bid\s+Document\s+Fee\s*\/\s*Bid\s+Processing\s+Fees?\s*\/\s*Tender\s+Fee|Tender\s+Fee\s*\/\s*Processing\s+Fee|Tender\s+(?:Document\s+)?Fee|Bid\s+Document\s+Fee|Price\s+of\s+Bidding\s+Document|Cost\s+of\s+(?:Tender\s+|Bid\s+)?Document)\s*(?:\(\s*INR\s*\))?\s*(?:(?:Including|Excluding)\s+GST\.?\s*)?[:\-–]?\s*(?:Rs\.?\s*)?(?:₹\s*)?(?:INR\s*)?([\d.,]+)\s*\/?\s*-?/gi;
     let m: RegExpExecArray | null;
     while ((m = re.exec(txt)) !== null) {
       const amt = parseIndianRupeeAmount(m[1]);
@@ -1176,6 +1440,22 @@ export function extractStructuredTenderMetadata(params: {
           sourceExcerpt: m[0],
           rawPrintedText: cleanWs(m[0]),
         });
+      }
+    }
+    // Multi-column NIB summary table row: "<base> /- +18% GST = <total> /-"
+    if (feeCandidates.length === 0 && /Price\s+of\s+Bidding\s+Document|Cost\s+of\s+(?:Tender|Bid)\s+Document/i.test(txt)) {
+      const mGstFee = txt.match(/([\d,]+)\s*\/?\s*-?\s*\+\s*\d+\s*%\s*GST\s*=\s*([\d,]+)\s*\/?\s*-?/i);
+      if (mGstFee) {
+        const totalAmt = parseIndianRupeeAmount(mGstFee[2]);
+        if (totalAmt && totalAmt >= 500 && totalAmt <= 1000000) {
+          feeCandidates.push({
+            amountInr: totalAmt,
+            sourcePage: pg,
+            sourceClause: detectSourceClauseLabel(txt, mGstFee.index, pg),
+            sourceExcerpt: mGstFee[0],
+            rawPrintedText: cleanWs(mGstFee[0]),
+          });
+        }
       }
     }
   }
@@ -1193,14 +1473,15 @@ export function extractStructuredTenderMetadata(params: {
   let securityDepositPbg = makeMissingField('security_deposit_pbg', 'Security Deposit / PBG');
   for (const [pg, txt] of pages) {
     const pctMatch = txt.match(
-      /(?:Security\s+Deposit|Performance\s+(?:Bank\s+)?(?:Security|Guarantee))\s*(?:shall\s+be|is|of|@)\s*([\d.]+)\s*%\s*[^.]{0,120}\./i
+      /(?:Security\s+Deposit|Performance\s+(?:Bank\s+)?(?:Security|Guarantee))(?:\s*["”'’]?\))?\s*(?:shall\s+be|is|of|@|(?:for\s+an\s+amount\s+)?equal\s+to)\s*([\d.]+)\s*%\s*[^.]{0,140}\./i
     );
     if (pctMatch) {
+      const cleanedPbg = cleanWs(pctMatch[0]).replace(/["”'’]\)\s*/g, ' ');
       securityDepositPbg = makeVerifiedField(
         'security_deposit_pbg',
         'Security Deposit / PBG',
         `${pctMatch[1]}%`,
-        cleanWs(pctMatch[0]),
+        cleanedPbg,
         pg,
         pctMatch[0],
         {
@@ -1302,7 +1583,7 @@ export function extractStructuredTenderMetadata(params: {
     }
   }
 
-  // 16. Solvency Requirement
+  // 16. Solvency / Credit Facility Requirement
   let solvencyRequirement = makeMissingField('solvency_requirement', 'Solvency Certificate Requirement');
   for (const [pg, txt] of pages) {
     const mAmt = txt.match(
@@ -1346,6 +1627,68 @@ export function extractStructuredTenderMetadata(params: {
       break;
     }
   }
+  if (solvencyRequirement.extractionStatus === 'NOT_FOUND_IN_DOCUMENT') {
+    for (const [pg, txt] of pages) {
+      const mCredit = txt.match(
+        /(?:liquid\s+assets\s+and\/or\s+credit\s+facilities|credit\s+facilities\s+of\s+not\s+less\s+than)[\s\S]{0,120}?([\d.]+)\s*%\s*of\s+(?:the\s+)?(?:Estimated\s+(?:Project\s+|Contract\s+)?(?:Cost|Value)|Contract\s+Value)[^.\n]{0,120}\.?/i
+      );
+      if (mCredit) {
+        const pct = Number(mCredit[1]);
+        if (Number.isFinite(pct) && pct > 0 && pct <= 200) {
+          const derivedAmt = estValNum ? (estValNum * pct) / 100 : null;
+          const disp = derivedAmt
+            ? `Liquid Assets / Credit Facilities >= ${pct}% of Estimated Cost (Derived: ${formatIndianCurrencyWithCr(derivedAmt)})`
+            : `Liquid Assets / Credit Facilities >= ${pct}% of Estimated Cost`;
+          solvencyRequirement = makeVerifiedField(
+            'solvency_requirement',
+            'Solvency Certificate Requirement',
+            derivedAmt ?? `${pct}% of Estimated Cost`,
+            disp,
+            pg,
+            mCredit[0],
+            {
+              sourceClause: detectSourceClauseLabel(txt, mCredit.index, pg),
+              unitOrCurrency: derivedAmt ? 'INR' : '%',
+              provenanceType: derivedAmt ? 'DERIVED' : 'EXPLICITLY_STATED',
+              rawPrintedText: cleanWs(mCredit[0]),
+              normalizedValue: derivedAmt ? disp : null,
+              isDerived: Boolean(derivedAmt),
+              derivationNote: derivedAmt
+                ? `Calculated as ${pct}% of verified Estimated Cost (${formatIndianCurrencyWithCr(estValNum!)}).`
+                : null,
+            }
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  // 16b. Contractor Registration Class (generic IFB / NIT table row, preserving all OR alternatives)
+  let contractorRegistration = makeMissingField('contractor_registration', 'Contractor Registration Class');
+  for (const [pg, txt] of pages) {
+    const mReg = txt.match(
+      /Class\s+of\s+Registration(?:\s*\/\s*Category\s+of\s+contractor(?:\s+if\s+any)?)?\s*[:\-–]?\s*([^\n]{5,240}?)(?=\s+\d+\s+[A-Z]|\s+Eligibility\s+Criteria|\s+Note\s*[:\-–]|\s+Sr\.?\s*No\.?|$)/i
+    );
+    if (mReg) {
+      let val = cleanWs(mReg[1]).replace(/^if\s+(?=[A-Z]{2}\s+Class\b)/i, '').replace(/[,.\s]+$/, '');
+      if (val.length >= 4 && !isFormTemplatePlaceholder(val)) {
+        contractorRegistration = makeVerifiedField(
+          'contractor_registration',
+          'Contractor Registration Class',
+          val,
+          val,
+          pg,
+          mReg[0],
+          {
+            sourceClause: detectSourceClauseLabel(txt, mReg.index, pg),
+            provenanceType: 'EXPLICITLY_STATED',
+          }
+        );
+        break;
+      }
+    }
+  }
 
   // ─── C. TIMELINE & CONTRACT INFORMATION ───────────────────────────────────
 
@@ -1362,6 +1705,15 @@ export function extractStructuredTenderMetadata(params: {
       const mEnd = txt.match(
         /Bid\s+Document\s+Downloading\s+End\s+Date\s*[:\-–]?\s*([^\n]{3,60}?)(?=\s+\d+\s+Last|\s+Last\s+Date|$)/i
       );
+      const mIssue =
+        !mStart && !mEnd
+          ? txt.match(
+              /(?:Date\s+of\s+Issue\s+of\s+(?:Bid\s+Document|NIT|IFB)|Issue\s+Date)\s*[:\-–]?\s*(\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}(?:\s+(?:at\s+)?[\d:.]+\s*(?:Hrs|IST|AM|PM))?)/i
+            ) ||
+            txt.match(
+              /Time\s+Period\s+for\s+Downloading\s+of\s+(?:Tender|Bid)\s+Document\s*[:\-–]?\s*([^\n]{8,95}?)(?=\s+\d+\s+[A-Z]|$)/i
+            )
+          : null;
       if (mStart || mEnd) {
         const sVal = mStart ? cleanWs(mStart[1]) : 'Not stated';
         const eVal = mEnd ? cleanWs(mEnd[1]) : 'Not stated';
@@ -1381,6 +1733,20 @@ export function extractStructuredTenderMetadata(params: {
             provenanceType: 'EXPLICITLY_STATED',
           }
         );
+      } else if (mIssue) {
+        const disp = `Issue Date: ${cleanWs(mIssue[1])}`;
+        publishOrDownloadPeriod = makeVerifiedField(
+          'publish_download_period',
+          'Document Download Period',
+          disp,
+          disp,
+          pg,
+          mIssue[0],
+          {
+            sourceClause: detectSourceClauseLabel(txt, mIssue.index, pg),
+            provenanceType: 'EXPLICITLY_STATED',
+          }
+        );
       }
     }
 
@@ -1390,27 +1756,45 @@ export function extractStructuredTenderMetadata(params: {
           /Pre\s*[- ]?Bid\s+Meeting\s+Date\s+and\s+Time\s+Address\s*[:\-–]?\s*([^\n]{5,240}?)(?=\s+\d+\s+Physical|\s+Physical\s+Submission|$)/i
         ) ||
         txt.match(
+          /Pre\s*[- ]?Bid\s+Conference\s*[:\-–]?\s*(\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}(?:\s+Time\s*[:\-–]?\s*[\d:.]+\s*(?:Hrs|IST|AM|PM)?)?(?:\s+Venue\s*[:\-–]?\s*[^\n]{5,220}?)?)(?=\s+\d+\.\s+[A-Z]|\s+Last\s+Date|\s+Bid\s+Due|\s+Opening\s+of\b|\s+Submission\s+of\b|$)/i
+        ) ||
+        txt.match(
+          /Date\s*(?:&|and)\s*Venue\s+of\s+Pre\s*[- ]?bid\s+Meeting\s*[:\-–]?\s*([^\n]{5,240}?)(?=\s+\d+\s+[A-Z]|\s+Last\s+Date|\s+Bid\s+Due|$)/i
+        ) ||
+        txt.match(
+          /Pre\s*[- ]?Bid\s+Meeting\s+Date\s*,\s*Time\s*&\s*Place\s*[:\-–]?\s*([^\n]{8,200}?)(?=\s+\d+\s+[A-Z]|$)/i
+        ) ||
+        txt.match(
           /Pre\s*[- ]?Bid\s+Meeting\s*[:\-–]?\s*([^\n]{3,80}?)(?:\s+Address\s+for\s+pre\s*[- ]?bid\s+meeting\s*[:\-–]?\s*([^\n]{5,200}?))?(?=\s+\d+\s+(?:Bid\s+Document|Physical)|$)/i
         );
       if (mPre) {
         const datePart = cleanWs(mPre[1]);
         const venuePart = mPre[2] ? cleanWs(mPre[2]) : '';
-        const disp = venuePart
-          ? /as\s+per\s+online\s+nit/i.test(datePart)
-            ? `Date: ${datePart} (not dated in uploaded document) | Venue: ${venuePart}`
-            : `Date: ${datePart} | Venue: ${venuePart}`
-          : datePart;
-        preBidMeeting = makeVerifiedField('pre_bid_meeting', 'Pre-Bid Meeting', disp, disp, pg, mPre[0], {
-          sourceClause: detectSourceClauseLabel(txt, mPre.index, pg),
-          provenanceType: 'EXPLICITLY_STATED',
-        });
+        if (!isFormTemplatePlaceholder(datePart)) {
+          const disp = venuePart
+            ? /as\s+per\s+online\s+nit/i.test(datePart)
+              ? `Date: ${datePart} (not dated in uploaded document) | Venue: ${venuePart}`
+              : `Date: ${datePart} | Venue: ${venuePart}`
+            : datePart;
+          preBidMeeting = makeVerifiedField('pre_bid_meeting', 'Pre-Bid Meeting', disp, disp, pg, mPre[0], {
+            sourceClause: detectSourceClauseLabel(txt, mPre.index, pg),
+            provenanceType: 'EXPLICITLY_STATED',
+          });
+        }
       }
     }
 
     if (bidSubmissionDeadline.extractionStatus === 'NOT_FOUND_IN_DOCUMENT') {
-      const mSub = txt.match(
-        /Last\s+Date\s*&\s*Time\s+for\s+Online\s+(?:Receipt|submission)\s+of\s+Bids\s*[:\-–]?\s*([^\n]{3,80}?)(?=\s+\d+\s+Physical|\s+Pre\s*[- ]?Bid|\s+Physical\s+Submission|$)/i
-      );
+      const mSub =
+        txt.match(
+          /Last\s+Date\s*&\s*Time\s+for\s+Online\s+(?:Receipt|submission)\s+of\s+Bids\s*[:\-–]?\s*([^\n]{3,80}?)(?=\s+\d+\s+Physical|\s+Pre\s*[- ]?Bid|\s+Physical\s+Submission|$)/i
+        ) ||
+        txt.match(
+          /Bid\s+Due\s+Date\s*(?:\([^)]+\))?\s*[:\-–]?\s*(\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}(?:\s+Time\s*[:\-–]?\s*[\d:.]+\s*(?:Hrs|IST|AM|PM)?)?)/i
+        ) ||
+        txt.match(
+          /Date\s+for\s+Uploading\s+of\s+(?:Tender|Bid)\s+Document\s*[:\-–]?\s*([^\n]{8,95}?)(?=\s+\d+\s+[A-Z]|$)/i
+        );
       if (mSub) {
         const val = cleanWs(mSub[1]);
         const disp = /as\s+per\s+online\s+nit/i.test(val)
@@ -1432,9 +1816,13 @@ export function extractStructuredTenderMetadata(params: {
     }
 
     if (bidOpeningDate.extractionStatus === 'NOT_FOUND_IN_DOCUMENT') {
-      const mOpen = txt.match(
-        /Bid\s+Opening\s+Date\s*[:\-–]?\s*([^\n]{3,80}?)(?=\s+\d+\s+Bid\s+Validity|\s+Bid\s+Validity|$)/i
-      );
+      const mOpen =
+        txt.match(
+          /Bid\s+Opening\s+Date\s*[:\-–]?\s*([^\n]{3,80}?)(?=\s+\d+\s+Bid\s+Validity|\s+Bid\s+Validity|$)/i
+        ) ||
+        txt.match(
+          /(?:Date\s+of\s+(?:online\s+)?opening\s+of\s+Technical\s+Bids?|Opening\s+of\s+Technical\s+Bids?)\s*(?:On\s+date|Dated)?\s*[:\-–]?\s*(\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{2,4}(?:\s+(?:at\s+|Time\s*[:\-–]?\s*)?[\d:.]+\s*(?:Hrs|IST|AM|PM)(?:\s+onwards)?)?)/i
+        );
       if (mOpen) {
         const val = cleanWs(mOpen[1]);
         const disp = /as\s+per\s+online\s+nit/i.test(val)
@@ -1452,7 +1840,7 @@ export function extractStructuredTenderMetadata(params: {
   let bidValidityPeriod = makeMissingField('bid_validity_period', 'Bid Validity Period');
   for (const [pg, txt] of pages) {
     const m = txt.match(
-      /(?:Bid\s+Validity\s+Period|offer\s+shall\s+be\s+valid\s+for|validity\s+of\s+bid\s+shall\s+be)\s*[:\-–]?\s*(\d+)\s*Days[^.]{0,80}/i
+      /(?:Bid\s+Validity\s+Period|Validity\s+of\s+Bids?|offer\s+shall\s+be\s+valid\s+for|validity\s+of\s+bid\s+shall\s+be)\s*[:\-–]?\s*(\d+)\s*Days[^.\n]{0,80}/i
     );
     if (m) {
       const days = Number(m[1]);
@@ -1479,11 +1867,17 @@ export function extractStructuredTenderMetadata(params: {
   for (const [pg, txt] of pages) {
     const m =
       txt.match(
-        /Period\s+of\s+completion\s+of\s+work\s*(?:\(in\s+Months\))?\s*[:\-–]?\s*(\d+)\s*Months(?:\s*\(([^)]*trial\s*run[^)]*)\))?/i
+        /Period\s+of\s+completion(?:\s+of\s+work)?\s*(?:\(in\s+Months\))?\s*[:\-–]?\s*(\d+)\s*Months(?:\s*\(([^)]*trial\s*run[^)]*)\))?/i
+      ) ||
+      txt.match(
+        /Completion\s+Period\s*[:\-–]\s*(\d+)\s*Months(?:\s*\(([^)]*trial\s*run[^)]*)\))?/i
       ) ||
       txt.match(
         /time\s+for\s+completion\s+of\s+the\s+work\s+is\s*(\d+)\s*Months(?:\s*\(([^)]*trial\s*run[^)]*)\))?/i
-      );
+      ) ||
+      (/Estimated\s+Cost\s+of\s+Work[\s\S]{0,120}Completion\s+Period/i.test(txt)
+        ? txt.match(/[”"']\s*[\d.,]+\s+(\d+)\s*Months\s+\d+\s*days/i)
+        : null);
     if (m) {
       const months = Number(m[1]);
       const trialPart = m[2] ? cleanWs(m[2]) : '';
@@ -1525,11 +1919,14 @@ export function extractStructuredTenderMetadata(params: {
   // 23. Defect Liability Period (strictly separate from completion period & O&M)
   let defectLiabilityPeriod = makeMissingField('defect_liability_period', 'Defect Liability Period');
   for (const [pg, txt] of pages) {
-    const m = txt.match(/Defects?\s+Liability\s+Period\s+(?:shall\s+be|will\s+be|is)\s+(\d+)\s*(Months?|Years?)([^.]{0,120})\./i);
+    const m =
+      txt.match(/Defects?\s+Liability\s+Period\s+(?:shall\s+be|will\s+be|is)\s+(\d+)\s*(Months?|Years?)([^.]{0,120})\./i) ||
+      txt.match(/Defects?\s+Liability\s+Period\s*[:\-–]?\s*(\d+)\s*(Months?|Years?)(?=\s+\d+\s+[A-Z]|\s+Class\s+of\b|\s+Operation|\s*[.,;\n]|$)/i) ||
+      txt.match(/(\d+)\s*(Months?|Years?)\s+Defects?\s+Liability\s+Period\b/i);
     if (m) {
       const duration = Number(m[1]);
       const unit = /year/i.test(m[2]) ? 'Years' : 'Months';
-      const extra = cleanWs(m[3]);
+      const extra = m[3] ? cleanWs(m[3]) : '';
       const bldgMatch = txt.match(/original\s+building\s+works[^.]{0,160}\./i);
       const disp = bldgMatch
         ? `${duration} ${unit}${extra ? ` ${extra}` : ''} (${cleanWs(bldgMatch[0])})`
@@ -1556,6 +1953,7 @@ export function extractStructuredTenderMetadata(params: {
   for (const [pg, txt] of pages) {
     const m =
       txt.match(/Period\s+of\s+O\s*&\s*M\s*(?:\(in\s+(Years|Months)\))?\s*[:\-–]?\s*(\d+)\s*(Years?|Months?)/i) ||
+      txt.match(/Operation\s*(?:&|and)\s*Maintenance\s+Period\s*[:\-–]?\s*(\d+)\s*(Years?|Months?)/i) ||
       txt.match(/(\d+)\s*(Years?|Months?)\s+(?:of\s+)?Comprehensive\s+O\s*&\s*M/i) ||
       txt.match(/Comprehensive\s+Operation\s*&\s*Maintenance\s+for\s+(\d+)\s*(Years?|Months?)/i) ||
       txt.match(/(?:Operation\s*(?:&|and)\s*Maintenance|O\s*&\s*M)[\s\S]{0,160}?\bfor\s+(\d+)\s*(Years?|Months?)\s+period/i);
@@ -1580,6 +1978,31 @@ export function extractStructuredTenderMetadata(params: {
           }
         );
         break;
+      }
+    }
+  }
+  if (omDuration.extractionStatus === 'NOT_FOUND_IN_DOCUMENT') {
+    for (const [pg, txt] of pages) {
+      const m = txt.match(/(\d+)\s*(Years?|Months?)\s+(?:of\s+)?O\s*&\s*M\b/i);
+      if (m) {
+        const duration = Number(m[1]);
+        const unit = /month/i.test(String(m[2])) ? 'Months' : 'Years';
+        if (Number.isFinite(duration) && duration > 0) {
+          omDuration = makeVerifiedField(
+            'om_duration',
+            'O&M Duration',
+            duration,
+            `${duration} ${unit} (O&M)`,
+            pg,
+            m[0],
+            {
+              sourceClause: detectSourceClauseLabel(txt, m.index, pg),
+              unitOrCurrency: unit,
+              provenanceType: 'EXPLICITLY_STATED',
+            }
+          );
+          break;
+        }
       }
     }
   }
@@ -1667,6 +2090,7 @@ export function extractStructuredTenderMetadata(params: {
     tenderFee,
     securityDepositPbg,
     solvencyRequirement,
+    ...(contractorRegistration.extractionStatus !== 'NOT_FOUND_IN_DOCUMENT' ? [contractorRegistration] : []),
     publishOrDownloadPeriod,
     preBidMeeting,
     bidSubmissionDeadline,
@@ -1697,6 +2121,7 @@ export function extractStructuredTenderMetadata(params: {
     tenderFee,
     securityDepositPbg,
     solvencyRequirement,
+    contractorRegistration,
     publishOrDownloadPeriod,
     preBidMeeting,
     bidSubmissionDeadline,
