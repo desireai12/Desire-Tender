@@ -203,15 +203,26 @@ export function classifyExtractedTableRole(
   const idAndTitle = `${tbl.tableIdentifier || ''} ${tbl.title || ''}`.trim();
   const isProformaIdentity =
     tbl.category === 'BID_SUBMISSION' ||
-    /(?:^|[^a-z0-9])(?:form[-_\s]*\d+[a-z]?|proforma|format[-_\s]*\d+[a-z]?|work[-_\s]*wise[-_\s]*details|list\s+of\s+works?\s+(?:already\s+)?completed|details\s+of\s+(?:experience\s+for\s+physical\s+qualification|personnel|works?\s+(?:already\s+)?completed)|key\s+technical,?\s*administrative\s+personnel)(?![a-z0-9])/i.test(
+    /(?:^|[^a-z0-9])(?:form[-_\s]*\d+[a-z]?|proforma|format[-_\s]*\d+[a-z]?|appendix[-_\s]*[ivxlcdm]+(?![a-z])|to\s+be\s+(?:prepared|submitted)\s+on\s+the\s+letterhead\s+of\s+the\s+bidder|annexures?\s+of\s+itb|work[-_\s]*wise[-_\s]*details|list\s+of\s+works?\s+(?:already\s+)?completed|details\s+of\s+(?:experience\s+for\s+physical\s+qualification|personnel|works?\s+(?:already\s+)?completed)|key\s+technical,?\s*administrative\s+personnel|table\s+to\s+calculate\s+the\s+value\s+of\s+[a-z]\b|value\s+of\s+civil\s+engineering\s+works[\s\S]{0,60}last\s+\d+\s+years?|civil_engineering_works_table)(?![a-z0-9])/i.test(
       idAndTitle
     );
 
-  if (!isProformaIdentity) {
+  const dataRows = (tbl.rows || []).filter(r => !r.isHeaderRow);
+
+  // GA-Infra-14: A table with 0 data rows AND a generic placeholder ID (e.g. table_p44_15)
+  // that has no scan degradation is an empty/header-only structural fragment, not a populated qualification table.
+  const isEmptyGenericProformaFragment =
+    dataRows.length === 0 &&
+    /^table_p\d+(?:_\d+)?$/i.test(String(tbl.tableIdentifier || '').trim()) &&
+    !(tbl.rows || []).some(r =>
+      (r.cells || []).some(
+        c => c.uncertaintyFlag === 'UNCLEAR_SCAN' || c.uncertaintyFlag === 'PARTIAL_CUTOFF'
+      )
+    );
+
+  if (!isProformaIdentity && !isEmptyGenericProformaFragment) {
     return { role: 'QUALIFICATION_TABLE', reason: 'Standard tender table (not a bidder proforma template).' };
   }
-
-  const dataRows = (tbl.rows || []).filter(r => !r.isHeaderRow);
 
   // Never exempt tables with scan/cutoff degradation from reliability auditing
   const hasScanDegradation = (tbl.rows || []).some(r =>

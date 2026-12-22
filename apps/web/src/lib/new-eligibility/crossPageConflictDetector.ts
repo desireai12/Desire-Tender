@@ -267,6 +267,17 @@ export function refineMisclassifiedParameterKey(
     return existing;
   }
 
+  // 3b. GA-Infra-14: Separate audited financial statement submission requirements from financial stability / profitability
+  if (existing === 'financial_stability') {
+    const isAuditedStatementsSubmission =
+      /\b(?:audited\s+balance\s+sheets?|audited\s+financial\s+statements?|annual\s+reports?\s+for\s+(?:the\s+)?(?:immediately\s+preceding\s+)?(?:past\s+|last\s+)?\d+\s*(?:\([^)]+\)\s*)?financial\s+years?)\b/i.test(
+        fullText
+      ) && !/\b(?:insolvenc|bankrupt|nclt|ibc|drt|winding\s+up|profit[- ]making|net\s+profit)\b/i.test(fullText);
+    if (isAuditedStatementsSubmission) {
+      return 'audited_financial_statements_submission';
+    }
+  }
+
   // 4. General-purpose semantic disambiguation (GA-Infra-10):
   //    When an existing key is a coarse bucket OR semantically contradicted by the actual clause text,
   //    remap ONLY if EXACTLY ONE canonical semantic concept matches unambiguously.
@@ -311,11 +322,58 @@ export function refineMisclassifiedParameterKey(
   return existing || null;
 }
 
+export interface ConflictDetectionOptions {
+  /**
+   * Optional explicit tender-defined conversion (e.g., 30 when a tender explicitly defines
+   * "1 month = 30 days"). When omitted/null, months and days are NEVER universally equated.
+   */
+  explicitDaysPerMonth?: number | null;
+}
+
 function normalizeDurationToMonths(value: number, unit?: string | null): number | null {
   const u = String(unit || '').trim().toLowerCase();
   if (/^(?:years?|yrs?\.?)$/.test(u)) return value * 12;
   if (/^(?:months?|mos?\.?)$/.test(u)) return value;
   return null;
+}
+
+function normalizeDurationToDays(value: number, unit?: string | null): number | null {
+  const u = String(unit || '').trim().toLowerCase();
+  if (/^(?:weeks?|wks?\.?)$/.test(u)) return value * 7;
+  if (/^(?:days?)$/.test(u)) return value;
+  return null;
+}
+
+/**
+ * Extracts an explicit tender-defined month-to-day conversion from tender clauses
+ * (e.g., "1 month = 30 days" or "one month shall mean 30 days").
+ * Returns null if the tender defines calendar months or states no explicit conversion.
+ */
+export function extractExplicitDaysPerMonthDefinition(
+  clauses: Array<{ summary?: string; verbatimQuote?: string }>
+): number | null {
+  let detected: number | null = null;
+  for (const c of clauses) {
+    const txt = `${c.summary || ''} ${c.verbatimQuote || ''}`;
+    if (/\bmonths?\s+(?:are|shall\s+mean|means?)\s+calendar\s+months?\b/i.test(txt)) {
+      return null;
+    }
+    const m = txt.match(
+      /\b(?:1|one|a|each)\s+month\s*(?:=|shall\s+(?:mean|consist\s+of|be\s+(?:reckoned|deemed|taken)\s+as)|means?|equals?|is\s+equal\s+to)\s*(\d{2})\s*(?:calendar\s+)?days?\b/i
+    );
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n >= 28 && n <= 31) {
+        detected = n;
+      }
+    }
+  }
+  return detected;
+}
+
+function isSccClause(c: ConflictClauseInput): boolean {
+  const txt = `${c.clauseNumber || ''} ${c.title || ''} ${c.summary || ''} ${c.verbatimQuote || ''}`;
+  return /\b(?:scc|special\s+conditions?\s+of\s+contract)\b/i.test(txt);
 }
 
 function extractStampPaperRupees(text: string): number | null {
@@ -492,7 +550,8 @@ function formatClauseValue(c: ConflictClauseInput): string {
 export function areConflictValuesEquivalent(
   a: ConflictClauseInput,
   b: ConflictClauseInput,
-  resolvedParamKey?: string
+  resolvedParamKey?: string,
+  options?: ConflictDetectionOptions
 ): boolean {
   // Policy value comparison if present
   if (a.normalizedPolicyValue || b.normalizedPolicyValue) {
@@ -576,6 +635,12 @@ export function areConflictValuesEquivalent(
       return true;
     }
 
+    if (key === 'bid_capacity') {
+      // Complementary non-numeric bid-capacity clauses (e.g. award condition prose vs formula explanation)
+      // are not contradictory unless they state conflicting numeric thresholds.
+      return true;
+    }
+
     // Compare normalized summary if neither carries numbers or policy codes
     return a.summary.trim().toLowerCase() === b.summary.trim().toLowerCase();
   }
@@ -601,6 +666,32 @@ export function areConflictValuesEquivalent(
     return Math.abs(aMonths - bMonths) < 0.05;
   }
 
+  const aDays = normalizeDurationToDays(aVal, a.extractedUnit);
+  const bDays = normalizeDurationToDays(bVal, b.extractedUnit);
+  if (aDays !== null && bDays !== null) {
+    return Math.abs(aDays - bDays) < 0.05;
+  }
+
+  // GA-Infra-14.1: NEVER universally assume 1 month = 30 days.
+  // Only equate months <-> days when the tender explicitly defines that conversion.
+  const explicitDaysPerMonth =
+    options?.explicitDaysPerMonth !== undefined
+      ? options.explicitDaysPerMonth
+      : extractExplicitDaysPerMonthDefinition([a, b]);
+  if (
+    typeof explicitDaysPerMonth === 'number' &&
+    Number.isFinite(explicitDaysPerMonth) &&
+    explicitDaysPerMonth >= 28 &&
+    explicitDaysPerMonth <= 31
+  ) {
+    if (aMonths !== null && bDays !== null && Math.abs(bDays - aMonths * explicitDaysPerMonth) <= 0.5) {
+      return true;
+    }
+    if (bMonths !== null && aDays !== null && Math.abs(aDays - bMonths * explicitDaysPerMonth) <= 0.5) {
+      return true;
+    }
+  }
+
   const unitA = String(a.extractedUnit || '').trim().toLowerCase();
   const unitB = String(b.extractedUnit || '').trim().toLowerCase();
   if (unitA && unitB && unitA !== unitB) {
@@ -612,12 +703,13 @@ export function areConflictValuesEquivalent(
 
 function clusterDistinctValues(
   clauses: ConflictClauseInput[],
-  resolvedParamKey?: string
+  resolvedParamKey?: string,
+  options?: ConflictDetectionOptions
 ): ConflictClauseInput[][] {
   const clusters: ConflictClauseInput[][] = [];
   for (const c of clauses) {
     const existing = clusters.find(cl =>
-      cl.every(member => areConflictValuesEquivalent(member, c, resolvedParamKey))
+      cl.every(member => areConflictValuesEquivalent(member, c, resolvedParamKey, options))
     );
     if (existing) existing.push(c);
     else clusters.push([c]);
@@ -667,7 +759,16 @@ function isJvClausePermission(c: ConflictClauseInput): boolean {
  * Analyzes verified or extracted clauses across all pages to detect cross-page conflicts,
  * corrigendum overrides, and alternative scenarios without auto-resolving base contradictions.
  */
-export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossPageConflictReport {
+export function detectCrossPageConflicts(
+  clauses: ConflictClauseInput[],
+  options?: ConflictDetectionOptions
+): CrossPageConflictReport {
+  const effectiveOptions: ConflictDetectionOptions = {
+    explicitDaysPerMonth:
+      options?.explicitDaysPerMonth !== undefined
+        ? options.explicitDaysPerMonth
+        : extractExplicitDaysPerMonthDefinition(clauses),
+  };
   const rawGrouped = new Map<string, ConflictClauseInput[]>();
 
   for (const c of clauses) {
@@ -808,7 +909,7 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
       continue;
     }
 
-    const allClusters = clusterDistinctValues(items, paramKey);
+    const allClusters = clusterDistinctValues(items, paramKey, effectiveOptions);
     if (allClusters.length <= 1) {
       // Multi-page restatement with equivalent values (e.g. 4 Cr and 400 Lakhs) -> consistent!
       continue;
@@ -827,12 +928,12 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
       const topAddenda = sortedAddenda.filter(a =>
         topSeq !== null ? a.corrigendumSequence === topSeq : a.sourcePage === topPage
       );
-      const topClusters = clusterDistinctValues(topAddenda, paramKey);
+      const topClusters = clusterDistinctValues(topAddenda, paramKey, effectiveOptions);
 
       if (topClusters.length === 1) {
         const effectiveClause = topAddenda[0];
         const supersededClauses = items.filter(
-          c => c !== effectiveClause && !areConflictValuesEquivalent(c, effectiveClause, paramKey)
+          c => c !== effectiveClause && !areConflictValuesEquivalent(c, effectiveClause, paramKey, effectiveOptions)
         );
         const pages = Array.from(new Set(items.map(c => c.sourcePage))).sort((a, b) => a - b);
 
@@ -871,12 +972,17 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
     }
 
     // Case C: Base tender contains conflicting values across pages (excluding same alternative group)
-    const baseClusters = clusterDistinctValues(baseItems, paramKey);
+    const baseClusters = clusterDistinctValues(baseItems, paramKey, effectiveOptions);
     if (baseClusters.length > 1) {
       const pages = Array.from(new Set(baseItems.map(c => c.sourcePage))).sort((a, b) => a - b);
       const desc = baseClusters
         .map(cl => `p.${cl[0].sourcePage}: ${formatClauseValue(cl[0])}`)
         .join(' vs ');
+      const sccPages = Array.from(new Set(baseItems.filter(isSccClause).map(c => c.sourcePage))).sort((a, b) => a - b);
+      const sccNote =
+        sccPages.length > 0 && sccPages.length < pages.length
+          ? ` Note: Special Conditions of Contract (SCC) on page(s) [${sccPages.join(', ')}] may take contractual precedence over IFB/BDS/GCC; verify governing value.`
+          : '';
       unresolvedConflicts.push({
         conflictId: `conflict_${paramKey}_${pages.join('_')}`,
         parameterKey: paramKey,
@@ -886,9 +992,9 @@ export function detectCrossPageConflicts(clauses: ConflictClauseInput[]): CrossP
         pages,
         effectiveClause: null, // Strictly NEVER auto-select one conflicting value!
         supersededClauses: [],
-        explanation: `Unresolved base-tender conflict for "${paramKey}" across pages [${pages.join(', ')}] (${desc}). Human review required.`
+        explanation: `Unresolved base-tender conflict for "${paramKey}" across pages [${pages.join(', ')}] (${desc}). Human review required.${sccNote}`
       });
-      auditNotes.push(`CONFLICT_REQUIRES_HUMAN_REVIEW: "${paramKey}" conflicts across pages [${pages.join(', ')}] (${desc}).`);
+      auditNotes.push(`CONFLICT_REQUIRES_HUMAN_REVIEW: "${paramKey}" conflicts across pages [${pages.join(', ')}] (${desc}).${sccNote}`);
     }
   }
 

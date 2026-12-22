@@ -48,6 +48,7 @@ import type {
   TechnicalCombinationFormula,
 } from './evaluatorBridge';
 import type {
+  FinancialKnowledgeRecord,
   HistoricalReferenceHint,
   VerifiedCompanyKnowledgeBundle,
   VerifiedCredentialBase,
@@ -72,12 +73,14 @@ export interface GenericFinancialRule {
     | 'NET_CASH_ACCRUAL'
     | 'NET_WORKING_CAPITAL'
     | 'SOLVENCY'
+    | 'CREDIT_FACILITY'
     | 'BID_CAPACITY'
     | 'UNCLASSIFIED_FINANCIAL';
   requiredAmountCr: number | null;
   requiredYearsCount?: number;
   windowYearsCount?: number;
   targetFinancialYear?: string | null;
+  excludesRevaluationReserve?: boolean;
   escalationMultipliers?: Record<string, number>;
   alternativeGroupId?: string | null;
   sourcePage: number | null;
@@ -708,12 +711,19 @@ function evaluateFinancialRule(
   }
 
   if (rule.ruleKind === 'UNCLASSIFIED_FINANCIAL') {
+    const isProfitability = /\b(?:profit[- ]making|net\s+profit|positive\s+profit|profit\s+after\s+tax|\bpat\b)\b/i.test(
+      `${rule.title} ${rule.verbatimQuote}`
+    );
     return {
       ...baseItem,
       status: 'CANNOT_CHECK',
       requirementSummary: rule.title,
-      companyEvidenceSummary: 'Unclassified financial requirement; no matching deterministic financial rule.',
-      reasoning: 'Cannot determine: Unrecognized financial clause is not defaulted to annual turnover.',
+      companyEvidenceSummary: isProfitability
+        ? 'Audited Profit After Tax (PAT) / profit-making years certificate not stored in company knowledgebase.'
+        : 'Unclassified financial requirement; no matching deterministic financial rule.',
+      reasoning: isProfitability
+        ? 'Cannot determine: Audited year-wise Profit After Tax (PAT) / CA profitability certificate is required to verify net profit-making years.'
+        : 'Cannot determine: Unrecognized financial clause is not defaulted to annual turnover.',
       companyEvidenceRefs: [],
     };
   }
@@ -724,7 +734,8 @@ function evaluateFinancialRule(
     rule.ruleKind === 'THREE_YEAR_AVG_TURNOVER' ||
     rule.ruleKind === 'PEAK_TURNOVER' ||
     rule.ruleKind === 'NET_WORTH' ||
-    rule.ruleKind === 'SOLVENCY';
+    rule.ruleKind === 'SOLVENCY' ||
+    rule.ruleKind === 'CREDIT_FACILITY';
 
   if (
     requiresPositiveThreshold &&
@@ -1331,68 +1342,172 @@ function evaluateFinancialRule(
 
   if (rule.ruleKind === 'NET_WORTH') {
     const reqCr = rule.requiredAmountCr as number;
-    const targetRec = rule.targetFinancialYear
-      ? lead.financials.netWorthRecords.find((n) => n.financialYear === rule.targetFinancialYear)
-      : lead.financials.latestVerifiedNetWorth;
+    const reqYears = Math.max(1, rule.requiredYearsCount ?? 1);
+    const excludesReval = Boolean(rule.excludesRevaluationReserve);
+
+    const parseFyStartYear = (fy?: string | null): number => {
+      const m = String(fy || '').match(/(20\d{2})\s*[-–/]\s*\d{2,4}/);
+      return m ? Number(m[1]) : -1;
+    };
+
+    const isUnverifiedForRevalExclusion = (rec: FinancialKnowledgeRecord): boolean => {
+      const meta = `${rec.sourcePageOrRef || ''} ${rec.notes || ''}`;
+      if (/\bexclud(?:ing|ed|es)\s+(?:the\s+)?revaluation\s+reserves?\b/i.test(meta)) {
+        return false;
+      }
+      return /\bind[_ ]?as\b|\brevaluation\s+reserves?\b/i.test(meta);
+    };
+
+    const selectEntityNetWorthWindow = (
+      entity: VerifiedCompanyKnowledgeBundle
+    ): {
+      records: FinancialKnowledgeRecord[];
+      targetRec: FinancialKnowledgeRecord | null;
+      hasAllRequiredYears: boolean;
+      isConsecutive: boolean;
+      missingReason: string | null;
+    } => {
+      const allVerified = entity.financials.netWorthRecords
+        .filter((n) => n.isVerified && typeof n.amountCr === 'number' && Number.isFinite(n.amountCr))
+        .slice()
+        .sort((a, b) => parseFyStartYear(a.financialYear) - parseFyStartYear(b.financialYear));
+
+      const targetFyStart = rule.targetFinancialYear ? parseFyStartYear(rule.targetFinancialYear) : -1;
+      const targetRec = rule.targetFinancialYear
+        ? entity.financials.netWorthRecords.find((n) => n.financialYear === rule.targetFinancialYear) ?? null
+        : entity.financials.latestVerifiedNetWorth ?? (allVerified.length > 0 ? allVerified[allVerified.length - 1] : null);
+
+      if (reqYears <= 1) {
+        const ok = Boolean(targetRec && targetRec.isVerified && typeof targetRec.amountCr === 'number' && Number.isFinite(targetRec.amountCr));
+        return {
+          records: targetRec ? [targetRec] : [],
+          targetRec,
+          hasAllRequiredYears: ok,
+          isConsecutive: true,
+          missingReason: ok
+            ? null
+            : rule.targetFinancialYear
+              ? `Net worth for ${rule.targetFinancialYear} is ${targetRec?.verificationStatus || 'MISSING'}.`
+              : `Net worth is ${targetRec?.verificationStatus || 'MISSING'}.`,
+        };
+      }
+
+      const eligibleUpToTarget =
+        targetFyStart > 0
+          ? allVerified.filter((n) => {
+              const y = parseFyStartYear(n.financialYear);
+              return y > 0 && y <= targetFyStart;
+            })
+          : allVerified;
+
+      if (targetFyStart > 0 && !eligibleUpToTarget.some((n) => parseFyStartYear(n.financialYear) === targetFyStart)) {
+        return {
+          records: eligibleUpToTarget.slice(-reqYears),
+          targetRec,
+          hasAllRequiredYears: false,
+          isConsecutive: false,
+          missingReason: `Required closing financial year ${rule.targetFinancialYear} is missing from verified Net Worth records.`,
+        };
+      }
+
+      const window = eligibleUpToTarget.slice(-reqYears);
+      if (window.length < reqYears) {
+        return {
+          records: window,
+          targetRec: window[window.length - 1] ?? targetRec,
+          hasAllRequiredYears: false,
+          isConsecutive: false,
+          missingReason: `Only ${window.length} of ${reqYears} required consecutive verified financial-year Net Worth records available.`,
+        };
+      }
+
+      let isConsecutive = true;
+      for (let i = 1; i < window.length; i++) {
+        const prevY = parseFyStartYear(window[i - 1].financialYear);
+        const curY = parseFyStartYear(window[i].financialYear);
+        if (prevY > 0 && curY > 0 && curY - prevY !== 1) {
+          isConsecutive = false;
+          break;
+        }
+      }
+
+      return {
+        records: window,
+        targetRec: window[window.length - 1] ?? targetRec,
+        hasAllRequiredYears: isConsecutive,
+        isConsecutive,
+        missingReason: isConsecutive
+          ? null
+          : `Verified Net Worth records (${window.map((w) => w.financialYear).join(', ')}) are not ${reqYears} consecutive financial years.`,
+      };
+    };
+
+    const toNwRefs = (recs: FinancialKnowledgeRecord[]): GenericCompanyEvidenceRef[] =>
+      recs.map((rec) => ({
+        recordId: rec.recordId,
+        label: rec.label,
+        sourceDocument: rec.sourceDocument,
+        sourcePageOrRef: rec.sourcePageOrRef,
+        verificationStatus: rec.verificationStatus,
+        valueUsed: rec.isVerified && typeof rec.amountCr === 'number' ? rec.amountCr : null,
+      }));
+
+    const leadWin = selectEntityNetWorthWindow(lead);
+    const targetRec = leadWin.targetRec;
 
     if (isProportionateJv) {
       const leadReqCr = Number((reqCr * (stakes.leadRatio as number)).toFixed(2));
       const partnerReqCr = Number((reqCr * (stakes.partnerRatio as number)).toFixed(2));
-      const leadVerified = Boolean(targetRec && targetRec.isVerified && typeof targetRec.amountCr === 'number');
+      const leadVerified = leadWin.hasAllRequiredYears && Boolean(targetRec && targetRec.isVerified && typeof targetRec.amountCr === 'number');
       const leadVal = leadVerified ? (targetRec!.amountCr as number) : null;
-      const leadPass = leadVal !== null && leadVal >= leadReqCr && leadVal > 0;
-      const refs: GenericCompanyEvidenceRef[] = targetRec
-        ? [{
-            recordId: targetRec.recordId,
-            label: targetRec.label,
-            sourceDocument: targetRec.sourceDocument,
-            sourcePageOrRef: targetRec.sourcePageOrRef,
-            verificationStatus: targetRec.verificationStatus,
-            valueUsed: leadVal,
-          }]
-        : [];
+      const leadNegRec = leadWin.records.find((r) => typeof r.amountCr === 'number' && r.amountCr <= 0) ?? null;
+      const leadRevalBlocked = excludesReval && leadWin.records.some(isUnverifiedForRevalExclusion);
+      const leadPass = leadVerified && !leadNegRec && !leadRevalBlocked && leadVal !== null && leadVal >= leadReqCr && leadVal > 0;
+      const refs: GenericCompanyEvidenceRef[] = toNwRefs(leadWin.records);
 
       if (partnerMissingInCombined || !partner) {
         return {
           ...baseItem,
-          status: leadVerified && !leadPass ? 'FAIL' : 'CANNOT_CHECK',
-          requirementSummary: `Net Worth >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          status: leadNegRec || (leadVerified && !leadRevalBlocked && !leadPass) ? 'FAIL' : 'CANNOT_CHECK',
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr${reqYears > 1 ? ` (positive for last ${reqYears} FYs)` : ''} (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
           companyEvidenceSummary: `Lead (${lead.companyName}): ${leadVerified ? `₹${leadVal} Cr` : 'missing'} (req >= ₹${leadReqCr} Cr) | Partner: missing verified net worth`,
           reasoning:
-            leadVerified && !leadPass
-              ? `Lead Net Worth ₹${leadVal} Cr fails proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%).`
-              : `Lead Net Worth ₹${leadVal} Cr meets proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%), but selected partner has no verified net worth records to verify ₹${partnerReqCr} Cr (${stakes.partnerPct}%).`,
+            leadNegRec
+              ? `Lead Net Worth is non-positive in ${leadNegRec.financialYear} (₹${leadNegRec.amountCr} Cr).`
+              : leadVerified && !leadRevalBlocked && !leadPass
+                ? `Lead Net Worth ₹${leadVal} Cr fails proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%).`
+                : leadRevalBlocked
+                  ? `Lead IND AS Net Worth records do not isolate Revaluation Reserves excluded by the tender; Partner also lacks verified net worth.`
+                  : `Lead Net Worth ₹${leadVal} Cr meets proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%), but selected partner has no verified net worth records to verify ₹${partnerReqCr} Cr (${stakes.partnerPct}%).`,
           companyEvidenceRefs: refs,
         };
       }
 
-      const partTargetRec = rule.targetFinancialYear
-        ? partner.financials.netWorthRecords.find((n) => n.financialYear === rule.targetFinancialYear)
-        : partner.financials.latestVerifiedNetWorth;
-      const partnerVerified = Boolean(partTargetRec && partTargetRec.isVerified && typeof partTargetRec.amountCr === 'number');
+      const partWin = selectEntityNetWorthWindow(partner);
+      const partTargetRec = partWin.targetRec;
+      const partnerVerified = partWin.hasAllRequiredYears && Boolean(partTargetRec && partTargetRec.isVerified && typeof partTargetRec.amountCr === 'number');
       const partnerVal = partnerVerified ? (partTargetRec!.amountCr as number) : null;
-      const partnerPass = partnerVal !== null && partnerVal >= partnerReqCr && partnerVal > 0;
-      if (partTargetRec) {
-        refs.push({
-          recordId: partTargetRec.recordId,
-          label: partTargetRec.label,
-          sourceDocument: partTargetRec.sourceDocument,
-          sourcePageOrRef: partTargetRec.sourcePageOrRef,
-          verificationStatus: partTargetRec.verificationStatus,
-          valueUsed: partnerVal,
-        });
-      }
+      const partnerNegRec = partWin.records.find((r) => typeof r.amountCr === 'number' && r.amountCr <= 0) ?? null;
+      const partnerRevalBlocked = excludesReval && partWin.records.some(isUnverifiedForRevalExclusion);
+      const partnerPass = partnerVerified && !partnerNegRec && !partnerRevalBlocked && partnerVal !== null && partnerVal >= partnerReqCr && partnerVal > 0;
+      refs.push(...toNwRefs(partWin.records));
 
-      if (!leadVerified || !partnerVerified) {
-        const definitiveFail = (leadVerified && !leadPass) || (partnerVerified && !partnerPass);
+      if (!leadVerified || !partnerVerified || leadRevalBlocked || partnerRevalBlocked) {
+        const definitiveFail =
+          Boolean(leadNegRec) ||
+          Boolean(partnerNegRec) ||
+          (leadVerified && !leadRevalBlocked && !leadPass) ||
+          (partnerVerified && !partnerRevalBlocked && !partnerPass);
         return {
           ...baseItem,
           status: definitiveFail ? 'FAIL' : 'CANNOT_CHECK',
-          requirementSummary: `Net Worth >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr${reqYears > 1 ? ` (positive for last ${reqYears} FYs)` : ''} (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
           companyEvidenceSummary: `Lead: ${leadVerified ? `₹${leadVal} Cr` : targetRec?.verificationStatus || 'MISSING'} | Partner: ${partnerVerified ? `₹${partnerVal} Cr` : partTargetRec?.verificationStatus || 'MISSING'}`,
           reasoning: definitiveFail
-            ? 'One JV member fails its proportionate Net Worth minimum.'
-            : 'Cannot determine: Verified Net Worth missing for one or both JV members.',
+            ? 'One JV member fails its proportionate or multi-year positive Net Worth requirement.'
+            : leadRevalBlocked || partnerRevalBlocked
+              ? 'Cannot determine: Tender excludes Revaluation Reserves from Net Worth, and qualifying Net Worth excluding Revaluation Reserves is not established in IND AS records.'
+              : 'Cannot determine: Verified Net Worth missing for one or both JV members across required financial years.',
           companyEvidenceRefs: refs,
         };
       }
@@ -1401,7 +1516,7 @@ function evaluateFinancialRule(
       return {
         ...baseItem,
         status: bothPass ? 'PASS' : 'FAIL',
-        requirementSummary: `Net Worth >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+        requirementSummary: `Net Worth >= ₹${reqCr} Cr${reqYears > 1 ? ` (positive for last ${reqYears} FYs)` : ''} (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
         companyEvidenceSummary: `Lead (${lead.companyName}, ${stakes.leadPct}%): ₹${leadVal} Cr (req >= ₹${leadReqCr} Cr) | Partner (${partner.companyName}, ${stakes.partnerPct}%): ₹${partnerVal} Cr (req >= ₹${partnerReqCr} Cr)`,
         reasoning: bothPass
           ? `Platform JV proportionate Net Worth PASSED: Lead ₹${leadVal} Cr >= ₹${leadReqCr} Cr (${stakes.leadPct}%) AND Partner ₹${partnerVal} Cr >= ₹${partnerReqCr} Cr (${stakes.partnerPct}%).`
@@ -1412,18 +1527,43 @@ function evaluateFinancialRule(
 
     // Existing platform JV methodology (route.ts): Consortium Combined Net Worth (Lead + Partner)
     if (isPlatformJvCombined) {
-      const leadVerified = Boolean(targetRec && targetRec.isVerified && typeof targetRec.amountCr === 'number' && Number.isFinite(targetRec.amountCr));
+      const leadVerified = leadWin.hasAllRequiredYears && Boolean(targetRec && targetRec.isVerified && typeof targetRec.amountCr === 'number' && Number.isFinite(targetRec.amountCr));
       const leadVal = leadVerified ? (targetRec!.amountCr as number) : null;
-      const partTargetRec = partner
-        ? rule.targetFinancialYear
-          ? partner.financials.netWorthRecords.find((n) => n.financialYear === rule.targetFinancialYear)
-          : partner.financials.latestVerifiedNetWorth
-        : null;
-      const partnerVerified = Boolean(partTargetRec && partTargetRec.isVerified && typeof partTargetRec.amountCr === 'number' && Number.isFinite(partTargetRec.amountCr));
+      const leadNegRec = leadWin.records.find((r) => typeof r.amountCr === 'number' && r.amountCr <= 0) ?? null;
+      const leadRevalBlocked = excludesReval && leadWin.records.some(isUnverifiedForRevalExclusion);
+
+      const partWin = partner ? selectEntityNetWorthWindow(partner) : null;
+      const partTargetRec = partWin?.targetRec ?? null;
+      const partnerVerified = Boolean(partWin && partWin.hasAllRequiredYears && partTargetRec && partTargetRec.isVerified && typeof partTargetRec.amountCr === 'number' && Number.isFinite(partTargetRec.amountCr));
       const partnerVal = partnerVerified ? (partTargetRec!.amountCr as number) : null;
-      const refs: GenericCompanyEvidenceRef[] = [];
-      if (targetRec) refs.push({ recordId: targetRec.recordId, label: targetRec.label, sourceDocument: targetRec.sourceDocument, sourcePageOrRef: targetRec.sourcePageOrRef, verificationStatus: targetRec.verificationStatus, valueUsed: leadVal });
-      if (partTargetRec) refs.push({ recordId: partTargetRec.recordId, label: partTargetRec.label, sourceDocument: partTargetRec.sourceDocument, sourcePageOrRef: partTargetRec.sourcePageOrRef, verificationStatus: partTargetRec.verificationStatus, valueUsed: partnerVal });
+      const partnerNegRec = partWin?.records.find((r) => typeof r.amountCr === 'number' && r.amountCr <= 0) ?? null;
+      const partnerRevalBlocked = Boolean(partWin && excludesReval && partWin.records.some(isUnverifiedForRevalExclusion));
+
+      const refs: GenericCompanyEvidenceRef[] = [
+        ...toNwRefs(leadWin.records),
+        ...(partWin ? toNwRefs(partWin.records) : []),
+      ];
+
+      if (leadNegRec || partnerNegRec) {
+        return {
+          ...baseItem,
+          status: 'FAIL',
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr${reqYears > 1 ? ` (positive for last ${reqYears} FYs)` : ''}`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ${leadWin.records.map((r) => `${r.financialYear} ₹${r.amountCr} Cr`).join(', ') || 'MISSING'}`,
+          reasoning: `Multi-year Net Worth FAILED: Non-positive Net Worth recorded (${leadNegRec ? `${lead.companyName} ${leadNegRec.financialYear}: ₹${leadNegRec.amountCr} Cr` : `${partner?.companyName} ${partnerNegRec!.financialYear}: ₹${partnerNegRec!.amountCr} Cr`}).`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      if (leadRevalBlocked || partnerRevalBlocked) {
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr${reqYears > 1 ? ` (positive for last ${reqYears} FYs, excluding Revaluation Reserves)` : ' (excluding Revaluation Reserves)'}`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ${leadWin.records.map((r) => `${r.financialYear}: ₹${r.amountCr} Cr`).join(' | ')}`,
+          reasoning: 'Cannot determine: Tender excludes Revaluation Reserves from Net Worth, but IND AS Net Worth records do not establish the excluded Revaluation Reserve component. CA breakdown excluding Revaluation Reserves is required.',
+          companyEvidenceRefs: refs,
+        };
+      }
 
       if (leadVerified && partnerVerified) {
         const combinedNw = Number(((leadVal as number) + (partnerVal as number)).toFixed(2));
@@ -1431,10 +1571,10 @@ function evaluateFinancialRule(
         return {
           ...baseItem,
           status: passed ? 'PASS' : 'FAIL',
-          requirementSummary: `Net Worth >= ₹${reqCr} Cr`,
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr${reqYears > 1 ? ` (positive for last ${reqYears} FYs)` : ''}`,
           companyEvidenceSummary: `Consortium Net Worth: ₹${combinedNw} Cr (Lead ${lead.companyName}: ₹${leadVal} Cr + Partner ${partner!.companyName}: ₹${partnerVal} Cr)`,
           reasoning: passed
-            ? `Existing platform JV methodology: Consortium Net Worth ₹${combinedNw} Cr (₹${leadVal} Cr + ₹${partnerVal} Cr) satisfies >= ₹${reqCr} Cr.`
+            ? `Existing platform JV methodology: Consortium Net Worth ₹${combinedNw} Cr (₹${leadVal} Cr + ₹${partnerVal} Cr) satisfies >= ₹${reqCr} Cr across all ${reqYears} verified FY(s).`
             : `Existing platform JV methodology: Consortium Net Worth ₹${combinedNw} Cr (₹${leadVal} Cr + ₹${partnerVal} Cr) is below ₹${reqCr} Cr.`,
           companyEvidenceRefs: refs,
         };
@@ -1443,9 +1583,9 @@ function evaluateFinancialRule(
         return {
           ...baseItem,
           status: 'PASS',
-          requirementSummary: `Net Worth >= ₹${reqCr} Cr`,
-          companyEvidenceSummary: `Lead (${lead.companyName}): ₹${leadVal} Cr >= ₹${reqCr} Cr | Partner: ${partTargetRec?.verificationStatus || 'MISSING'}`,
-          reasoning: `Lead verified Net Worth ₹${leadVal} Cr independently satisfies >= ₹${reqCr} Cr.`,
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr${reqYears > 1 ? ` (positive for last ${reqYears} FYs)` : ''}`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ${leadWin.records.map((r) => `${r.financialYear}: ₹${r.amountCr} Cr`).join(' | ')} >= ₹${reqCr} Cr | Partner: ${partTargetRec?.verificationStatus || 'MISSING'}`,
+          reasoning: `Lead verified Net Worth ₹${leadVal} Cr across ${reqYears} consecutive FY(s) independently satisfies >= ₹${reqCr} Cr.`,
           companyEvidenceRefs: refs,
         };
       }
@@ -1453,65 +1593,115 @@ function evaluateFinancialRule(
         return {
           ...baseItem,
           status: 'PASS',
-          requirementSummary: `Net Worth >= ₹${reqCr} Cr`,
+          requirementSummary: `Net Worth >= ₹${reqCr} Cr${reqYears > 1 ? ` (positive for last ${reqYears} FYs)` : ''}`,
           companyEvidenceSummary: `Lead: ${targetRec?.verificationStatus || 'MISSING'} | Partner (${partner!.companyName}): ₹${partnerVal} Cr >= ₹${reqCr} Cr`,
-          reasoning: `Partner verified Net Worth ₹${partnerVal} Cr independently satisfies >= ₹${reqCr} Cr.`,
+          reasoning: `Partner verified Net Worth ₹${partnerVal} Cr across ${reqYears} consecutive FY(s) independently satisfies >= ₹${reqCr} Cr.`,
           companyEvidenceRefs: refs,
         };
       }
       return {
         ...baseItem,
         status: 'CANNOT_CHECK',
-        requirementSummary: `Net Worth >= ₹${reqCr} Cr`,
-        companyEvidenceSummary: `Lead: ${leadVerified ? `₹${leadVal} Cr` : targetRec?.verificationStatus || 'MISSING'} | Partner: ${partnerVerified ? `₹${partnerVal} Cr` : partTargetRec?.verificationStatus || 'MISSING'}`,
-        reasoning: 'Cannot determine consortium Net Worth: verified Net Worth is missing/unverified for one or both JV members.',
+        requirementSummary: `Net Worth >= ₹${reqCr} Cr${reqYears > 1 ? ` (positive for last ${reqYears} FYs)` : ''}`,
+        companyEvidenceSummary: `Lead: ${leadVerified ? `₹${leadVal} Cr` : leadWin.missingReason || targetRec?.verificationStatus || 'MISSING'} | Partner: ${partnerVerified ? `₹${partnerVal} Cr` : partWin?.missingReason || partTargetRec?.verificationStatus || 'MISSING'}`,
+        reasoning: 'Cannot determine consortium Net Worth: verified Net Worth is missing/unverified across required financial years for one or both JV members.',
         companyEvidenceRefs: refs,
       };
     }
 
-    if (!targetRec || !targetRec.isVerified || typeof targetRec.amountCr !== 'number' || !Number.isFinite(targetRec.amountCr)) {
+    // Standalone Lead evaluation (GA-Infra-14.1: multi-year consecutive verification + revaluation reserve safeguard)
+    const leadRefs = toNwRefs(leadWin.records);
+    const reqSummaryLabel = `Net Worth >= ₹${reqCr} Cr${reqYears > 1 ? ` & positive for last ${reqYears} consecutive FYs` : ''}${rule.targetFinancialYear ? ` (closing ${rule.targetFinancialYear})` : ''}${excludesReval ? ' [excluding Revaluation Reserves]' : ''}`;
+
+    // Check for any non-positive year first among available records in the window
+    const negativeYearRec = leadWin.records.find((r) => r.isVerified && typeof r.amountCr === 'number' && r.amountCr <= 0) ?? null;
+    if (negativeYearRec) {
       return {
         ...baseItem,
-        status: 'CANNOT_CHECK',
-        requirementSummary: `Net Worth >= ₹${reqCr} Cr${rule.targetFinancialYear ? ` (${rule.targetFinancialYear})` : ''}`,
-        companyEvidenceSummary: targetRec
-          ? `${targetRec.label}: ${targetRec.verificationStatus} (${targetRec.notes || 'null'})`
-          : 'No verified net worth record found for target FY.',
-        reasoning: `Cannot verify Net Worth: ${rule.targetFinancialYear ? `Net worth for ${rule.targetFinancialYear}` : 'Net worth'} is ${targetRec?.verificationStatus || 'MISSING'}.`,
-        companyEvidenceRefs: targetRec
-          ? [
-              {
-                recordId: targetRec.recordId,
-                label: targetRec.label,
-                sourceDocument: targetRec.sourceDocument,
-                sourcePageOrRef: targetRec.sourcePageOrRef,
-                verificationStatus: targetRec.verificationStatus,
-                valueUsed: null,
-              },
-            ]
-          : [],
+        status: 'FAIL',
+        requirementSummary: reqSummaryLabel,
+        companyEvidenceSummary: leadWin.records.map((r) => `${r.financialYear}: ₹${r.amountCr} Cr`).join(' | '),
+        reasoning: `Net Worth FAILED: Non-positive Net Worth in ${negativeYearRec.financialYear} (₹${negativeYearRec.amountCr} Cr); tender requires positive Net Worth${reqYears > 1 ? ` across all ${reqYears} consecutive financial years` : ''}.`,
+        companyEvidenceRefs: leadRefs,
       };
     }
 
-    const passed = targetRec.amountCr >= reqCr && targetRec.amountCr > 0;
+    if (!leadWin.hasAllRequiredYears || !targetRec || !targetRec.isVerified || typeof targetRec.amountCr !== 'number' || !Number.isFinite(targetRec.amountCr)) {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: reqSummaryLabel,
+        companyEvidenceSummary:
+          leadWin.records.length > 0
+            ? `Available verified FY(s): ${leadWin.records.map((r) => `${r.financialYear}: ₹${r.amountCr} Cr`).join(' | ')}`
+            : 'No verified Net Worth record found for required financial years.',
+        reasoning: `Cannot verify Net Worth: ${leadWin.missingReason || 'Required verified financial-year Net Worth records are incomplete.'}`,
+        companyEvidenceRefs: leadRefs,
+      };
+    }
+
+    if (targetRec.amountCr < reqCr) {
+      return {
+        ...baseItem,
+        status: 'FAIL',
+        requirementSummary: reqSummaryLabel,
+        companyEvidenceSummary: leadWin.records.map((r) => `${r.financialYear}: ₹${r.amountCr} Cr`).join(' | '),
+        reasoning: `Verified Net Worth ₹${targetRec.amountCr} Cr (${targetRec.financialYear}) is below required ₹${reqCr} Cr.`,
+        companyEvidenceRefs: leadRefs,
+      };
+    }
+
+    // Accounting safeguard (GA-Infra-14.1): When tender excludes Revaluation Reserves from Net Worth,
+    // never treat reported IND AS Net Worth as qualifying Net Worth unless the excluded reserve component
+    // or explicit "excluding Revaluation Reserve" basis is established in verified records.
+    if (excludesReval) {
+      const unverifiedRevalRecs = leadWin.records.filter(isUnverifiedForRevalExclusion);
+      if (unverifiedRevalRecs.length > 0) {
+        const fyList = leadWin.records.map((r) => `${r.financialYear}: ₹${r.amountCr} Cr`).join(' | ');
+        const indAsFys = unverifiedRevalRecs.map((r) => r.financialYear).join(', ');
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          requirementSummary: reqSummaryLabel,
+          companyEvidenceSummary: `${fyList} (IND AS reported; Revaluation Reserve exclusion breakdown not established for ${indAsFys})`,
+          reasoning: `Cannot confirm unconditional PASS: All ${leadWin.records.length} consecutive FY(s) show positive reported Net Worth (${fyList}, latest ₹${targetRec.amountCr} Cr >= ₹${reqCr} Cr), but the tender explicitly excludes Revaluation Reserves from Net Worth. Verified IND AS records (${indAsFys}) do not establish the excluded Revaluation Reserve component; CA confirmation of Net Worth excluding Revaluation Reserves is required.`,
+          companyEvidenceRefs: leadRefs,
+        };
+      }
+    }
+
+    const fyBreakdown = leadWin.records.map((r) => `${r.financialYear}: ₹${r.amountCr} Cr`).join(' | ');
     return {
       ...baseItem,
-      status: passed ? 'PASS' : 'FAIL',
-      requirementSummary: `Net Worth >= ₹${reqCr} Cr (${targetRec.financialYear})`,
-      companyEvidenceSummary: `${targetRec.label}: ₹${targetRec.amountCr} Cr`,
-      reasoning: passed
-        ? `Verified Net Worth ₹${targetRec.amountCr} Cr (${targetRec.financialYear}) satisfies >= ₹${reqCr} Cr.`
-        : `Verified Net Worth ₹${targetRec.amountCr} Cr is below ₹${reqCr} Cr.`,
-      companyEvidenceRefs: [
-        {
-          recordId: targetRec.recordId,
-          label: targetRec.label,
-          sourceDocument: targetRec.sourceDocument,
-          sourcePageOrRef: targetRec.sourcePageOrRef,
-          verificationStatus: targetRec.verificationStatus,
-          valueUsed: targetRec.amountCr,
-        },
-      ],
+      status: 'PASS',
+      requirementSummary: reqSummaryLabel,
+      companyEvidenceSummary: reqYears > 1 ? `${lead.companyName} (${reqYears} FYs): ${fyBreakdown}` : `${targetRec.label}: ₹${targetRec.amountCr} Cr`,
+      reasoning:
+        reqYears > 1
+          ? `Verified positive Net Worth across all ${reqYears} consecutive financial years (${fyBreakdown}); latest ${targetRec.financialYear} (₹${targetRec.amountCr} Cr) satisfies >= ₹${reqCr} Cr.`
+          : `Verified Net Worth ₹${targetRec.amountCr} Cr (${targetRec.financialYear}) satisfies >= ₹${reqCr} Cr.`,
+      companyEvidenceRefs: leadRefs,
+    };
+  }
+
+  // GA-Infra-14.1: Strict semantic separation between General Bank Solvency and Unutilized Credit Facilities /
+  // Available Working-Capital Limits / Fund-Based & Non-Fund-Based Sanctioned Facilities / Committed Lines of Credit.
+  // A general bank solvency certificate MUST NEVER independently satisfy an unutilized credit-facility requirement.
+  if (rule.ruleKind === 'CREDIT_FACILITY') {
+    const reqCr = rule.requiredAmountCr as number;
+    const sol = lead.solvency;
+    const hasGeneralSolvency = Boolean(sol && sol.isVerified && sol.amountCr > 0);
+    return {
+      ...baseItem,
+      status: 'CANNOT_CHECK',
+      requirementSummary: `Unutilized Credit Facilities / Committed Working-Capital Limit >= ₹${reqCr} Cr`,
+      companyEvidenceSummary: hasGeneralSolvency
+        ? `General bank solvency certificate on file (${sol.bankName}, ₹${sol.amountCr} Cr, issued ${sol.issueDate}), which does not certify unutilized credit facilities or sanctioned working-capital limits.`
+        : 'No verified unutilized credit-facility, sanctioned working-capital limit, or committed line-of-credit certificate on file.',
+      reasoning: hasGeneralSolvency
+        ? `Cannot determine: General bank solvency certificate (${sol.bankName}, ₹${sol.amountCr} Cr) is on file, but general solvency is not interchangeable with unutilized credit facilities, available working-capital limits, or committed lines of credit (required >= ₹${reqCr} Cr). A verified bank certificate specifically confirming unutilized credit facilities is required.`
+        : `Cannot determine: Verified bank certificate confirming unutilized credit facilities / available working-capital limits >= ₹${reqCr} Cr has not been verified in the company knowledgebase.`,
+      companyEvidenceRefs: [],
     };
   }
 
@@ -2263,9 +2453,57 @@ function evaluateTechnicalRule(
         if (unitNorm === 'km' && Number.isFinite(lenKm)) rawVal = lenKm;
         else if (unitNorm === 'km' && Number.isFinite(lenM)) rawVal = Number((lenM / 1000).toFixed(3));
         else if (unitNorm === 'm' && Number.isFinite(lenM)) rawVal = lenM;
+        else if (unitNorm === 'm' && Number.isFinite(lenKm)) rawVal = Number((lenKm * 1000).toFixed(2));
         if (reqDia !== null) {
           const maxDia = Number(q.max_diameter_mm ?? q.pipe_diameter_mm ?? q.diameter_mm ?? NaN);
           diaOk = Number.isFinite(maxDia) && maxDia >= reqDia;
+        }
+        // GA-Infra-14: Generically inspect descriptive pipeline quantity keys (e.g. *_pipe_*_m, *_pipe_*_km)
+        // when canonical keys are absent, preserving diameter bounds encoded in key names (e.g. 500_1200mm, 700mm).
+        if (rawVal === null || !Number.isFinite(rawVal)) {
+          let bestGenericVal: number | null = null;
+          let bestGenericDiaOk = false;
+          for (const [k, v] of Object.entries(q)) {
+            const num = Number(v);
+            if (!Number.isFinite(num) || num <= 0) continue;
+            if (!/(?:pipe|pipeline|rising_main)/i.test(k)) continue;
+            const isKeyKm = /_km$/i.test(k);
+            const isKeyM = /_m$/i.test(k);
+            if (!isKeyKm && !isKeyM) continue;
+            const converted =
+              unitNorm === 'm'
+                ? isKeyKm
+                  ? Number((num * 1000).toFixed(2))
+                  : num
+                : unitNorm === 'km'
+                  ? isKeyM
+                    ? Number((num / 1000).toFixed(3))
+                    : num
+                  : null;
+            if (converted === null) continue;
+            const diaMatches = Array.from(k.matchAll(/(\d{2,4})(?:_(\d{2,4}))?mm/gi));
+            // If diameter is required and this descriptive key does not state a diameter, skip rather than falsely FAILing
+            if (reqDia !== null && diaMatches.length === 0) continue;
+            const minKeyDia = diaMatches.reduce((mn, m) => {
+              const d1 = Number(m[1] || 0);
+              const d2 = m[2] ? Number(m[2]) : d1;
+              const bucketMin = Math.min(d1, d2);
+              return mn === null ? bucketMin : Math.min(mn, bucketMin);
+            }, null as number | null);
+            const keyDiaOk = reqDia === null ? true : minKeyDia !== null && minKeyDia >= reqDia;
+            if (
+              bestGenericVal === null ||
+              (keyDiaOk && !bestGenericDiaOk) ||
+              (keyDiaOk === bestGenericDiaOk && converted > bestGenericVal)
+            ) {
+              bestGenericVal = converted;
+              bestGenericDiaOk = keyDiaOk;
+            }
+          }
+          if (bestGenericVal !== null) {
+            rawVal = bestGenericVal;
+            diaOk = bestGenericDiaOk;
+          }
         }
       } else if (isPumping) {
         const kw = Number(q.pumping_capacity_kw ?? q.capacity_kw ?? NaN);
@@ -2570,6 +2808,25 @@ function evaluateTechnicalRule(
 
     const verifiedEligible = authorityEligible.filter((w) => w.isVerified);
     const unverifiedEligible = authorityEligible.filter((w) => !w.isVerified);
+
+    // GA-Infra-14: Never falsely FAIL a SIMILAR_WORK clause when its monetary/percentage threshold
+    // is undefined in the tender clause (e.g. generic ITB substantial-completion definitions).
+    if (
+      (rule.minWorkValueCr === null || rule.minWorkValueCr === undefined) &&
+      /\b(?:percentage\s+of\s+(?:the\s+)?(?:estimated|value|contract|project)|90\s*%\s*financial\s+completion|substantially\s+completed)\b/i.test(
+        `${rule.title} ${rule.verbatimQuote}`
+      )
+    ) {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        requirementSummary: rule.title,
+        companyEvidenceSummary: `Verified projects available (${verifiedEligible.length}), but tender clause does not define a specific monetary/percentage threshold or substantial-completion verification.`,
+        reasoning:
+          'Cannot determine: Tender similar-work percentage threshold is undefined in this clause (never coerced to FAIL).',
+        companyEvidenceRefs: [],
+      };
+    }
 
     const minVal = rule.minWorkValueCr ?? 0;
     const minCount = rule.minWorksCount ?? 1;
@@ -3349,6 +3606,18 @@ export function evaluateGenericTender(
       let groupStatus: CriterionStatus;
       if (grp.combinator === 'OR') {
         groupStatus = propagateOr(memberStatuses);
+        // GA-Infra-14: When an OR group is satisfied (at least one alternative PASS), preserve each
+        // sibling's individual assessment result while explicitly explaining which alternative
+        // satisfied the OR group (grouped rules never cause an independent disqualification).
+        if (groupStatus === 'PASS') {
+          const passingIds = memberResults.filter((m) => m.status === 'PASS').map((m) => m.ruleId);
+          for (const mId of grp.memberRuleIds) {
+            const memberItem = itemById.get(mId);
+            if (memberItem && memberItem.status === 'FAIL') {
+              memberItem.reasoning = `${memberItem.reasoning} [Alternative option not met individually, but OR group "${grp.groupId}" is SATISFIED by ${passingIds.join(', ')} — not an independent disqualification.]`;
+            }
+          }
+        }
       } else if (grp.combinator === 'N_OF_M') {
         groupStatus = propagateNOfM(memberStatuses, grp.minRequired ?? 1);
       } else {
@@ -4044,6 +4313,17 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
       valCr = Number((rawNum / 100).toFixed(4));
     } else if (rawNum !== null && /^inr$/i.test(rawUnitStr)) {
       valCr = Number((rawNum / 1e7).toFixed(4));
+    } else if (
+      rawNum !== null &&
+      rawNum > 0 &&
+      rawNum <= 500 &&
+      /^(?:%|percent(?:age)?)$/i.test(rawUnitStr) &&
+      typeof params.estimatedCostCr === 'number' &&
+      Number.isFinite(params.estimatedCostCr) &&
+      params.estimatedCostCr > 0 &&
+      /\b(?:estimated\s*(?:project\s*|contract\s*)?(?:cost|value)|bid\s*cost|project\s*cost)\b/i.test(textLower)
+    ) {
+      valCr = Number(((params.estimatedCostCr * rawNum) / 100).toFixed(4));
     }
 
     if (crit.alternativeGroupId) {
@@ -4062,7 +4342,11 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
     const combinedAllText = `${keyLower} ${textLower}`;
     const isExplicitQualificationThreshold =
       keyLower === 'similar_work_value' ||
-      /\b(?:annual\s*(?:financial\s*)?turnover|average\s*(?:annual\s*)?turnover|peak\s*turnover|net\s*worth|net\s*cash\s*accrual|net\s*working\s*capital|bid\s*capacity|solvency|similar\s+(?:[a-z/&-]+\s+){0,4}(?:work|works|contract|contracts)|physical\s*(?:qualification|criteria)|class[- ]*['"]?a)\b/i.test(
+      keyLower === 'annual_turnover' ||
+      keyLower === 'net_worth' ||
+      keyLower === 'credit_limit' ||
+      keyLower === 'solvency' ||
+      /\b(?:annual\s*(?:financial\s*|construction\s*)?turnover|average\s*(?:annual\s*)?(?:financial\s*|construction\s*)?turnover|\bmaat\b|peak\s*turnover|net\s*worth|net\s*cash\s*accrual|net\s*working\s*capital|bid\s*capacity|solvency|credit\s*facilit|unutilized\s*credit|credit\s*limit|liquid\s*assets|similar\s+(?:[a-z/&-]+\s+){0,4}(?:work|works|contract|contracts)|physical\s*(?:qualification|criteria)|class[- ]*['"]?a)\b/i.test(
         combinedAllText
       );
     const isContractInfoCondition =
@@ -4073,7 +4357,7 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         (/\b(?:comprehensive\s*o\s*&\s*m|operation\s*(?:and|&)\s*maintenance\s*of\s*(?:the\s*)?(?:entire\s*)?(?:project|scope))\b/i.test(combinedAllText) &&
           !/\b(?:experience|completed|executed|performed|similar)\b/i.test(combinedAllText)) ||
         /\b(?:bid\s*validity|tender\s*validity)\b/i.test(combinedAllText) ||
-        /\b(?:revision\s*of\s*rates?|rate\s*revision|fixed\/?firm\s*basis|prices?\s*must\s*be\s*in\s*inr|labor\s*registration\s*fee|supply\s*timeline|pipe\s*supply\s*must\s*be\s*completed|overall\s*completeness\s*and\s*compliance|bidder\s*qualification\s*is\s*determined|approved\s*vendor\s*list|vendor\s*list\s*(?:available|published)|approved\s*make\s*list)\b/i.test(
+        /\b(?:revision\s*of\s*rates?|rate\s*revision|fixed\/?firm\s*basis|prices?\s*must\s*be\s*in\s*inr|labor\s*registration\s*fee|supply\s*timeline|pipe\s*supply\s*must\s*be\s*completed|overall\s*completeness\s*and\s*compliance|bidder\s*qualification\s*is\s*determined|approved\s*vendor\s*list|vendor\s*list\s*(?:available|published)|approved\s*make\s*list|payment\s*(?:timeline|schedule|within\s+\d+\s+days)|final\s*bill\s*payment|prohibition\s+on\s+changing\s+bid\s+price|unbalanced\s+bids?|substantially\s+responsive\s+(?:financial\s+)?bid|conditional\s+or\s+alternative\s+technical\/financial|baseline\s+project\s+schedule|activity\s+duration\s+limits|revised\s+schedule\s+submission|mandatory\s+components\s+to\s+be\s+included\s+in\s+the\s+project\s+schedule)\b/i.test(
           combinedAllText
         ));
 
@@ -4145,26 +4429,86 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         continue;
       }
 
+      // GA-Infra-14: Route JV-only member shareholding / financial distribution clauses to JV_POLICY
+      if (
+        /\b(?:jv\s+lead\s+member\s+must\s+meet|jv\s+financial\s+capacity\s+distribution|lead\s+member\s+must\s+meet\s+\d+\s*%)\b/i.test(
+          combinedAllText
+        )
+      ) {
+        otherRules.push({
+          ruleId: crit.criterionId,
+          title: crit.summary,
+          ruleKind: 'JV_POLICY',
+          sourcePage: crit.sourcePage,
+          clauseNumber: crit.clauseNumber,
+          verbatimQuote: crit.verbatimQuote,
+          evidenceVerified: crit.isVerified,
+          tenderVerificationStatus: crit.verificationStatus,
+          extractedValue: crit.extractedNumericValue ?? crit.normalizedNumericValue ?? null,
+          extractedUnit: crit.extractedUnit ?? crit.normalizedUnit ?? null,
+        });
+        continue;
+      }
+
       let ruleKind: GenericFinancialRule['ruleKind'] = 'UNCLASSIFIED_FINANCIAL';
-      if (/solvency|bank\s*solvency/i.test(combinedAllText)) ruleKind = 'SOLVENCY';
+      const mentionsCreditFacility =
+        /\b(?:unutilized\s*credit(?:\s*facilit(?:y|ies)|s|\s*limit)?|credit\s*facilit(?:y|ies)|credit\s*limit|committed\s*(?:line\s*of\s*credit|credit)|lines?\s*of\s*credit|available\s*working[- ]?capital\s*(?:limit|facilit(?:y|ies))?|working[- ]?capital\s*(?:limit|facilit(?:y|ies)|credit)|fund[- ]?based|non[- ]?fund[- ]?based|sanctioned\s*(?:credit|working[- ]?capital|bank)?\s*(?:limit|facilit(?:y|ies))|liquid\s*assets)\b/i.test(
+          combinedAllText
+        );
+      const mentionsSolvency = /\b(?:bank\s*)?solvency\b/i.test(combinedAllText);
+      const allowsSolvencyAlternative =
+        mentionsSolvency &&
+        (/\bsolvency\b[^.;]{0,45}\b(?:or|\/)\b[^.;]{0,45}\b(?:credit|liquid|working\s*capital)\b/i.test(combinedAllText) ||
+          /\b(?:credit|liquid|working\s*capital)\b[^.;]{0,45}\b(?:or|\/)\b[^.;]{0,45}\bsolvency\b/i.test(combinedAllText));
+
+      if (mentionsCreditFacility && !allowsSolvencyAlternative) ruleKind = 'CREDIT_FACILITY';
+      else if (mentionsSolvency) ruleKind = 'SOLVENCY';
       else if (/net\s*cash\s*accrual/i.test(combinedAllText)) ruleKind = 'NET_CASH_ACCRUAL';
       else if (/net\s*working\s*capital|working\s*capital/i.test(combinedAllText)) ruleKind = 'NET_WORKING_CAPITAL';
       else if (/net\s*worth/i.test(combinedAllText)) ruleKind = 'NET_WORTH';
       else if (/bid\s*capacity/i.test(combinedAllText)) ruleKind = 'BID_CAPACITY';
-      else if (/average|avg/i.test(textLower) && /turnover/i.test(combinedAllText)) ruleKind = 'THREE_YEAR_AVG_TURNOVER';
+      else if ((/average|avg|\bmaat\b/i.test(textLower) || keyLower === 'annual_turnover') && /turnover|\bmaat\b/i.test(combinedAllText)) ruleKind = 'THREE_YEAR_AVG_TURNOVER';
       else if (/peak/i.test(textLower) && /turnover/i.test(combinedAllText)) ruleKind = 'PEAK_TURNOVER';
-      else if (/turnover/i.test(combinedAllText)) ruleKind = 'ANNUAL_TURNOVER_N_OF_M';
+      else if (/turnover|\bmaat\b/i.test(combinedAllText)) ruleKind = 'ANNUAL_TURNOVER_N_OF_M';
 
       const threeOfFive = /3\s*(?:financial\s*)?years?\s*(?:out\s*of|in)\s*(?:last\s*)?5/i.test(textLower);
       const fyMatch = `${crit.summary} ${crit.verbatimQuote}`.match(/\bFY\s*20\d{2}-\d{2}\b/i);
+
+      // GA-Infra-14.1: Parse multi-year Net Worth requirement (e.g. "last 3 financial years", "preceding three years")
+      // and detect whether the tender excludes Revaluation Reserves from Net Worth.
+      let parsedNetWorthYears = 1;
+      if (ruleKind === 'NET_WORTH') {
+        const wordToNum: Record<string, number> = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7 };
+        const nwYrMatch = textLower.match(
+          /\b(?:last|preceding|past|each\s+of\s+the\s+last|consecutive|for)\s+(?:(\d+)|(two|three|four|five|six|seven))\s*(?:\(\s*\d+\s*\)\s*)?(?:consecutive\s+)?(?:audited\s+)?(?:financial\s+)?years?\b/i
+        );
+        if (nwYrMatch) {
+          const parsed = nwYrMatch[1] ? Number(nwYrMatch[1]) : wordToNum[nwYrMatch[2].toLowerCase()];
+          if (Number.isFinite(parsed) && parsed >= 2 && parsed <= 10) {
+            parsedNetWorthYears = parsed;
+          }
+        }
+      }
+      const clauseExcludesReval =
+        ruleKind === 'NET_WORTH' &&
+        (/\bexclud(?:ing|es|ed)\s+(?:the\s+)?revaluation\s+reserves?\b|\brevaluation\s+reserves?\s+(?:shall\s+be\s+|are\s+|is\s+)?excluded\b|\bwithout\s+revaluation\s+reserves?\b|\bless\s*\(?[^.]{0,60}\brevaluation\s+reserves?\b/i.test(
+          combinedAllText
+        ) ||
+          params.verifiedCriteria.some((vc) =>
+            /\bnet\s*worth\b[^.]{0,180}\b(?:less|exclud(?:ing|es|ed)|minus)\b[^.]{0,120}\brevaluation\s+reserves?\b|\brevaluation\s+reserves?\b[^.]{0,80}\b(?:excluded|deducted)\b[^.]{0,80}\bnet\s*worth\b/i.test(
+              `${vc.summary || ''} ${vc.verbatimQuote || ''}`
+            )
+          ));
+
       financialRules.push({
         ruleId: crit.criterionId,
         title: crit.summary,
         ruleKind,
         requiredAmountCr: valCr,
-        requiredYearsCount: threeOfFive ? 3 : 1,
+        requiredYearsCount: ruleKind === 'NET_WORTH' ? parsedNetWorthYears : threeOfFive ? 3 : 1,
         windowYearsCount: threeOfFive ? 5 : undefined,
         targetFinancialYear: fyMatch ? fyMatch[0].toUpperCase().replace(/\s+/, ' ') : null,
+        excludesRevaluationReserve: clauseExcludesReval || undefined,
         escalationMultipliers:
           ruleKind === 'ANNUAL_TURNOVER_N_OF_M' || ruleKind === 'THREE_YEAR_AVG_TURNOVER'
             ? params.escalationMultipliers
@@ -4182,7 +4526,11 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
       const combinedTechText = `${keyLower} ${textLower}`;
 
       // Route non-technical procedural/JV/termination clauses that landed in TECHNICAL to OTHER rules
-      if (/\b(?:jv\s*shareholding|joint\s*venture\s*details|provide\s*jv\s*details)\b/i.test(combinedTechText)) {
+      if (
+        /\b(?:jv\s*shareholding|joint\s*venture\s*details|provide\s*jv\s*details|jv\s+financial\s+capacity\s+distribution|jv\s+lead\s+member\s+must\s+meet)\b/i.test(
+          combinedTechText
+        )
+      ) {
         otherRules.push({
           ruleId: crit.criterionId,
           title: crit.summary,
