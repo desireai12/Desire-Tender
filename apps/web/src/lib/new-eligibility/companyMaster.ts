@@ -59,6 +59,14 @@ export interface CompanyMasterProfile {
   year_wise_net_worth: Record<string, number | null>;
   latest_net_worth_cr: number;
   latest_net_worth_year: string;
+  year_wise_net_cash_accrual?: Record<string, number>;
+  year_wise_other_income?: Record<string, number>;
+  year_wise_total_assets?: Record<string, number>;
+  year_wise_current_assets?: Record<string, number>;
+  year_wise_total_liabilities?: Record<string, number>;
+  year_wise_gross_profit?: Record<string, number>;
+  year_wise_net_profit?: Record<string, number>;
+  year_wise_working_capital?: Record<string, number>;
   solvency_amount_cr: number;
   solvency_certificate: {
     bank_name: string;
@@ -87,29 +95,127 @@ export const DESIRE_ENERGY_MASTER: CompanyMasterProfile = {
   pan: 'AAECD3266E',
   gst: '24AAECD3266E1ZZ',
 
-  // Year-wise Turnover Table (Form-7 Audited, CA Certified)
+  // Year-wise Turnover / Construction Income (Audited CA Certificate, Amount in Crores)
   year_wise_turnover: {
-    'FY 2021-22': 100.83,
+    'FY 2017-18': 28.10,
+    'FY 2018-19': 29.05,
+    'FY 2019-20': 32.27,
+    'FY 2020-21': 48.98,
+    'FY 2021-22': 100.84,
     'FY 2022-23': 201.53,
-    'FY 2023-24': 350.66,
+    'FY 2023-24': 350.67,
     'FY 2024-25': 263.63,
     'FY 2025-26': 256.52,
   },
-  // Audited 3-year average: (FY 22-23 to FY 24-25): (201.53 + 350.66 + 263.63) / 3 = 271.94 Cr
-  three_year_average_turnover: 271.94,
-  peak_turnover_cr: 350.66,
+  // Audited 3-year average (FY 2023-24 to FY 2025-26): (350.67 + 263.63 + 256.52) / 3 = 290.27 Cr
+  three_year_average_turnover: 290.27,
+  peak_turnover_cr: 350.67,
   peak_turnover_year: 'FY 2023-24',
 
-  // Year-wise Net Worth Table (Audited Balance Sheet Notes)
+  // Year-wise Net Worth (Audited CA Certificate, Amount in Crores)
   year_wise_net_worth: {
+    'FY 2017-18': 1.49,
+    'FY 2018-19': 2.79,
+    'FY 2019-20': 4.19,
     'FY 2020-21': 7.05,
     'FY 2021-22': 13.95,
     'FY 2022-23': 27.25,
     'FY 2023-24': 52.62,
-    'FY 2024-25': null, // UNVERIFIED — Pending upload of signed audited balance sheet
+    'FY 2024-25': 72.18,
+    'FY 2025-26': 91.88,
   },
-  latest_net_worth_cr: 52.62,
-  latest_net_worth_year: 'FY 2023-24',
+  latest_net_worth_cr: 91.88,
+  latest_net_worth_year: 'FY 2025-26',
+
+  // Additional Audited Financial Metrics (CA Certificate, Amount in Crores)
+  year_wise_net_cash_accrual: {
+    'FY 2017-18': 1.18,
+    'FY 2018-19': 1.65,
+    'FY 2019-20': 1.80,
+    'FY 2020-21': 3.22,
+    'FY 2021-22': 7.29,
+    'FY 2022-23': 14.43,
+    'FY 2023-24': 27.65,
+    'FY 2024-25': 22.28,
+    'FY 2025-26': 21.96,
+  },
+  year_wise_other_income: {
+    'FY 2017-18': 0.02,
+    'FY 2018-19': 0.07,
+    'FY 2019-20': 0.00,
+    'FY 2020-21': 0.10,
+    'FY 2021-22': 0.68,
+    'FY 2022-23': 0.24,
+    'FY 2023-24': 0.97,
+    'FY 2024-25': 1.02,
+    'FY 2025-26': 0.85,
+  },
+  year_wise_total_assets: {
+    'FY 2017-18': 5.24,
+    'FY 2018-19': 7.83,
+    'FY 2019-20': 9.01,
+    'FY 2020-21': 19.53,
+    'FY 2021-22': 22.40,
+    'FY 2022-23': 58.14,
+    'FY 2023-24': 97.91,
+    'FY 2024-25': 141.72,
+    'FY 2025-26': 173.73,
+  },
+  year_wise_current_assets: {
+    'FY 2017-18': 3.80,
+    'FY 2018-19': 6.52,
+    'FY 2019-20': 6.65,
+    'FY 2020-21': 16.33,
+    'FY 2021-22': 17.87,
+    'FY 2022-23': 33.39,
+    'FY 2023-24': 66.91,
+    'FY 2024-25': 101.50,
+    'FY 2025-26': 126.28,
+  },
+  year_wise_total_liabilities: {
+    'FY 2017-18': 3.75,
+    'FY 2018-19': 5.04,
+    'FY 2019-20': 4.82,
+    'FY 2020-21': 12.48,
+    'FY 2021-22': 8.45,
+    'FY 2022-23': 30.89,
+    'FY 2023-24': 45.25,
+    'FY 2024-25': 69.55,
+    'FY 2025-26': 81.85,
+  },
+  year_wise_gross_profit: {
+    'FY 2017-18': 7.45,
+    'FY 2018-19': 9.20,
+    'FY 2019-20': 3.75,
+    'FY 2020-21': 5.00,
+    'FY 2021-22': 10.71,
+    'FY 2022-23': 22.48,
+    'FY 2023-24': 43.05,
+    'FY 2024-25': 37.41,
+    'FY 2025-26': 37.55,
+  },
+  year_wise_net_profit: {
+    'FY 2017-18': 0.95,
+    'FY 2018-19': 1.31,
+    'FY 2019-20': 1.40,
+    'FY 2020-21': 2.86,
+    'FY 2021-22': 6.59,
+    'FY 2022-23': 13.29,
+    'FY 2023-24': 25.37,
+    'FY 2024-25': 19.56,
+    'FY 2025-26': 19.70,
+  },
+  year_wise_working_capital: {
+    'FY 2017-18': 0.27,
+    'FY 2018-19': 1.62,
+    'FY 2019-20': 1.94,
+    'FY 2020-21': 4.10,
+    'FY 2021-22': 9.80,
+    'FY 2022-23': 8.82,
+    'FY 2023-24': 27.96,
+    'FY 2024-25': 41.67,
+    'FY 2025-26': 62.33,
+  },
 
   // Solvency Certificate (Kotak Mahindra Bank)
   solvency_amount_cr: 72.18,

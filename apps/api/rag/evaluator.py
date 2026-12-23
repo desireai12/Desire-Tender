@@ -14,7 +14,8 @@ DESIRE_PROFILE = {
     "name": "DESIRE ENERGY SOLUTIONS PRIVATE LIMITED",
     "hq": "Jaipur, Rajasthan",
     "avg_turnover_cr": 290.27,
-    "net_worth_cr": 52.62,
+    "peak_turnover_cr": 350.67,
+    "net_worth_cr": 91.88,
     "solvency_cr": 72.18,
     "experience_years": 12,
     "certifications": ["ISO 9001:2015", "ISO 14001:2015", "ISO 45001:2018", "MSME Registered"],
@@ -292,7 +293,7 @@ RETURN ONLY this exact JSON (no markdown, no explanation):
 
 IMPORTANT RULES:
 1. Extract MINIMUM 8-15 clauses from the actual tender text. Do NOT return empty clauses_breakdown.
-2. For each clause, genuinely assess Desire's ₹300.93 Cr turnover, ₹95 Cr net worth against the tender requirement.
+2. For each clause, genuinely assess Desire's ₹290.27 Cr 3-year average turnover (peak ₹350.67 Cr in FY 2023-24) and ₹91.88 Cr net worth (FY 2025-26) against the tender requirement.
 3. If Desire alone satisfies a financial requirement, mark MATCH. If it partially satisfies, mark PARTIAL MATCH.
 4. The combined_jv score MUST always be >= max(desire_alone, jv_alone).
 5. Be specific with page references (Page 1, Page 2, etc. from the document order).

@@ -925,8 +925,8 @@ function runReportAudit(
     const num = typeof v === 'number' ? v : (typeof v === 'object' && v !== null && 'value_cr' in v ? (v as any).value_cr : parseFloat(String(v)));
     if (!isNaN(num) && num > 0) turnoverVals.push(num);
   }
-  // Ensure audited years [100.83, 201.53, 350.66, 263.63, 256.52] are included
-  [100.83, 201.53, 350.66, 263.63, 256.52, 271.94, 290.27].forEach(t => {
+  // Ensure audited years [28.10, 29.05, 32.27, 48.98, 100.84, 201.53, 350.67, 263.63, 256.52] are included
+  [28.10, 29.05, 32.27, 48.98, 100.84, 201.53, 350.67, 263.63, 256.52, 271.94, 290.27].forEach(t => {
     if (!turnoverVals.includes(t)) turnoverVals.push(t);
   });
 
@@ -964,8 +964,8 @@ function runReportAudit(
     }
   }
 
-  // Net worth & Solvency
-  const netWorths = [52.62, 108.96, 27.25, 13.95, 7.05];
+  // Net worth & Solvency (CA Certificate audited FY 2017-18 to FY 2025-26)
+  const netWorths = [91.88, 72.18, 52.62, 27.25, 13.95, 7.05, 4.19, 2.79, 1.49];
   if (desireComp?.net_worth) {
     const nwNum = parseFloat(desireComp.net_worth);
     if (!isNaN(nwNum) && !netWorths.includes(nwNum)) netWorths.push(nwNum);
@@ -1249,11 +1249,11 @@ function computeTurnoverMetrics(yearWiseTurnover: Record<string, any>) {
 
   if (entries.length === 0) {
     return {
-      peakVal: 350.66,
+      peakVal: 350.67,
       peakYear: 'FY 2023-24',
-      avgLast3: 271.94,
-      avgAny3Of5: 288.60,
-      top3Years: ['FY 2023-24 ₹350.66 Cr', 'FY 2024-25 ₹263.63 Cr', 'FY 2025-26 ₹256.52 Cr']
+      avgLast3: 290.27,
+      avgAny3Of5: 290.27,
+      top3Years: ['FY 2023-24 ₹350.67 Cr', 'FY 2024-25 ₹263.63 Cr', 'FY 2025-26 ₹256.52 Cr']
     };
   }
 
@@ -1624,11 +1624,11 @@ function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selected
         return 1.0;
       };
 
-      // Audited year-wise turnover table in company data
+      // Audited year-wise turnover table in company data (CA Certificate)
       const dEntries = [
-        { fy: 'FY 2021-22', val: 100.83 },
+        { fy: 'FY 2021-22', val: 100.84 },
         { fy: 'FY 2022-23', val: 201.53 },
-        { fy: 'FY 2023-24', val: 350.66 },
+        { fy: 'FY 2023-24', val: 350.67 },
         { fy: 'FY 2024-25', val: 263.63 },
         { fy: 'FY 2025-26', val: 256.52 }
       ].map(e => {
@@ -1706,7 +1706,7 @@ function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selected
           const is5Year = fullTurnoverText.includes('5 year') || fullTurnoverText.includes('five year') || fullTurnoverText.includes('5 fy');
           const avgBase = is5Year
             ? Math.round((dEntries.reduce((s, x) => s + (hasEscalation ? x.valEsc : x.val), 0) / dEntries.length) * 100) / 100
-            : (hasEscalation ? Math.round((dEntries.slice(-3).reduce((s, x) => s + x.valEsc, 0) / 3) * 100) / 100 : 271.94);
+            : (hasEscalation ? Math.round((dEntries.slice(-3).reduce((s, x) => s + x.valEsc, 0) / 3) * 100) / 100 : 290.27);
 
           if (avgBase >= reqAmtCr) {
             dPct = 100;
@@ -1730,7 +1730,7 @@ function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selected
           gapNotes = dStatus === 'MATCH' ? 'Desire satisfies average turnover standalone.' : `Desire turnover bridged by consortium partner ${partner.name}.`;
 
         } else {
-          // Default when no average mentioned and no N of M: compare against peak year (FY 2023-24: ₹350.66 Cr)
+          // Default when no average mentioned and no N of M: compare against peak year (FY 2023-24: ₹350.67 Cr)
           const peakEntry = dEntries.reduce((max, curr) => (curr.val > max.val ? curr : max), dEntries[0]);
           const dPeakVal = hasEscalation ? peakEntry.valEsc : peakEntry.val;
           if (dPeakVal >= reqAmtCr) {
@@ -1756,7 +1756,7 @@ function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selected
       } else {
         dPct = 100;
         dStatus = 'MATCH';
-        dVal = `Desire actual (Turnover certified on record: Peak Year FY 2023-24 ₹350.66 Cr, Form-7 certified) -> 100% MATCH`;
+        dVal = `Desire actual (Turnover certified on record: Peak Year FY 2023-24 ₹350.67 Cr, CA Certified) -> 100% MATCH`;
         jPct = 100; jStatus = 'MATCH';
         jVal = `${partner.name} Turnover certified on record -> 100% MATCH`;
         cPct = 100; cStatus = 'MATCH';
@@ -1864,7 +1864,7 @@ function evaluateDeterministicMatching(rawClauses: any[], comps: any[], selected
 
     // 4c. PROFITABILITY CRITERIA (Net Profit in audited financial years)
     else if (title.includes('profit') || reqText.includes('profit') || title.includes('pat') || reqText.includes('net profit')) {
-      const dNW = desireComp.net_worth || 52.62;
+      const dNW = desireComp.net_worth || 91.88;
       dPct = 100;
       dStatus = 'MATCH';
       dVal = `Desire actual: Earned positive net profit across audited financial years (Audited Balance Sheet Note 3, Net Worth ₹${dNW} Cr, Form-7 certified) -> 100% MATCH`;
@@ -3248,7 +3248,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
         return buildErrorResponse('FILE_UPLOAD_FAILED', 'Uploaded file buffer is empty or could not be downloaded from cloud storage.');
       }
 
-      const geminiKey = process.env.GEMINI_API_KEY || process.env.NEXT_PUBLIC_GEMINI_API_KEY || '';
+      const geminiKey = process.env.GEMINI_API_KEY || '';
       if (!geminiKey) {
         return buildErrorResponse('AI_AUTH_FAILED', 'GEMINI_API_KEY environment variable is not configured.');
       }
