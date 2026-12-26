@@ -50,9 +50,19 @@ import type {
 import type {
   FinancialKnowledgeRecord,
   HistoricalReferenceHint,
+  KnowledgeCategory,
   VerifiedCompanyKnowledgeBundle,
   VerifiedCredentialBase,
 } from './verifiedCompanyKnowledge';
+import {
+  buildCannotCheckExplanation,
+  calculateDeterministicShortfall,
+  classifyCannotCheckReasonCode,
+  retrieveCompanyEvidenceForCriterion,
+  type CannotCheckReasonCode,
+  type DeterministicShortfallResult,
+  type RetrievalCompletenessLedger,
+} from './companyEvidenceRetriever';
 
 export type ReadinessDomain = 'CORPORATE_QUALIFICATION' | 'PROPOSAL_READINESS' | 'CONTRACTUAL_INFO';
 
@@ -69,9 +79,12 @@ export interface GenericFinancialRule {
     | 'ANNUAL_TURNOVER_N_OF_M'
     | 'THREE_YEAR_AVG_TURNOVER'
     | 'PEAK_TURNOVER'
+    | 'CONSTRUCTION_TURNOVER'
     | 'NET_WORTH'
     | 'NET_CASH_ACCRUAL'
     | 'NET_WORKING_CAPITAL'
+    | 'PROFIT_AFTER_TAX'
+    | 'PROFIT_BEFORE_TAX'
     | 'SOLVENCY'
     | 'CREDIT_FACILITY'
     | 'BID_CAPACITY'
@@ -79,6 +92,7 @@ export interface GenericFinancialRule {
   requiredAmountCr: number | null;
   requiredYearsCount?: number;
   windowYearsCount?: number;
+  requireConsecutiveYears?: boolean;
   targetFinancialYear?: string | null;
   excludesRevaluationReserve?: boolean;
   escalationMultipliers?: Record<string, number>;
@@ -219,6 +233,9 @@ export interface GenericEvaluatedItem {
   verbatimQuote: string;
   alternativeGroupId?: string | null;
   companyEvidenceRefs: GenericCompanyEvidenceRef[];
+  cannotCheckReasonCode?: CannotCheckReasonCode | null;
+  shortfall?: DeterministicShortfallResult | null;
+  retrievalLedger?: RetrievalCompletenessLedger | null;
 }
 
 function toCompanyEvidenceRef(
@@ -681,6 +698,17 @@ function evaluateFinancialRule(
     return {
       ...baseItem,
       status: 'CANNOT_CHECK',
+      cannotCheckReasonCode: 'JV_ALLOCATION_UNVERIFIED',
+      shortfall: calculateDeterministicShortfall({
+        metricKey: rule.ruleKind,
+        evidenceMetricKey: rule.ruleKind,
+        requiredValue: rule.requiredAmountCr,
+        requiredUnit: 'Cr',
+        verifiedValue: null,
+        verifiedUnit: 'Cr',
+        isVerified: false,
+        allocationVerified: false,
+      }),
       requirementSummary: rule.requiredAmountCr ? `${rule.title} (>= ₹${rule.requiredAmountCr} Cr)` : rule.title,
       companyEvidenceSummary: 'JV member financial stakes are not explicitly configured.',
       reasoning:
@@ -689,9 +717,444 @@ function evaluateFinancialRule(
     };
   }
 
-  // D4.4.51: Never substitute annual turnover for Net Cash Accrual, Net Working Capital, or unclassified financial rules
-  if (rule.ruleKind === 'NET_CASH_ACCRUAL' || rule.ruleKind === 'NET_WORKING_CAPITAL') {
-    const metricLabel = rule.ruleKind === 'NET_CASH_ACCRUAL' ? 'Net Cash Accrual' : 'Net Working Capital';
+  // GA-Infra-15.2: Helper for deterministic multi-FY financial metric evaluation (PAT, PBT, Working Capital, Construction Turnover)
+  const evaluateStructuredFinancialMetric = (cfg: {
+    metricKey: FinancialKnowledgeRecord['metric'];
+    metricLabel: string;
+    records: FinancialKnowledgeRecord[];
+    partnerRecords?: FinancialKnowledgeRecord[];
+    requireMonetaryThreshold: boolean;
+  }): GenericEvaluatedItem => {
+    const reqCr =
+      typeof rule.requiredAmountCr === 'number' && Number.isFinite(rule.requiredAmountCr) && rule.requiredAmountCr > 0
+        ? rule.requiredAmountCr
+        : null;
+    const reqYears = Math.max(1, rule.requiredYearsCount ?? 1);
+    const windowYears = rule.windowYearsCount ? Math.max(reqYears, rule.windowYearsCount) : null;
+    const requireConsec = Boolean(rule.requireConsecutiveYears);
+
+    const retrieval = retrieveCompanyEvidenceForCriterion({
+      authorizedCompanyId: lead.companyId,
+      criterionId: rule.ruleId,
+      categories: ['FINANCIAL'],
+      financialMetrics: [cfg.metricKey],
+      leadBundle: lead,
+      partnerBundle: partner,
+      jvModeEnabled: Boolean(partner),
+      jvPoolingPermitted: jvPolicy.status === 'PERMITTED' && jvPolicy.financialFormula !== 'FORMULA_NOT_SPECIFIED',
+      evaluationTimestampIso: `${lead.evaluationDateIso}T00:00:00.000Z`,
+    });
+
+    // Fail-closed on verified source conflicts (NEVER silently pick one value for PASS!)
+    if (retrieval.conflicts.length > 0) {
+      const conflictMsg = retrieval.conflicts.map((c) => c.explanation).join(' | ');
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        cannotCheckReasonCode: 'SOURCE_CONFLICT',
+        shortfall: calculateDeterministicShortfall({
+          metricKey: cfg.metricKey,
+          evidenceMetricKey: cfg.metricKey,
+          requiredValue: reqCr,
+          requiredUnit: 'Cr',
+          verifiedValue: null,
+          verifiedUnit: 'Cr',
+          isVerified: false,
+          hasSourceConflict: true,
+        }),
+        retrievalLedger: retrieval.ledger,
+        requirementSummary: reqCr ? `${cfg.metricLabel} >= ₹${reqCr} Cr` : rule.title,
+        companyEvidenceSummary: `Conflicting verified ${cfg.metricLabel} sources detected.`,
+        reasoning: buildCannotCheckExplanation({
+          reasonCode: 'SOURCE_CONFLICT',
+          requirementLabel: reqCr ? `${cfg.metricLabel} >= ₹${reqCr} Cr` : rule.title,
+          searchedCategories: ['FINANCIAL'],
+          foundSummary: conflictMsg,
+          missingOrBlocker: 'Multiple verified sources report different figures for the same financial year.',
+          requiredNextEvidence: `Reconciled CA certificate / audited financial statement resolving ${cfg.metricLabel} discrepancy.`,
+        }),
+        companyEvidenceRefs: retrieval.verifiedRecords.map((e) =>
+          toCompanyEvidenceRef(e.record, (e.record as FinancialKnowledgeRecord).amountCr)
+        ),
+      };
+    }
+
+    const parseFyYear = (fy?: string | null): number => {
+      const m = String(fy || '').match(/(20\d{2})\s*[-–/]\s*\d{2,4}/);
+      return m ? Number(m[1]) : -1;
+    };
+
+    const allLeadRecs = (cfg.records || [])
+      .slice()
+      .sort((a, b) => parseFyYear(a.financialYear) - parseFyYear(b.financialYear));
+
+    // Check expired or unverified-only records
+    const verifiedLeadRecs = allLeadRecs.filter(
+      (r) => r.isVerified && !r.isExpired && typeof r.amountCr === 'number' && Number.isFinite(r.amountCr)
+    );
+    const expiredLeadRecs = allLeadRecs.filter((r) => r.isExpired || r.verificationStatus === 'EXPIRED');
+    const unverifiedLeadRecs = allLeadRecs.filter((r) => !r.isVerified && !r.isExpired);
+
+    if (verifiedLeadRecs.length === 0) {
+      const hasExpired = expiredLeadRecs.length > 0;
+      const hasUnverified = unverifiedLeadRecs.length > 0;
+      const reasonCode: CannotCheckReasonCode = hasExpired
+        ? 'CERTIFICATE_EXPIRED'
+        : hasUnverified
+          ? 'EVIDENCE_UNVERIFIED'
+          : 'REQUIRED_FIELD_MISSING';
+      const altMetricNote =
+        cfg.metricKey === 'WORKING_CAPITAL' && lead.solvency?.isVerified
+          ? ` General bank solvency (₹${lead.solvency.amountCr} Cr) is on file, but solvency and working capital are different financial metrics and cannot be substituted.`
+          : '';
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        cannotCheckReasonCode: reasonCode,
+        shortfall: calculateDeterministicShortfall({
+          metricKey: cfg.metricKey,
+          evidenceMetricKey:
+            cfg.metricKey === 'WORKING_CAPITAL' && lead.solvency?.isVerified ? 'SOLVENCY' : cfg.metricKey,
+          requiredValue: reqCr,
+          requiredUnit: 'Cr',
+          verifiedValue: null,
+          verifiedUnit: 'Cr',
+          isVerified: false,
+          isExpired: hasExpired,
+        }),
+        retrievalLedger: retrieval.ledger,
+        requirementSummary: reqCr ? `${cfg.metricLabel} >= ₹${reqCr} Cr` : rule.title,
+        companyEvidenceSummary: hasExpired
+          ? `${cfg.metricLabel} certificate is EXPIRED.`
+          : hasUnverified
+            ? `${cfg.metricLabel} record(s) found but UNVERIFIED.`
+            : `No verified ${cfg.metricLabel} record in company knowledge bundle.`,
+        reasoning:
+          buildCannotCheckExplanation({
+            reasonCode,
+            requirementLabel: reqCr ? `${cfg.metricLabel} >= ₹${reqCr} Cr` : rule.title,
+            searchedCategories: ['FINANCIAL'],
+            foundSummary: hasExpired
+              ? `${expiredLeadRecs.length} expired ${cfg.metricLabel} record(s)`
+              : hasUnverified
+                ? `${unverifiedLeadRecs.length} unverified ${cfg.metricLabel} record(s)`
+                : `0 verified ${cfg.metricLabel} records`,
+            missingOrBlocker: `Verified audited ${cfg.metricLabel} data is unavailable.${altMetricNote}`,
+            requiredNextEvidence: `Audited financial statements / CA certificate establishing ${cfg.metricLabel}${rule.targetFinancialYear ? ` for ${rule.targetFinancialYear}` : ''}.`,
+          }),
+        companyEvidenceRefs: allLeadRecs.map((r) => toCompanyEvidenceRef(r, r.amountCr)),
+      };
+    }
+
+    // Specific target FY lookup
+    if (rule.targetFinancialYear) {
+      const fyRec = verifiedLeadRecs.find((r) => r.financialYear === rule.targetFinancialYear);
+      if (!fyRec) {
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          cannotCheckReasonCode: 'REQUIRED_FIELD_MISSING',
+          shortfall: calculateDeterministicShortfall({
+            metricKey: cfg.metricKey,
+            evidenceMetricKey: cfg.metricKey,
+            requiredValue: reqCr,
+            requiredUnit: 'Cr',
+            verifiedValue: null,
+            verifiedUnit: 'Cr',
+            isVerified: false,
+            applicableFinancialYear: rule.targetFinancialYear,
+          }),
+          retrievalLedger: retrieval.ledger,
+          requirementSummary: reqCr
+            ? `${cfg.metricLabel} >= ₹${reqCr} Cr (${rule.targetFinancialYear})`
+            : `${cfg.metricLabel} (${rule.targetFinancialYear})`,
+          companyEvidenceSummary: `Verified ${cfg.metricLabel} for ${rule.targetFinancialYear} is missing (available: ${verifiedLeadRecs.map((r) => r.financialYear).join(', ')}).`,
+          reasoning: buildCannotCheckExplanation({
+            reasonCode: 'REQUIRED_FIELD_MISSING',
+            requirementLabel: `${cfg.metricLabel}${reqCr ? ` >= ₹${reqCr} Cr` : ''} for ${rule.targetFinancialYear}`,
+            searchedCategories: ['FINANCIAL'],
+            foundSummary: `${verifiedLeadRecs.length} verified FY record(s): ${verifiedLeadRecs.map((r) => r.financialYear).join(', ')}`,
+            missingOrBlocker: `Required financial year ${rule.targetFinancialYear} is absent; another year cannot be arbitrarily substituted.`,
+            requiredNextEvidence: `CA certificate / audited statement for ${rule.targetFinancialYear}.`,
+          }),
+          companyEvidenceRefs: verifiedLeadRecs.map((r) => toCompanyEvidenceRef(r, r.amountCr)),
+        };
+      }
+
+      const val = fyRec.amountCr as number;
+      if (reqCr !== null) {
+        const sf = calculateDeterministicShortfall({
+          metricKey: cfg.metricKey,
+          evidenceMetricKey: cfg.metricKey,
+          requiredValue: reqCr,
+          requiredUnit: 'Cr',
+          verifiedValue: val,
+          verifiedUnit: 'Cr',
+          isVerified: true,
+          applicableFinancialYear: fyRec.financialYear,
+          sourceProvenance: [`${fyRec.sourceDocument} (${fyRec.sourcePageOrRef})`],
+        });
+        const passed = val >= reqCr;
+        return {
+          ...baseItem,
+          status: passed ? 'PASS' : 'FAIL',
+          shortfall: sf,
+          retrievalLedger: retrieval.ledger,
+          requirementSummary: `${cfg.metricLabel} >= ₹${reqCr} Cr (${fyRec.financialYear})`,
+          companyEvidenceSummary: `${fyRec.label}: ₹${val} Cr (${fyRec.sourceDocument})`,
+          reasoning: passed
+            ? `Verified ${cfg.metricLabel} ₹${val} Cr (${fyRec.financialYear}) satisfies >= ₹${reqCr} Cr (excess ₹${sf.excessAmount} Cr).`
+            : `Verified ${cfg.metricLabel} ₹${val} Cr (${fyRec.financialYear}) is below required ₹${reqCr} Cr (shortfall ₹${sf.shortfallAmount} Cr).`,
+          companyEvidenceRefs: [toCompanyEvidenceRef(fyRec, val)],
+        };
+      }
+      const passed = val > 0;
+      return {
+        ...baseItem,
+        status: passed ? 'PASS' : 'FAIL',
+        retrievalLedger: retrieval.ledger,
+        requirementSummary: `Positive ${cfg.metricLabel} (${fyRec.financialYear})`,
+        companyEvidenceSummary: `${fyRec.label}: ₹${val} Cr (${fyRec.sourceDocument})`,
+        reasoning: passed
+          ? `Verified ${cfg.metricLabel} ₹${val} Cr (${fyRec.financialYear}) is positive.`
+          : `Verified ${cfg.metricLabel} ₹${val} Cr (${fyRec.financialYear}) is non-positive.`,
+        companyEvidenceRefs: [toCompanyEvidenceRef(fyRec, val)],
+      };
+    }
+
+    // Multi-year window check (e.g., "profit-making in at least 3 of last 5 FYs" or "last 3 consecutive FYs")
+    if (reqYears > 1 || windowYears !== null) {
+      const winSize = windowYears ?? reqYears;
+      const winRecs = verifiedLeadRecs.slice(-winSize);
+      if (winRecs.length < reqYears) {
+        return {
+          ...baseItem,
+          status: 'CANNOT_CHECK',
+          cannotCheckReasonCode: 'REQUIRED_FIELD_MISSING',
+          retrievalLedger: retrieval.ledger,
+          requirementSummary: rule.title,
+          companyEvidenceSummary: `Only ${winRecs.length} of ${reqYears} required verified ${cfg.metricLabel} FY record(s) available.`,
+          reasoning: buildCannotCheckExplanation({
+            reasonCode: 'REQUIRED_FIELD_MISSING',
+            requirementLabel: `${cfg.metricLabel} across ${reqYears} financial years`,
+            searchedCategories: ['FINANCIAL'],
+            foundSummary: winRecs.map((r) => `${r.financialYear}: ₹${r.amountCr} Cr`).join(' | '),
+            missingOrBlocker: `Only ${winRecs.length} verified financial year(s) available; ${reqYears} required.`,
+            requiredNextEvidence: `Audited ${cfg.metricLabel} statements covering all ${reqYears} required financial years.`,
+          }),
+          companyEvidenceRefs: winRecs.map((r) => toCompanyEvidenceRef(r, r.amountCr)),
+        };
+      }
+
+      if (requireConsec) {
+        let consecutive = true;
+        for (let i = 1; i < winRecs.length; i++) {
+          const prevY = parseFyYear(winRecs[i - 1].financialYear);
+          const curY = parseFyYear(winRecs[i].financialYear);
+          if (prevY > 0 && curY > 0 && curY - prevY !== 1) {
+            consecutive = false;
+            break;
+          }
+        }
+        if (!consecutive) {
+          return {
+            ...baseItem,
+            status: 'CANNOT_CHECK',
+            cannotCheckReasonCode: 'REQUIRED_FIELD_MISSING',
+            retrievalLedger: retrieval.ledger,
+            requirementSummary: rule.title,
+            companyEvidenceSummary: `Available ${cfg.metricLabel} FYs (${winRecs.map((r) => r.financialYear).join(', ')}) are not consecutive.`,
+            reasoning: buildCannotCheckExplanation({
+              reasonCode: 'REQUIRED_FIELD_MISSING',
+              requirementLabel: `${cfg.metricLabel} for ${reqYears} consecutive financial years`,
+              searchedCategories: ['FINANCIAL'],
+              foundSummary: winRecs.map((r) => `${r.financialYear}: ₹${r.amountCr} Cr`).join(' | '),
+              missingOrBlocker: 'Gap detected in consecutive financial-year records.',
+              requiredNextEvidence: `Missing intervening audited ${cfg.metricLabel} financial year record.`,
+            }),
+            companyEvidenceRefs: winRecs.map((r) => toCompanyEvidenceRef(r, r.amountCr)),
+          };
+        }
+      }
+
+      const qualifyingRecs = winRecs.filter((r) =>
+        reqCr !== null ? (r.amountCr as number) >= reqCr : (r.amountCr as number) > 0
+      );
+      const passed = qualifyingRecs.length >= reqYears;
+      const summaryLine = winRecs.map((r) => `${r.financialYear}: ₹${r.amountCr} Cr`).join(' | ');
+      return {
+        ...baseItem,
+        status: passed ? 'PASS' : 'FAIL',
+        retrievalLedger: retrieval.ledger,
+        requirementSummary: `${cfg.metricLabel} ${reqCr !== null ? `>= ₹${reqCr} Cr` : '> ₹0'} in ${reqYears}${windowYears ? ` of last ${windowYears}` : requireConsec ? ' consecutive' : ''} FYs`,
+        companyEvidenceSummary: `${lead.companyName} (${qualifyingRecs.length}/${winRecs.length} FYs qualifying): ${summaryLine}`,
+        reasoning: passed
+          ? `Verified ${cfg.metricLabel} satisfies ${reqYears}${windowYears ? ` of last ${windowYears}` : ''} FY requirement (${qualifyingRecs.length} qualifying FYs: ${summaryLine}).`
+          : `Verified ${cfg.metricLabel} fails ${reqYears}${windowYears ? ` of last ${windowYears}` : ''} FY requirement (only ${qualifyingRecs.length} qualifying FYs: ${summaryLine}).`,
+        companyEvidenceRefs: winRecs.map((r) => toCompanyEvidenceRef(r, r.amountCr)),
+      };
+    }
+
+    // Single latest verified FY evaluation (with optional JV pooling when permitted)
+    const latestLead = verifiedLeadRecs[verifiedLeadRecs.length - 1];
+    let effectiveVal = latestLead.amountCr as number;
+    const refs: GenericCompanyEvidenceRef[] = [toCompanyEvidenceRef(latestLead, effectiveVal)];
+
+    const partnerVerifiedRecs = (cfg.partnerRecords || [])
+      .filter((r) => r.isVerified && !r.isExpired && typeof r.amountCr === 'number' && Number.isFinite(r.amountCr))
+      .sort((a, b) => parseFyYear(a.financialYear) - parseFyYear(b.financialYear));
+    const latestPartner = partnerVerifiedRecs.length > 0 ? partnerVerifiedRecs[partnerVerifiedRecs.length - 1] : null;
+
+    if (isProportionateJv && reqCr !== null) {
+      const leadReqCr = Number((reqCr * (stakes.leadRatio as number)).toFixed(2));
+      const partnerReqCr = Number((reqCr * (stakes.partnerRatio as number)).toFixed(2));
+      const leadPass = effectiveVal >= leadReqCr;
+      if (partnerMissingInCombined || !partner || !latestPartner) {
+        return {
+          ...baseItem,
+          status: !leadPass ? 'FAIL' : 'CANNOT_CHECK',
+          cannotCheckReasonCode: !leadPass ? null : 'REQUIRED_FIELD_MISSING',
+          shortfall: !leadPass
+            ? calculateDeterministicShortfall({
+                metricKey: cfg.metricKey,
+                evidenceMetricKey: cfg.metricKey,
+                requiredValue: leadReqCr,
+                requiredUnit: 'Cr',
+                verifiedValue: effectiveVal,
+                verifiedUnit: 'Cr',
+                isVerified: true,
+                applicableFinancialYear: latestLead.financialYear,
+                sourceProvenance: [latestLead.sourceDocument],
+              })
+            : null,
+          retrievalLedger: retrieval.ledger,
+          requirementSummary: `${cfg.metricLabel} >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+          companyEvidenceSummary: `Lead (${lead.companyName}): ₹${effectiveVal} Cr | Partner: missing verified ${cfg.metricLabel}`,
+          reasoning: !leadPass
+            ? `Lead ${cfg.metricLabel} ₹${effectiveVal} Cr fails proportionate minimum ₹${leadReqCr} Cr (${stakes.leadPct}%).`
+            : `Lead ${cfg.metricLabel} ₹${effectiveVal} Cr meets proportionate minimum ₹${leadReqCr} Cr, but partner verified ${cfg.metricLabel} is missing.`,
+          companyEvidenceRefs: refs,
+        };
+      }
+      const pVal = latestPartner.amountCr as number;
+      refs.push(toCompanyEvidenceRef(latestPartner, pVal));
+      const bothPass = leadPass && pVal >= partnerReqCr;
+      return {
+        ...baseItem,
+        status: bothPass ? 'PASS' : 'FAIL',
+        retrievalLedger: retrieval.ledger,
+        requirementSummary: `${cfg.metricLabel} >= ₹${reqCr} Cr (JV: Lead ${stakes.leadPct}% >= ₹${leadReqCr} Cr; Partner ${stakes.partnerPct}% >= ₹${partnerReqCr} Cr)`,
+        companyEvidenceSummary: `Lead (${stakes.leadPct}%): ₹${effectiveVal} Cr | Partner (${stakes.partnerPct}%): ₹${pVal} Cr`,
+        reasoning: bothPass
+          ? `Proportionate JV ${cfg.metricLabel} PASSED: Lead ₹${effectiveVal} Cr >= ₹${leadReqCr} Cr AND Partner ₹${pVal} Cr >= ₹${partnerReqCr} Cr.`
+          : `Proportionate JV ${cfg.metricLabel} FAILED: Lead ₹${effectiveVal} Cr (req ₹${leadReqCr} Cr), Partner ₹${pVal} Cr (req ₹${partnerReqCr} Cr).`,
+        companyEvidenceRefs: refs,
+      };
+    }
+
+    if (isPlatformJvCombined && latestPartner) {
+      const pVal = latestPartner.amountCr as number;
+      effectiveVal = Number((effectiveVal + pVal).toFixed(2));
+      refs.push(toCompanyEvidenceRef(latestPartner, pVal));
+    }
+
+    if (reqCr !== null) {
+      const sf = calculateDeterministicShortfall({
+        metricKey: cfg.metricKey,
+        evidenceMetricKey: cfg.metricKey,
+        requiredValue: reqCr,
+        requiredUnit: 'Cr',
+        verifiedValue: effectiveVal,
+        verifiedUnit: 'Cr',
+        isVerified: true,
+        applicableFinancialYear: latestLead.financialYear,
+        sourceProvenance: refs.map((r) => `${r.sourceDocument} (${r.sourcePageOrRef})`),
+      });
+      const passed = effectiveVal >= reqCr;
+      return {
+        ...baseItem,
+        status: passed ? 'PASS' : 'FAIL',
+        shortfall: sf,
+        retrievalLedger: retrieval.ledger,
+        requirementSummary: `${cfg.metricLabel} >= ₹${reqCr} Cr`,
+        companyEvidenceSummary: `${latestLead.label}: ₹${effectiveVal} Cr (${latestLead.sourceDocument})`,
+        reasoning: passed
+          ? `Verified ${cfg.metricLabel} ₹${effectiveVal} Cr (${latestLead.financialYear}) satisfies >= ₹${reqCr} Cr (excess ₹${sf.excessAmount} Cr).`
+          : `Verified ${cfg.metricLabel} ₹${effectiveVal} Cr (${latestLead.financialYear}) is below required ₹${reqCr} Cr (shortfall ₹${sf.shortfallAmount} Cr).`,
+        companyEvidenceRefs: refs,
+      };
+    }
+
+    if (cfg.requireMonetaryThreshold) {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        cannotCheckReasonCode: 'TENDER_REQUIREMENT_AMBIGUOUS',
+        retrievalLedger: retrieval.ledger,
+        requirementSummary: rule.title,
+        companyEvidenceSummary: `${latestLead.label}: ₹${effectiveVal} Cr`,
+        reasoning: `Cannot determine: Missing or non-positive ${cfg.metricLabel} threshold in extracted tender clause.`,
+        companyEvidenceRefs: refs,
+      };
+    }
+
+    const passed = effectiveVal > 0;
+    return {
+      ...baseItem,
+      status: passed ? 'PASS' : 'FAIL',
+      retrievalLedger: retrieval.ledger,
+      requirementSummary: `Positive ${cfg.metricLabel}`,
+      companyEvidenceSummary: `${latestLead.label}: ₹${effectiveVal} Cr (${latestLead.sourceDocument})`,
+      reasoning: passed
+        ? `Verified ${cfg.metricLabel} ₹${effectiveVal} Cr (${latestLead.financialYear}) is positive.`
+        : `Verified ${cfg.metricLabel} ₹${effectiveVal} Cr (${latestLead.financialYear}) is non-positive.`,
+      companyEvidenceRefs: refs,
+    };
+  };
+
+  if (rule.ruleKind === 'NET_WORKING_CAPITAL') {
+    return evaluateStructuredFinancialMetric({
+      metricKey: 'WORKING_CAPITAL',
+      metricLabel: 'Net Working Capital',
+      records: lead.financials.workingCapitalRecords || [],
+      partnerRecords: partner?.financials.workingCapitalRecords || [],
+      requireMonetaryThreshold: true,
+    });
+  }
+
+  if (rule.ruleKind === 'PROFIT_AFTER_TAX') {
+    return evaluateStructuredFinancialMetric({
+      metricKey: 'PROFIT_AFTER_TAX',
+      metricLabel: 'Profit After Tax (PAT)',
+      records: lead.financials.profitAfterTaxRecords || [],
+      partnerRecords: partner?.financials.profitAfterTaxRecords || [],
+      requireMonetaryThreshold: false,
+    });
+  }
+
+  if (rule.ruleKind === 'PROFIT_BEFORE_TAX') {
+    return evaluateStructuredFinancialMetric({
+      metricKey: 'PROFIT_BEFORE_TAX',
+      metricLabel: 'Profit Before Tax (PBT)',
+      records: lead.financials.profitBeforeTaxRecords || [],
+      partnerRecords: partner?.financials.profitBeforeTaxRecords || [],
+      requireMonetaryThreshold: false,
+    });
+  }
+
+  if (rule.ruleKind === 'CONSTRUCTION_TURNOVER') {
+    return evaluateStructuredFinancialMetric({
+      metricKey: 'CONSTRUCTION_TURNOVER',
+      metricLabel: 'Construction Turnover',
+      records: lead.financials.constructionTurnovers || [],
+      partnerRecords: partner?.financials.constructionTurnovers || [],
+      requireMonetaryThreshold: true,
+    });
+  }
+
+  // D4.4.51: Never substitute annual turnover for Net Cash Accrual
+  if (rule.ruleKind === 'NET_CASH_ACCRUAL') {
+    const metricLabel = 'Net Cash Accrual';
     const propNote =
       isProportionateJv && rule.requiredAmountCr !== null && rule.requiredAmountCr > 0
         ? ` (JV proportionate minimums: Lead ${stakes.leadPct}% >= ₹${Number((rule.requiredAmountCr * (stakes.leadRatio as number)).toFixed(2))} Cr; Partner ${stakes.partnerPct}% >= ₹${Number((rule.requiredAmountCr * (stakes.partnerRatio as number)).toFixed(2))} Cr)`
@@ -703,6 +1166,7 @@ function evaluateFinancialRule(
     return {
       ...baseItem,
       status: 'CANNOT_CHECK',
+      cannotCheckReasonCode: 'REQUIRED_FIELD_MISSING',
       requirementSummary: reqDisplay,
       companyEvidenceSummary: `No verified ${metricLabel} record in company knowledge bundle.`,
       reasoning: `Cannot determine: Verified ${metricLabel} data is not available in company records${propNote}; annual turnover must not be used as a substitute.`,
@@ -1684,16 +2148,87 @@ function evaluateFinancialRule(
     };
   }
 
-  // GA-Infra-14.1: Strict semantic separation between General Bank Solvency and Unutilized Credit Facilities /
-  // Available Working-Capital Limits / Fund-Based & Non-Fund-Based Sanctioned Facilities / Committed Lines of Credit.
-  // A general bank solvency certificate MUST NEVER independently satisfy an unutilized credit-facility requirement.
+  // GA-Infra-14.1 / GA-Infra-15.2: Strict semantic separation between General Bank Solvency and Unutilized Credit Facilities.
+  // Evaluates explicit verified `lead.creditFacilities` when present; NEVER substitutes general bank solvency!
   if (rule.ruleKind === 'CREDIT_FACILITY') {
     const reqCr = rule.requiredAmountCr as number;
+    const explicitFacilities = Array.isArray(lead.creditFacilities) ? lead.creditFacilities : [];
+    const verifiedFacilities = explicitFacilities.filter(
+      (cf) => cf.isVerified && !cf.isExpired && typeof (cf.unutilizedAmountCr ?? cf.sanctionedAmountCr) === 'number'
+    );
+    const expiredFacilities = explicitFacilities.filter((cf) => cf.isExpired || cf.verificationStatus === 'EXPIRED');
+
+    if (verifiedFacilities.length > 0) {
+      const totalAvailCr = Number(
+        verifiedFacilities
+          .reduce((acc, cf) => acc + Number(cf.unutilizedAmountCr ?? cf.sanctionedAmountCr ?? 0), 0)
+          .toFixed(2)
+      );
+      const sf = calculateDeterministicShortfall({
+        metricKey: 'CREDIT_FACILITY',
+        evidenceMetricKey: 'CREDIT_FACILITY',
+        requiredValue: reqCr,
+        requiredUnit: 'Cr',
+        verifiedValue: totalAvailCr,
+        verifiedUnit: 'Cr',
+        isVerified: true,
+        sourceProvenance: verifiedFacilities.map((cf) => `${cf.sourceDocument} (${cf.sourcePageOrRef})`),
+      });
+      const passed = totalAvailCr >= reqCr;
+      return {
+        ...baseItem,
+        status: passed ? 'PASS' : 'FAIL',
+        shortfall: sf,
+        requirementSummary: `Unutilized Credit Facilities / Committed Working-Capital Limit >= ₹${reqCr} Cr`,
+        companyEvidenceSummary: `Verified Credit Facilities: ₹${totalAvailCr} Cr (${verifiedFacilities.map((cf) => `${cf.bankName}: ₹${cf.unutilizedAmountCr ?? cf.sanctionedAmountCr} Cr`).join('; ')})`,
+        reasoning: passed
+          ? `Verified unutilized credit facilities ₹${totalAvailCr} Cr satisfy >= ₹${reqCr} Cr (excess ₹${sf.excessAmount} Cr).`
+          : `Verified unutilized credit facilities ₹${totalAvailCr} Cr fall short of required ₹${reqCr} Cr (shortfall ₹${sf.shortfallAmount} Cr).`,
+        companyEvidenceRefs: verifiedFacilities.map((cf) =>
+          toCompanyEvidenceRef(cf, cf.unutilizedAmountCr ?? cf.sanctionedAmountCr)
+        ),
+      };
+    }
+
+    if (expiredFacilities.length > 0) {
+      return {
+        ...baseItem,
+        status: 'CANNOT_CHECK',
+        cannotCheckReasonCode: 'CERTIFICATE_EXPIRED',
+        shortfall: calculateDeterministicShortfall({
+          metricKey: 'CREDIT_FACILITY',
+          evidenceMetricKey: 'CREDIT_FACILITY',
+          requiredValue: reqCr,
+          requiredUnit: 'Cr',
+          verifiedValue: null,
+          verifiedUnit: 'Cr',
+          isVerified: false,
+          isExpired: true,
+        }),
+        requirementSummary: `Unutilized Credit Facilities / Committed Working-Capital Limit >= ₹${reqCr} Cr`,
+        companyEvidenceSummary: `Credit facility certificate (${expiredFacilities[0].bankName}) is EXPIRED.`,
+        reasoning: `Cannot determine: Credit facility certificate from ${expiredFacilities[0].bankName} is EXPIRED; a valid current bank credit-facility certificate is required.`,
+        companyEvidenceRefs: expiredFacilities.map((cf) =>
+          toCompanyEvidenceRef(cf, cf.unutilizedAmountCr ?? cf.sanctionedAmountCr)
+        ),
+      };
+    }
+
     const sol = lead.solvency;
     const hasGeneralSolvency = Boolean(sol && sol.isVerified && sol.amountCr > 0);
     return {
       ...baseItem,
       status: 'CANNOT_CHECK',
+      cannotCheckReasonCode: 'DOCUMENT_NOT_FOUND',
+      shortfall: calculateDeterministicShortfall({
+        metricKey: 'CREDIT_FACILITY',
+        evidenceMetricKey: hasGeneralSolvency ? 'SOLVENCY' : 'CREDIT_FACILITY',
+        requiredValue: reqCr,
+        requiredUnit: 'Cr',
+        verifiedValue: null,
+        verifiedUnit: 'Cr',
+        isVerified: false,
+      }),
       requirementSummary: `Unutilized Credit Facilities / Committed Working-Capital Limit >= ₹${reqCr} Cr`,
       companyEvidenceSummary: hasGeneralSolvency
         ? `General bank solvency certificate on file (${sol.bankName}, ₹${sol.amountCr} Cr, issued ${sol.issueDate}), which does not certify unutilized credit facilities or sanctioned working-capital limits.`
@@ -3525,9 +4060,29 @@ export function evaluateGenericTender(
 
   const partnerMissingInCombined = partnerProfileMissing && jvPoolingPermitted;
 
+  const resolveCategoriesForRule = (
+    category: 'FINANCIAL' | 'TECHNICAL' | 'OTHERS',
+    ruleKind?: string
+  ): KnowledgeCategory[] => {
+    if (category === 'FINANCIAL') {
+      if (ruleKind === 'SOLVENCY') return ['SOLVENCY'];
+      if (ruleKind === 'CREDIT_FACILITY') return ['CREDIT_FACILITY', 'SOLVENCY'];
+      return ['FINANCIAL'];
+    }
+    if (category === 'TECHNICAL') {
+      if (ruleKind === 'REGISTRATION') return ['REGISTRATIONS'];
+      if (ruleKind === 'ISO_OR_LICENCE') return ['ISO_AND_LICENCES'];
+      if (ruleKind === 'EQUIPMENT') return ['EQUIPMENT'];
+      if (ruleKind === 'PERSONNEL') return ['PERSONNEL'];
+      return ['SIMILAR_WORK', 'WORK_ORDER_CERTIFICATES'];
+    }
+    return ['STATUTORY_DOCUMENTS', 'REGISTRATIONS'];
+  };
+
   const enrichItem = (
     item: GenericEvaluatedItem,
     rule: {
+      ruleKind?: string;
       tenderVerificationStatus?: VerificationStatus;
       evidenceVerified: boolean;
       extractedValue?: number | string | null;
@@ -3535,22 +4090,49 @@ export function evaluateGenericTender(
       requiredAmountCr?: number | null;
       minWorkValueCr?: number | null;
     }
-  ): GenericEvaluatedItem => ({
-    ...item,
-    displayStatus: toDisplayEvaluationStatus(item.status),
-    tenderEvidenceVerificationStatus:
-      rule.tenderVerificationStatus ?? (rule.evidenceVerified ? 'VERIFIED' : 'NEEDS_REVIEW'),
-    extractedValue:
-      rule.extractedValue ?? rule.requiredAmountCr ?? rule.minWorkValueCr ?? null,
-    extractedUnit:
-      rule.extractedUnit !== undefined
-        ? rule.extractedUnit
-        : typeof rule.extractedValue === 'string'
-          ? null
-          : rule.requiredAmountCr != null || rule.minWorkValueCr != null
-            ? 'Cr'
-            : null,
-  });
+  ): GenericEvaluatedItem => {
+    const ledger =
+      item.retrievalLedger ??
+      retrieveCompanyEvidenceForCriterion({
+        authorizedCompanyId: leadKnowledge.companyId,
+        criterionId: item.ruleId,
+        categories: resolveCategoriesForRule(item.category, rule.ruleKind),
+        leadBundle: leadKnowledge,
+        partnerBundle: effectivePartner,
+        jvModeEnabled: Boolean(partnerRequested),
+        jvPoolingPermitted: jvPoolingPermitted,
+        evaluationTimestampIso: `${leadKnowledge.evaluationDateIso}T00:00:00.000Z`,
+      }).ledger;
+
+    const reasonCode: CannotCheckReasonCode | null =
+      item.status === 'CANNOT_CHECK'
+        ? classifyCannotCheckReasonCode({
+            explicitCode: item.cannotCheckReasonCode,
+            reasoning: item.reasoning,
+            companyEvidenceSummary: item.companyEvidenceSummary,
+            ledger,
+          })
+        : null;
+
+    return {
+      ...item,
+      displayStatus: toDisplayEvaluationStatus(item.status),
+      cannotCheckReasonCode: reasonCode,
+      retrievalLedger: ledger,
+      tenderEvidenceVerificationStatus:
+        rule.tenderVerificationStatus ?? (rule.evidenceVerified ? 'VERIFIED' : 'NEEDS_REVIEW'),
+      extractedValue:
+        rule.extractedValue ?? rule.requiredAmountCr ?? rule.minWorkValueCr ?? null,
+      extractedUnit:
+        rule.extractedUnit !== undefined
+          ? rule.extractedUnit
+          : typeof rule.extractedValue === 'string'
+            ? null
+            : rule.requiredAmountCr != null || rule.minWorkValueCr != null
+              ? 'Cr'
+              : null,
+    };
+  };
 
   // Evaluate each section strictly in order: Financial -> Technical -> Others
   const financialItems = spec.financialRules.map((r) =>
@@ -4466,28 +5048,37 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
       else if (/net\s*cash\s*accrual/i.test(combinedAllText)) ruleKind = 'NET_CASH_ACCRUAL';
       else if (/net\s*working\s*capital|working\s*capital/i.test(combinedAllText)) ruleKind = 'NET_WORKING_CAPITAL';
       else if (/net\s*worth/i.test(combinedAllText)) ruleKind = 'NET_WORTH';
+      else if (/\b(?:profit\s+before\s+tax|pbt)\b/i.test(combinedAllText)) ruleKind = 'PROFIT_BEFORE_TAX';
+      else if (/\b(?:profit\s+after\s+tax|\bpat\b|profit[- ]making|net\s+profit|positive\s+profit)\b/i.test(combinedAllText)) ruleKind = 'PROFIT_AFTER_TAX';
       else if (/bid\s*capacity/i.test(combinedAllText)) ruleKind = 'BID_CAPACITY';
+      else if (keyLower === 'construction_turnover' || (/\bconstruction\s+turnover\b/i.test(combinedAllText) && !/\b(?:average|avg|maat)\b/i.test(textLower))) ruleKind = 'CONSTRUCTION_TURNOVER';
       else if ((/average|avg|\bmaat\b/i.test(textLower) || keyLower === 'annual_turnover') && /turnover|\bmaat\b/i.test(combinedAllText)) ruleKind = 'THREE_YEAR_AVG_TURNOVER';
       else if (/peak/i.test(textLower) && /turnover/i.test(combinedAllText)) ruleKind = 'PEAK_TURNOVER';
       else if (/turnover|\bmaat\b/i.test(combinedAllText)) ruleKind = 'ANNUAL_TURNOVER_N_OF_M';
 
-      const threeOfFive = /3\s*(?:financial\s*)?years?\s*(?:out\s*of|in)\s*(?:last\s*)?5/i.test(textLower);
+      const threeOfFive = /(?:3|three)\s*(?:financial\s*)?years?\s*(?:out\s*of|in)\s*(?:the\s*)?(?:last\s*)?(?:5|five)/i.test(textLower);
       const fyMatch = `${crit.summary} ${crit.verbatimQuote}`.match(/\bFY\s*20\d{2}-\d{2}\b/i);
 
-      // GA-Infra-14.1: Parse multi-year Net Worth requirement (e.g. "last 3 financial years", "preceding three years")
-      // and detect whether the tender excludes Revaluation Reserves from Net Worth.
-      let parsedNetWorthYears = 1;
-      if (ruleKind === 'NET_WORTH') {
+      // GA-Infra-14.1 / 15.2: Parse multi-year requirement for NET_WORTH, PAT, PBT, WORKING_CAPITAL
+      let parsedMultiYears = threeOfFive ? 3 : 1;
+      let parsedConsecutive = false;
+      if (
+        ruleKind === 'NET_WORTH' ||
+        ruleKind === 'PROFIT_AFTER_TAX' ||
+        ruleKind === 'PROFIT_BEFORE_TAX' ||
+        ruleKind === 'NET_WORKING_CAPITAL'
+      ) {
         const wordToNum: Record<string, number> = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7 };
         const nwYrMatch = textLower.match(
           /\b(?:last|preceding|past|each\s+of\s+the\s+last|consecutive|for)\s+(?:(\d+)|(two|three|four|five|six|seven))\s*(?:\(\s*\d+\s*\)\s*)?(?:consecutive\s+)?(?:audited\s+)?(?:financial\s+)?years?\b/i
         );
-        if (nwYrMatch) {
+        if (nwYrMatch && !threeOfFive) {
           const parsed = nwYrMatch[1] ? Number(nwYrMatch[1]) : wordToNum[nwYrMatch[2].toLowerCase()];
           if (Number.isFinite(parsed) && parsed >= 2 && parsed <= 10) {
-            parsedNetWorthYears = parsed;
+            parsedMultiYears = parsed;
           }
         }
+        parsedConsecutive = /\bconsecutive\b/i.test(textLower);
       }
       const clauseExcludesReval =
         ruleKind === 'NET_WORTH' &&
@@ -4505,8 +5096,9 @@ export function buildGenericTenderSpecFromVerifiedExtraction(params: {
         title: crit.summary,
         ruleKind,
         requiredAmountCr: valCr,
-        requiredYearsCount: ruleKind === 'NET_WORTH' ? parsedNetWorthYears : threeOfFive ? 3 : 1,
+        requiredYearsCount: parsedMultiYears,
         windowYearsCount: threeOfFive ? 5 : undefined,
+        requireConsecutiveYears: parsedConsecutive || undefined,
         targetFinancialYear: fyMatch ? fyMatch[0].toUpperCase().replace(/\s+/, ' ') : null,
         excludesRevaluationReserve: clauseExcludesReval || undefined,
         escalationMultipliers:

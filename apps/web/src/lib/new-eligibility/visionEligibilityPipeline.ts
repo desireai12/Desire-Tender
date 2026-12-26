@@ -1321,6 +1321,9 @@ export function formatPipelineResponseForLegacyContract(
       source_page: item.sourcePage,
       page_ref: item.sourcePage ? `Page ${item.sourcePage}` : 'Not Specified in Document',
       company_evidence_refs: item.companyEvidenceRefs,
+      cannot_check_reason_code: item.cannotCheckReasonCode ?? null,
+      shortfall: item.shortfall ?? null,
+      retrieval_ledger: item.retrievalLedger ?? null,
     };
   };
 
@@ -1610,6 +1613,9 @@ export function formatPipelineResponseForLegacyContract(
                 page_ref: item.sourcePage ? `Page ${item.sourcePage}` : 'Document Source',
                 source_page: item.sourcePage,
                 company_evidence_refs: item.companyEvidenceRefs,
+                cannot_check_reason_code: item.cannotCheckReasonCode ?? null,
+                shortfall: item.shortfall ?? null,
+                retrieval_ledger: item.retrievalLedger ?? null,
               };
             };
 

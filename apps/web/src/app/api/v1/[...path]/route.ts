@@ -5,7 +5,7 @@ import { STATE_PORTALS, KEYWORD_CATEGORIES, crawlStateGePNICPortal } from '@/lib
 import { crawlTelanganaPortal } from '@/lib/telangana-crawler';
 import { crawlGujaratNProcurePortal } from '@/lib/nprocure-crawler';
 import { normalizeStatus } from '@/lib/tender-status';
-import { retrieveRAGContextForTender, ingestDocumentInBackground, INGESTION_TRACKER } from '@/lib/rag';
+import { INGESTION_TRACKER } from '@/lib/rag';
 import { getBuildStamp } from '@/lib/buildStamp';
 import {
   runNewEligibilityEvaluation,
@@ -45,6 +45,7 @@ import { handleSorComparisonRoute } from '@/lib/boq-sor-comparison/api/route';
 import { buildEligibilityExcelViewModel } from '@/lib/new-eligibility/eligibilityExcelModel';
 import { generateEligibilityExcelBuffer } from '@/lib/new-eligibility/eligibilityExcelExporter';
 import {
+  listRegisteredPrimaryBidders,
   resolvePrimaryBidderKnowledgeAdapter,
   resolveSelectablePartnersForPrimaryBidder,
   validateLegacyPathPrimaryBidder,
@@ -3208,9 +3209,12 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
 
     if (subPath === 'companies/partners' && method === 'GET') {
       const primaryCompanyId = (req.nextUrl.searchParams.get('primary_company_id') || req.nextUrl.searchParams.get('lead_company_id') || '').trim();
+      const registeredBidders = await listRegisteredPrimaryBidders();
+      const registeredPrimaryBidderIds = registeredBidders.bidders.map((b) => b.id);
       const validation = validatePrimaryBidderAndPartner({
         leadCompanyId: primaryCompanyId || undefined,
         jvMode: 'desire_alone',
+        registeredPrimaryBidderIds,
       });
       if (!validation.valid) {
         return NextResponse.json(
@@ -3220,6 +3224,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
       }
       const resolved = await resolveSelectablePartnersForPrimaryBidder({
         primaryCompanyId: validation.leadCompanyId,
+        registeredPrimaryBidderIds,
       });
       return NextResponse.json({
         status: 'success',
@@ -3642,10 +3647,13 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
       const explicitLeadCompanyId = String(formLeadCompanyId || body.lead_company_id || '').trim();
       const explicitJvPartnerId = String(formJvPartnerId || body.jv_partner_id || '').trim();
       const rawJvMode = String(formJvMode || body.jv_mode || '').trim().toLowerCase();
+      const registeredBidders = await listRegisteredPrimaryBidders();
+      const registeredPrimaryBidderIds = registeredBidders.bidders.map((b) => b.id);
       const bidderValidation = validatePrimaryBidderAndPartner({
         leadCompanyId: explicitLeadCompanyId || undefined,
         jvMode: rawJvMode || undefined,
         jvPartnerId: explicitJvPartnerId || undefined,
+        registeredPrimaryBidderIds,
       });
       if (!bidderValidation.valid) {
         return NextResponse.json(
@@ -3808,6 +3816,7 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
         const resolvedKnowledge = await resolvePrimaryBidderKnowledgeAdapter({
           leadCompanyId,
           jvPartnerId: visionPartnerId,
+          registeredPrimaryBidderIds,
         });
         // Strict Free-tier safeguard: only permit 'FREE' when explicitly verified via server env;
         // defaults to 'UNKNOWN' (blocked by billingSafeguards.ts) and NEVER permits paid fallback.

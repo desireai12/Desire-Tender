@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   buildEligibilityExcelViewModel,
+  classifyDocumentRetrievalStatus,
   EXCEL_CRITERIA_COLUMNS,
   type EligibilityExcelViewModel,
   type ExcelCriterionRow,
@@ -54,6 +55,15 @@ function getStatusCellClasses(status?: string): string {
   return 'bg-slate-200/80 text-slate-800 dark:bg-slate-800 dark:text-slate-200 font-semibold';
 }
 
+export function resolvePerspectiveScopeKey(perspective: any, report: any): string {
+  return String(
+    perspective?.activePerspectiveKey ||
+      perspective?.perspectiveLabel ||
+      report?.evaluated_entities?.leadCompanyId ||
+      'default'
+  );
+}
+
 export const EligibilityExcelResultView: React.FC<EligibilityExcelResultViewProps> = ({
   report,
   perspective,
@@ -66,6 +76,12 @@ export const EligibilityExcelResultView: React.FC<EligibilityExcelResultViewProp
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
+
+  const perspectiveScopeKey = resolvePerspectiveScopeKey(perspective, report);
+  const toggleRowDrawer = (rowKey: string) => {
+    setExpandedRows((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
+  };
 
   const viewModel: EligibilityExcelViewModel = useMemo(
     () => buildEligibilityExcelViewModel(report, perspective),
@@ -453,75 +469,272 @@ export const EligibilityExcelResultView: React.FC<EligibilityExcelResultViewProp
                             </td>
                           </tr>
                         ) : (
-                          visibleRows.map((row, idx) => (
-                            <tr
-                              key={`${row.id}-${idx}`}
-                              className={`border-t border-slate-300 dark:border-slate-700 ${
-                                idx % 2 === 1
-                                  ? 'bg-slate-50/90 dark:bg-slate-900/40'
-                                  : 'bg-white dark:bg-[#0b1426]'
-                              } hover:bg-blue-50/50 dark:hover:bg-slate-800/50`}
-                            >
-                              {/* 1. ID */}
-                              <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 font-mono font-bold text-[#1F3864] dark:text-blue-300 text-center align-top whitespace-nowrap w-24">
-                                {row.id}
-                              </td>
-                              {/* 2. Criterion */}
-                              <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 font-semibold text-slate-900 dark:text-white align-top whitespace-normal break-words min-w-[180px] max-w-[240px]">
-                                {row.criterion}
-                              </td>
-                              {/* 3. Clause / Page */}
-                              <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 font-mono text-[11px] text-slate-700 dark:text-slate-300 align-top whitespace-normal break-words min-w-[120px] max-w-[170px]">
-                                {row.clausePage}
-                              </td>
-                              {/* 4. What the Tender Requires */}
-                              <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 align-top whitespace-normal break-words min-w-[260px] max-w-[360px] leading-relaxed">
-                                {row.tenderRequirement}
-                              </td>
-                              {/* 5. Required */}
-                              <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 align-top whitespace-normal break-words min-w-[100px] max-w-[150px]">
-                                {formatNum(row.requiredValue)}
-                              </td>
-                              {/* 6. Company Has */}
-                              <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 align-top whitespace-normal break-words min-w-[100px] max-w-[150px]">
-                                {formatNum(row.companyHasValue)}
-                              </td>
-                              {/* 7. Unit */}
-                              <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-center font-mono text-[11px] text-slate-600 dark:text-slate-300 align-top whitespace-nowrap w-20">
-                                {row.unit || '—'}
-                              </td>
-                              {/* 8. Margin */}
-                              <td
-                                className={`px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-right font-mono tabular-nums font-bold align-top whitespace-nowrap w-24 ${
-                                  row.margin === null
-                                    ? 'text-slate-400'
-                                    : row.margin >= 0
-                                      ? 'text-[#006100] dark:text-emerald-400'
-                                      : 'text-[#9C0006] dark:text-rose-400'
-                                }`}
-                              >
-                                {row.margin !== null
-                                  ? `${row.margin > 0 ? '+' : ''}${formatNum(row.margin)}`
-                                  : '—'}
-                              </td>
-                              {/* 9. Status */}
-                              <td
-                                className={`px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-center align-top whitespace-nowrap w-28 ${getStatusCellClasses(
-                                  row.status
-                                )}`}
-                              >
-                                {row.status}
-                              </td>
-                              {/* 10. How It Was Worked Out */}
-                              <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 align-top whitespace-normal break-words min-w-[240px] max-w-[340px] leading-relaxed">
-                                {row.howItWasWorkedOut}
-                              </td>
-                              {/* 11. Notes & Caveats */}
-                              <td className="px-2.5 py-2 text-slate-600 dark:text-slate-400 align-top whitespace-normal break-words min-w-[220px] max-w-[320px] leading-relaxed">
-                                {row.notesAndCaveats || '—'}
-                              </td>
-                            </tr>
-                          ))
+                          visibleRows.map((row, idx) => {
+                            const rowKey = `${perspectiveScopeKey}::${section.id}::${row.id}::${idx}`;
+                            const isExpanded = Boolean(expandedRows[rowKey]);
+                            const refs = row.companyEvidenceRefs || [];
+                            const ledger = row.retrievalLedger || null;
+                            const sf = row.shortfall || null;
+                            return (
+                              <React.Fragment key={rowKey}>
+                                <tr
+                                  className={`border-t border-slate-300 dark:border-slate-700 ${
+                                    idx % 2 === 1
+                                      ? 'bg-slate-50/90 dark:bg-slate-900/40'
+                                      : 'bg-white dark:bg-[#0b1426]'
+                                  } hover:bg-blue-50/50 dark:hover:bg-slate-800/50`}
+                                >
+                                  {/* 1. ID + Expandable Evidence & Audit Drawer Toggle */}
+                                  <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 font-mono font-bold text-[#1F3864] dark:text-blue-300 text-center align-top whitespace-nowrap w-24">
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleRowDrawer(rowKey)}
+                                      aria-expanded={isExpanded}
+                                      aria-label={`Toggle evidence details for ${row.id}`}
+                                      className="inline-flex items-center gap-1 hover:underline cursor-pointer"
+                                    >
+                                      {isExpanded ? (
+                                        <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                                      ) : (
+                                        <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                                      )}
+                                      <span>{row.id}</span>
+                                    </button>
+                                  </td>
+                                  {/* 2. Criterion */}
+                                  <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 font-semibold text-slate-900 dark:text-white align-top whitespace-normal break-words min-w-[180px] max-w-[240px]">
+                                    {row.criterion}
+                                  </td>
+                                  {/* 3. Clause / Page */}
+                                  <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 font-mono text-[11px] text-slate-700 dark:text-slate-300 align-top whitespace-normal break-words min-w-[120px] max-w-[170px]">
+                                    {row.clausePage}
+                                  </td>
+                                  {/* 4. What the Tender Requires */}
+                                  <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 align-top whitespace-normal break-words min-w-[260px] max-w-[360px] leading-relaxed">
+                                    {row.tenderRequirement}
+                                  </td>
+                                  {/* 5. Required */}
+                                  <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 align-top whitespace-normal break-words min-w-[100px] max-w-[150px]">
+                                    {formatNum(row.requiredValue)}
+                                  </td>
+                                  {/* 6. Company Has */}
+                                  <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 align-top whitespace-normal break-words min-w-[100px] max-w-[150px]">
+                                    {formatNum(row.companyHasValue)}
+                                  </td>
+                                  {/* 7. Unit */}
+                                  <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-center font-mono text-[11px] text-slate-600 dark:text-slate-300 align-top whitespace-nowrap w-20">
+                                    {row.unit || '—'}
+                                  </td>
+                                  {/* 8. Margin */}
+                                  <td
+                                    className={`px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-right font-mono tabular-nums font-bold align-top whitespace-nowrap w-24 ${
+                                      sf && sf.isCalculable === false
+                                        ? 'text-amber-700 dark:text-amber-300 text-[11px] font-normal'
+                                        : row.margin === null
+                                          ? 'text-slate-400'
+                                          : row.margin >= 0
+                                            ? 'text-[#006100] dark:text-emerald-400'
+                                            : 'text-[#9C0006] dark:text-rose-400'
+                                    }`}
+                                    title={sf && sf.isCalculable === false ? sf.nonCalculableReason || 'Not calculable' : undefined}
+                                  >
+                                    {sf && sf.isCalculable === false
+                                      ? 'Not calculable'
+                                      : row.margin !== null
+                                        ? `${row.margin > 0 ? '+' : ''}${formatNum(row.margin)}`
+                                        : '—'}
+                                  </td>
+                                  {/* 9. Status */}
+                                  <td
+                                    className={`px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-center align-top whitespace-nowrap w-28 ${getStatusCellClasses(
+                                      row.status
+                                    )}`}
+                                  >
+                                    <div>{row.status}</div>
+                                    {row.status === 'CANNOT CHECK' && row.cannotCheckReasonCode && (
+                                      <div className="mt-1 text-[10px] font-mono font-normal opacity-90 whitespace-normal">
+                                        {row.cannotCheckReasonCode}
+                                      </div>
+                                    )}
+                                  </td>
+                                  {/* 10. How It Was Worked Out */}
+                                  <td className="px-2.5 py-2 border-r border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 align-top whitespace-normal break-words min-w-[240px] max-w-[340px] leading-relaxed">
+                                    {row.howItWasWorkedOut}
+                                  </td>
+                                  {/* 11. Notes & Caveats */}
+                                  <td className="px-2.5 py-2 text-slate-600 dark:text-slate-400 align-top whitespace-normal break-words min-w-[220px] max-w-[320px] leading-relaxed">
+                                    {row.notesAndCaveats || '—'}
+                                  </td>
+                                </tr>
+                                {isExpanded && (
+                                  <tr className="bg-slate-50 dark:bg-slate-900/70 border-t border-slate-200 dark:border-slate-700">
+                                    <td colSpan={11} className="px-4 py-3">
+                                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+                                        {/* A. CANNOT_CHECK Explanation Panel */}
+                                        {row.status === 'CANNOT CHECK' && (
+                                          <div className="p-3 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50/70 dark:bg-amber-950/30 space-y-1.5">
+                                            <div className="flex flex-wrap items-center gap-2">
+                                              <span className="font-bold text-amber-900 dark:text-amber-200">
+                                                CANNOT CHECK Reason
+                                              </span>
+                                              {row.cannotCheckReasonCode && (
+                                                <span className="px-2 py-0.5 rounded bg-amber-200 dark:bg-amber-900 text-amber-950 dark:text-amber-100 font-mono text-[11px] font-bold">
+                                                  {row.cannotCheckReasonCode}
+                                                </span>
+                                              )}
+                                            </div>
+                                            <p className="text-slate-800 dark:text-slate-200 leading-relaxed whitespace-normal break-words">
+                                              {row.howItWasWorkedOut}
+                                            </p>
+                                          </div>
+                                        )}
+
+                                        {/* B. Verified Shortfall / Excess Panel */}
+                                        {sf && (
+                                          <div className="p-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0b1426] space-y-1.5">
+                                            <div className="font-bold text-[#1F3864] dark:text-blue-200">
+                                              {sf.isCalculable
+                                                ? 'Verified Numerical Comparison'
+                                                : 'Shortfall: Not calculable'}
+                                            </div>
+                                            {sf.isCalculable ? (
+                                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[11px]">
+                                                <div>
+                                                  <span className="text-slate-500">Required:</span>{' '}
+                                                  <span className="font-bold">{formatNum(sf.requiredValue)} {sf.unit || ''}</span>
+                                                </div>
+                                                <div>
+                                                  <span className="text-slate-500">Verified:</span>{' '}
+                                                  <span className="font-bold">{formatNum(sf.verifiedValue)} {sf.unit || ''}</span>
+                                                </div>
+                                                <div>
+                                                  <span className="text-slate-500">
+                                                    {(sf.shortfallAmount ?? 0) > 0 ? 'Shortfall:' : 'Excess:'}
+                                                  </span>{' '}
+                                                  <span
+                                                    className={`font-bold ${
+                                                      (sf.shortfallAmount ?? 0) > 0
+                                                        ? 'text-[#9C0006] dark:text-rose-400'
+                                                        : 'text-[#006100] dark:text-emerald-400'
+                                                    }`}
+                                                  >
+                                                    {(sf.shortfallAmount ?? 0) > 0
+                                                      ? `${formatNum(sf.shortfallAmount)} ${sf.unit || ''}`
+                                                      : `+${formatNum(sf.excessAmount)} ${sf.unit || ''}`}
+                                                  </span>
+                                                </div>
+                                                {sf.applicableFinancialYear && (
+                                                  <div className="col-span-2 sm:col-span-3 text-slate-600 dark:text-slate-300">
+                                                    FY: {sf.applicableFinancialYear}
+                                                  </div>
+                                                )}
+                                                {sf.sourceProvenance && sf.sourceProvenance.length > 0 && (
+                                                  <div className="col-span-2 sm:col-span-3 text-slate-600 dark:text-slate-300 whitespace-normal break-words">
+                                                    Source: {sf.sourceProvenance.join('; ')}
+                                                  </div>
+                                                )}
+                                              </div>
+                                            ) : (
+                                              <p className="text-slate-700 dark:text-slate-300 whitespace-normal break-words">
+                                                {sf.nonCalculableReason || 'Qualifying verified value is unavailable.'}
+                                              </p>
+                                            )}
+                                          </div>
+                                        )}
+
+                                        {/* C. Evidence & Provenance References */}
+                                        <div className="p-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0b1426] space-y-1.5">
+                                          <div className="font-bold text-[#1F3864] dark:text-blue-200">
+                                            Evidence &amp; Provenance ({refs.length})
+                                          </div>
+                                          {refs.length === 0 ? (
+                                            <p className="text-slate-500 italic">
+                                              No verified company evidence records cited for this criterion.
+                                            </p>
+                                          ) : (
+                                            <ul className="space-y-1">
+                                              {refs.map((r, rIdx) => (
+                                                <li
+                                                  key={`${r.recordId}-${rIdx}`}
+                                                  className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-700 dark:text-slate-300 border-b border-slate-100 dark:border-slate-800 pb-1 last:border-b-0"
+                                                >
+                                                  <span className="font-semibold text-slate-900 dark:text-white">
+                                                    {r.label}
+                                                  </span>
+                                                  <span className="font-mono text-slate-500">
+                                                    [{r.sourceDocument} · {r.sourcePageOrRef}]
+                                                  </span>
+                                                  {r.valueUsed !== null && r.valueUsed !== undefined && (
+                                                    <span className="font-mono font-semibold">
+                                                      Value: {String(r.valueUsed)}
+                                                    </span>
+                                                  )}
+                                                  <span
+                                                    className={`px-1.5 py-0.2 rounded font-mono text-[10px] ${
+                                                      r.isExpired || r.verificationStatus === 'EXPIRED'
+                                                        ? 'bg-rose-100 text-rose-800'
+                                                        : r.verificationStatus === 'VERIFIED'
+                                                          ? 'bg-emerald-100 text-emerald-800'
+                                                          : 'bg-amber-100 text-amber-800'
+                                                    }`}
+                                                  >
+                                                    {r.isExpired ? 'EXPIRED' : r.verificationStatus}
+                                                  </span>
+                                                  {r.validUpto && (
+                                                    <span className="font-mono text-[10px] text-slate-500">
+                                                      Valid up to: {r.validUpto}
+                                                    </span>
+                                                  )}
+                                                </li>
+                                              ))}
+                                            </ul>
+                                          )}
+                                        </div>
+
+                                        {/* D. Retrieval Completeness Ledger */}
+                                        {ledger && (() => {
+                                          const docSummary = classifyDocumentRetrievalStatus(ledger);
+                                          return (
+                                            <div className="p-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0b1426] space-y-1.5">
+                                              <div className="font-bold text-[#1F3864] dark:text-blue-200">
+                                                Retrieval Completeness Ledger ({ledger.companyId})
+                                              </div>
+                                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                                                <div>Structured found: <strong>{ledger.relevantRecordsFound}</strong></div>
+                                                <div>Verified: <strong>{ledger.verifiedRecordsFound}</strong></div>
+                                                <div>Unverified: <strong>{ledger.unverifiedRecordsFound}</strong></div>
+                                                <div>Conflicts: <strong>{ledger.conflictingRecordsFound}</strong></div>
+                                                <div>Docs inventoried: <strong>{ledger.relevantDocumentsInventoried}</strong></div>
+                                                <div>Docs inspected: <strong>{ledger.documentsActuallyInspected}</strong></div>
+                                                <div>Not indexed: <strong>{ledger.documentsNotIndexed}</strong></div>
+                                                <div>Extraction fails: <strong>{ledger.extractionFailures}</strong></div>
+                                              </div>
+                                              <p
+                                                className={`text-[11px] px-2 py-1 rounded ${
+                                                  docSummary.isWarning
+                                                    ? 'text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40'
+                                                    : 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40'
+                                                }`}
+                                              >
+                                                {docSummary.message}
+                                              </p>
+                                              {ledger.limitations && ledger.limitations.length > 0 && (
+                                                <ul className="list-disc pl-4 text-[11px] text-slate-600 dark:text-slate-400 space-y-0.5">
+                                                  {ledger.limitations.map((lim, lIdx) => (
+                                                    <li key={lIdx}>{lim}</li>
+                                                  ))}
+                                                </ul>
+                                              )}
+                                            </div>
+                                          );
+                                        })()}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </React.Fragment>
+                            );
+                          })
                         )}
                       </tbody>
                     </table>

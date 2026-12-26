@@ -31,10 +31,12 @@ export type KnowledgeVerificationStatus =
 export type KnowledgeCategory =
   | 'FINANCIAL'
   | 'SOLVENCY'
+  | 'CREDIT_FACILITY'
   | 'SIMILAR_WORK'
   | 'WORK_ORDER_CERTIFICATES'
   | 'REGISTRATIONS'
   | 'ISO_AND_LICENCES'
+  | 'STATUTORY_DOCUMENTS'
   | 'EQUIPMENT'
   | 'PERSONNEL'
   | 'CATEGORY_KNOWLEDGE';
@@ -56,7 +58,15 @@ export interface VerifiedCredentialBase {
 
 export interface FinancialKnowledgeRecord extends VerifiedCredentialBase {
   category: 'FINANCIAL';
-  metric: 'ANNUAL_TURNOVER' | 'THREE_YEAR_AVG_TURNOVER' | 'PEAK_TURNOVER' | 'NET_WORTH';
+  metric:
+    | 'ANNUAL_TURNOVER'
+    | 'CONSTRUCTION_TURNOVER'
+    | 'THREE_YEAR_AVG_TURNOVER'
+    | 'PEAK_TURNOVER'
+    | 'NET_WORTH'
+    | 'PROFIT_AFTER_TAX'
+    | 'PROFIT_BEFORE_TAX'
+    | 'WORKING_CAPITAL';
   financialYear: string;
   amountCr: number | null;
 }
@@ -67,6 +77,42 @@ export interface SolvencyKnowledgeRecord extends VerifiedCredentialBase {
   certificateNo: string;
   issueDate: string;
   amountCr: number;
+}
+
+export interface CreditFacilityKnowledgeRecord extends VerifiedCredentialBase {
+  category: 'CREDIT_FACILITY';
+  facilityType:
+    | 'UNUTILIZED_CREDIT_LIMIT'
+    | 'WORKING_CAPITAL_LIMIT'
+    | 'FUND_BASED'
+    | 'NON_FUND_BASED'
+    | 'COMMITTED_LINE_OF_CREDIT';
+  bankName: string;
+  certificateNo: string;
+  issueDate: string;
+  sanctionedAmountCr: number | null;
+  unutilizedAmountCr: number | null;
+}
+
+export interface StatutoryDocumentKnowledgeRecord extends VerifiedCredentialBase {
+  category: 'STATUTORY_DOCUMENTS';
+  title: string;
+  documentType: string;
+  referenceNumber?: string;
+  statusText: string;
+}
+
+export interface CompanyDocumentInventoryRecord {
+  documentId: string;
+  companyId: string;
+  fileName: string;
+  category: string;
+  sourceOrigin: 'UPLOADED_DOCUMENTS_METADATA' | 'STRUCTURED_RECORD_REFERENCE';
+  extractionStatus: 'NOT_EXTRACTED' | 'EXTRACTED' | 'FAILED';
+  indexingStatus: 'NOT_INDEXED' | 'INDEXED';
+  verificationStatus: KnowledgeVerificationStatus;
+  isFilenameOnly: boolean;
+  notes?: string;
 }
 
 export interface SimilarWorkKnowledgeRecord extends VerifiedCredentialBase {
@@ -232,19 +278,26 @@ export interface VerifiedCompanyKnowledgeBundle {
   };
   financials: {
     annualTurnovers: FinancialKnowledgeRecord[];
+    constructionTurnovers?: FinancialKnowledgeRecord[];
     threeYearAverageTurnover: FinancialKnowledgeRecord;
     peakTurnover: FinancialKnowledgeRecord;
     netWorthRecords: FinancialKnowledgeRecord[];
     latestVerifiedNetWorth: FinancialKnowledgeRecord | null;
+    profitAfterTaxRecords?: FinancialKnowledgeRecord[];
+    profitBeforeTaxRecords?: FinancialKnowledgeRecord[];
+    workingCapitalRecords?: FinancialKnowledgeRecord[];
   };
   solvency: SolvencyKnowledgeRecord;
+  creditFacilities?: CreditFacilityKnowledgeRecord[];
   similarWorks: SimilarWorkKnowledgeRecord[];
   workOrdersAndCertificates: WorkOrderCertificateRecord[];
   registrations: RegistrationKnowledgeRecord[];
   isoAndLicences: IsoLicenceKnowledgeRecord[];
+  statutoryDocuments?: StatutoryDocumentKnowledgeRecord[];
   equipment: EquipmentKnowledgeRecord[];
   personnel: PersonnelKnowledgeRecord[];
   categoryKnowledge: CategoryKnowledgeRecord[];
+  documentInventory?: CompanyDocumentInventoryRecord[];
   blacklisting: BlacklistingKnowledgeRecord;
   allRecords: VerifiedCredentialBase[];
   auditSummary: {

@@ -20,14 +20,19 @@ import type { CompanyMasterProfile } from './companyMaster';
 import {
   defaultCompanyKnowledgeAdapter,
   evaluateValidityExpiry,
+  type CompanyDocumentInventoryRecord,
   type CompanyKnowledgeSourceAdapter,
   type CompanyKnowledgeSupplement,
+  type CreditFacilityKnowledgeRecord,
+  type EquipmentKnowledgeRecord,
   type FinancialKnowledgeRecord,
   type IsoLicenceKnowledgeRecord,
   type KnowledgeVerificationStatus,
+  type PersonnelKnowledgeRecord,
   type RegistrationKnowledgeRecord,
   type SimilarWorkKnowledgeRecord,
   type SolvencyKnowledgeRecord,
+  type StatutoryDocumentKnowledgeRecord,
   type VerifiedCompanyKnowledgeBundle,
   type VerifiedCredentialBase,
   type WorkOrderCertificateRecord,
@@ -51,11 +56,18 @@ export interface PublicCompanyDbRow {
   year_wise_net_worth?: Record<string, any> | null;
   solvency?: number | string | null;
   solvency_certificate?: Record<string, any> | null;
+  credit_facilities?: any[] | null;
   financials?: Record<string, any> | null;
   registrations?: any[] | null;
   licences?: any[] | null;
+  certifications?: any[] | null;
+  statutory_docs?: any[] | null;
+  equipment_machinery?: any[] | null;
+  manpower_technical_staff?: any[] | null;
   project_register?: any[] | null;
   past_projects?: any[] | null;
+  work_orders?: any[] | null;
+  uploaded_documents?: any[] | null;
   blacklisting?: Record<string, any> | null;
   source_file?: string | null;
   source_page?: number | string | null;
@@ -286,6 +298,147 @@ export function mapPublicCompanyRowToKnowledgeBundle(
   const latestVerifiedNetWorth =
     [...netWorthRecords].reverse().find((n) => n.isVerified) ?? null;
 
+  // 4b. GA-Infra-15.1: Map Construction Turnover, PAT, PBT, and Working Capital from verified yearly statements
+  const toCrFromCrOrLakhs = (crVal: unknown, lakhsVal: unknown): number | null => {
+    const cr = toFiniteNumber(crVal);
+    if (cr !== null) return Number(cr.toFixed(2));
+    const lk = toFiniteNumber(lakhsVal);
+    if (lk !== null) return Number((lk / 100).toFixed(2));
+    return null;
+  };
+
+  const constructionTurnovers: FinancialKnowledgeRecord[] = [];
+  if (yearlyStatements.length > 0) {
+    for (const stmt of yearlyStatements) {
+      const fy = String(stmt?.financialYear || 'FY');
+      const valCr = toCrFromCrOrLakhs(stmt?.constructionTurnoverCr, stmt?.constructionTurnoverLakhs);
+      if (valCr === null) continue;
+      const stmtProv = stmt?.provenance || {};
+      const ver = resolveFieldVerification(
+        `construction_turnover.${fy}`,
+        true,
+        stmtProv?.verificationStatus === 'VERIFIED' ? true : undefined
+      );
+      constructionTurnovers.push({
+        recordId: `${row.id}:FIN:CONST_TURNOVER:${fy}`,
+        category: 'FINANCIAL',
+        metric: 'CONSTRUCTION_TURNOVER',
+        financialYear: fy,
+        amountCr: valCr,
+        label: `${row.name} — Construction Turnover (${fy})`,
+        sourceDocument: String(stmtProv?.sourceFile || ver.sourceDoc),
+        sourcePageOrRef: String(stmtProv?.sourcePage || `financials.year_wise_statements.${fy}`),
+        verificationStatus: ver.status,
+        isVerified: ver.status === 'VERIFIED',
+        validUpto: null,
+        isExpired: false,
+        relevantValue: valCr,
+        unit: 'Cr',
+        notes: typeof stmtProv?.reviewNotes === 'string' ? stmtProv.reviewNotes : undefined,
+      });
+    }
+  } else {
+    for (const [fy, rawVal] of Object.entries(rawTurnoverMap)) {
+      if (typeof rawVal !== 'object' || rawVal === null) continue;
+      const valCr = toCrFromCrOrLakhs(rawVal.construction_turnover_cr, rawVal.construction_turnover_lakhs);
+      if (valCr === null) continue;
+      const explicitVer = typeof rawVal.verified === 'boolean' ? rawVal.verified : undefined;
+      const explicitSrc = typeof rawVal.source === 'string' && rawVal.source.trim() ? rawVal.source.trim() : null;
+      const ver = resolveFieldVerification(`construction_turnover.${fy}`, true, explicitVer);
+      constructionTurnovers.push({
+        recordId: `${row.id}:FIN:CONST_TURNOVER:${fy}`,
+        category: 'FINANCIAL',
+        metric: 'CONSTRUCTION_TURNOVER',
+        financialYear: fy,
+        amountCr: valCr,
+        label: `${row.name} — Construction Turnover (${fy})`,
+        sourceDocument: explicitSrc || ver.sourceDoc,
+        sourcePageOrRef: `annual_turnover.${fy}.construction_turnover`,
+        verificationStatus: ver.status,
+        isVerified: ver.status === 'VERIFIED',
+        validUpto: null,
+        isExpired: false,
+        relevantValue: valCr,
+        unit: 'Cr',
+      });
+    }
+  }
+
+  const profitAfterTaxRecords: FinancialKnowledgeRecord[] = [];
+  const profitBeforeTaxRecords: FinancialKnowledgeRecord[] = [];
+  const workingCapitalRecords: FinancialKnowledgeRecord[] = [];
+
+  for (const stmt of yearlyStatements) {
+    const fy = String(stmt?.financialYear || 'FY');
+    const stmtProv = stmt?.provenance || {};
+    const explicitVer = stmtProv?.verificationStatus === 'VERIFIED' ? true : undefined;
+    const srcDoc = String(stmtProv?.sourceFile || rowSourceDoc);
+    const srcRef = String(stmtProv?.sourcePage || `financials.year_wise_statements.${fy}`);
+
+    const patCr = toCrFromCrOrLakhs(stmt?.patCr, stmt?.patLakhs);
+    if (patCr !== null) {
+      const ver = resolveFieldVerification(`pat.${fy}`, true, explicitVer);
+      profitAfterTaxRecords.push({
+        recordId: `${row.id}:FIN:PAT:${fy}`,
+        category: 'FINANCIAL',
+        metric: 'PROFIT_AFTER_TAX',
+        financialYear: fy,
+        amountCr: patCr,
+        label: `${row.name} — Profit After Tax (${fy})`,
+        sourceDocument: srcDoc,
+        sourcePageOrRef: `${srcRef} (PAT)`,
+        verificationStatus: ver.status,
+        isVerified: ver.status === 'VERIFIED',
+        validUpto: null,
+        isExpired: false,
+        relevantValue: patCr,
+        unit: 'Cr',
+      });
+    }
+
+    const pbtCr = toCrFromCrOrLakhs(stmt?.pbtCr, stmt?.pbtLakhs);
+    if (pbtCr !== null) {
+      const ver = resolveFieldVerification(`pbt.${fy}`, true, explicitVer);
+      profitBeforeTaxRecords.push({
+        recordId: `${row.id}:FIN:PBT:${fy}`,
+        category: 'FINANCIAL',
+        metric: 'PROFIT_BEFORE_TAX',
+        financialYear: fy,
+        amountCr: pbtCr,
+        label: `${row.name} — Profit Before Tax (${fy})`,
+        sourceDocument: srcDoc,
+        sourcePageOrRef: `${srcRef} (PBT)`,
+        verificationStatus: ver.status,
+        isVerified: ver.status === 'VERIFIED',
+        validUpto: null,
+        isExpired: false,
+        relevantValue: pbtCr,
+        unit: 'Cr',
+      });
+    }
+
+    const wcCr = toCrFromCrOrLakhs(stmt?.workingCapitalCr, stmt?.workingCapitalLakhs);
+    if (wcCr !== null) {
+      const ver = resolveFieldVerification(`working_capital.${fy}`, true, explicitVer);
+      workingCapitalRecords.push({
+        recordId: `${row.id}:FIN:WC:${fy}`,
+        category: 'FINANCIAL',
+        metric: 'WORKING_CAPITAL',
+        financialYear: fy,
+        amountCr: wcCr,
+        label: `${row.name} — Working Capital (${fy})`,
+        sourceDocument: srcDoc,
+        sourcePageOrRef: `${srcRef} (Working Capital)`,
+        verificationStatus: ver.status,
+        isVerified: ver.status === 'VERIFIED',
+        validUpto: null,
+        isExpired: false,
+        relevantValue: wcCr,
+        unit: 'Cr',
+      });
+    }
+  }
+
   // 5. Solvency
   const solObj = row.solvency_certificate || row.financials?.solvency_certificate || null;
   const solVal = toFinitePositiveNumber(solObj?.amount_cr ?? row.solvency);
@@ -316,6 +469,63 @@ export function mapPublicCompanyRowToKnowledgeBundle(
     unit: 'Cr',
     notes: solStatus !== 'VERIFIED' ? `Solvency record is ${solStatus} in public.companies.` : undefined,
   };
+
+  // 5b. GA-Infra-15.1: Credit Facilities — strictly separate from general bank solvency!
+  // NEVER synthesize credit facilities from `row.solvency` or `row.solvency_certificate`.
+  const rawCreditFacilities = Array.isArray(row.credit_facilities)
+    ? row.credit_facilities
+    : Array.isArray(row.financials?.credit_facilities)
+      ? row.financials.credit_facilities
+      : [];
+  const creditFacilities: CreditFacilityKnowledgeRecord[] = rawCreditFacilities
+    .filter((cf: any) => cf && typeof cf === 'object')
+    .map((cf: any, idx: number) => {
+      const sanctionedCr = toFinitePositiveNumber(cf.sanctioned_amount_cr ?? cf.sanctionedAmountCr);
+      const unutilizedCr = toFinitePositiveNumber(cf.unutilized_amount_cr ?? cf.unutilizedAmountCr ?? cf.available_amount_cr);
+      const expiry = evaluateValidityExpiry(
+        typeof cf.validity === 'string' ? cf.validity : null,
+        typeof cf.issue_date === 'string' ? cf.issue_date : null,
+        evalDate
+      );
+      const hasSource = Boolean(typeof cf.source_file === 'string' && cf.source_file.trim());
+      const explicitVer = cf.verified === true && hasSource;
+      const status: KnowledgeVerificationStatus =
+        unutilizedCr === null && sanctionedCr === null
+          ? 'MISSING'
+          : expiry.isExpired
+            ? 'EXPIRED'
+            : explicitVer
+              ? 'VERIFIED'
+              : 'UNVERIFIED';
+      const rawType = String(cf.facility_type || cf.facilityType || 'UNUTILIZED_CREDIT_LIMIT').toUpperCase();
+      const facilityType: CreditFacilityKnowledgeRecord['facilityType'] =
+        rawType === 'FUND_BASED' ||
+        rawType === 'NON_FUND_BASED' ||
+        rawType === 'WORKING_CAPITAL_LIMIT' ||
+        rawType === 'COMMITTED_LINE_OF_CREDIT'
+          ? rawType
+          : 'UNUTILIZED_CREDIT_LIMIT';
+      return {
+        recordId: `${row.id}:CREDIT_FACILITY:${idx + 1}`,
+        category: 'CREDIT_FACILITY',
+        facilityType,
+        bankName: String(cf.bank_name || cf.bankName || 'Not specified'),
+        certificateNo: String(cf.certificate_no || cf.certificateNo || 'N/A'),
+        issueDate: String(cf.issue_date || cf.issueDate || 'N/A'),
+        sanctionedAmountCr: sanctionedCr,
+        unutilizedAmountCr: unutilizedCr,
+        label: `${row.name} — ${facilityType.replace(/_/g, ' ')} (${cf.bank_name || cf.bankName || 'Bank'})`,
+        sourceDocument: hasSource ? String(cf.source_file).trim() : rowSourceDoc,
+        sourcePageOrRef: String(cf.source_page || cf.sourcePage || `credit_facilities[${idx}]`),
+        verificationStatus: status,
+        isVerified: status === 'VERIFIED',
+        validUpto: expiry.parsedValidUptoIso || (typeof cf.validity === 'string' ? cf.validity : null),
+        isExpired: expiry.isExpired,
+        relevantValue: unutilizedCr ?? sanctionedCr,
+        unit: 'Cr',
+        notes: typeof cf.notes === 'string' ? cf.notes : undefined,
+      };
+    });
 
   // 6. Projects (strict per-project `is_verified` — never auto-verified by row-level `source_file`)
   const rawProjects = Array.isArray(row.project_register)
@@ -477,16 +687,211 @@ export function mapPublicCompanyRowToKnowledgeBundle(
         : 'UNVERIFIED'
       : 'MISSING';
 
+  // 7b. GA-Infra-15.1: Equipment, Personnel, Statutory Docs & Filename-Only Document Inventory
+  // Strict provenance rule: plain text entries without verified source_file remain UNVERIFIED (`isVerified: false`).
+  const equipment: EquipmentKnowledgeRecord[] = (
+    Array.isArray(row.equipment_machinery) ? row.equipment_machinery : []
+  )
+    .filter((item: any) => item !== null && item !== undefined && String(typeof item === 'string' ? item : item?.equipment_name || item?.name || '').trim() !== '')
+    .map((item: any, idx: number) => {
+      if (typeof item === 'string') {
+        const clean = item.trim();
+        const qtyMatch = clean.match(/^(\d+)\s+/);
+        return {
+          recordId: `${row.id}:EQUIP:${idx + 1}`,
+          category: 'EQUIPMENT',
+          equipmentName: clean,
+          equipmentType: 'General',
+          quantity: qtyMatch ? Number(qtyMatch[1]) : 1,
+          ownershipStatus: 'UNSPECIFIED',
+          label: clean,
+          sourceDocument: rowSourceDoc,
+          sourcePageOrRef: `equipment_machinery[${idx}]`,
+          verificationStatus: 'UNVERIFIED',
+          isVerified: false,
+          validUpto: null,
+          isExpired: false,
+          relevantValue: clean,
+          unit: null,
+          notes: 'Unstructured equipment text entry in public.companies; ownership/source certificate not verified.',
+        };
+      }
+      const srcDoc = String(item.source_file || item.sourceDocument || '').trim();
+      const verified = item.verified === true && Boolean(srcDoc);
+      const name = String(item.equipment_name || item.equipmentName || item.name || `Equipment ${idx + 1}`).trim();
+      const qty = toFinitePositiveNumber(item.quantity) ?? 1;
+      return {
+        recordId: `${row.id}:EQUIP:${idx + 1}`,
+        category: 'EQUIPMENT',
+        equipmentName: name,
+        equipmentType: String(item.equipment_type || item.equipmentType || 'General'),
+        quantity: qty,
+        capacity: typeof item.capacity === 'string' ? item.capacity : undefined,
+        ownershipStatus:
+          item.ownership_status === 'OWNED' ||
+          item.ownership_status === 'LEASED' ||
+          item.ownership_status === 'ASSURED_HIRE'
+            ? item.ownership_status
+            : 'UNSPECIFIED',
+        label: name,
+        sourceDocument: srcDoc || rowSourceDoc,
+        sourcePageOrRef: String(item.source_page || item.sourcePageOrRef || `equipment_machinery[${idx}]`),
+        verificationStatus: verified ? 'VERIFIED' : 'UNVERIFIED',
+        isVerified: verified,
+        validUpto: typeof item.valid_upto === 'string' ? item.valid_upto : null,
+        isExpired: false,
+        relevantValue: qty,
+        unit: 'Nos',
+        notes: verified ? undefined : 'Equipment record lacks verified source document provenance.',
+      };
+    });
+
+  const personnel: PersonnelKnowledgeRecord[] = (
+    Array.isArray(row.manpower_technical_staff) ? row.manpower_technical_staff : []
+  )
+    .filter((item: any) => item !== null && item !== undefined && String(typeof item === 'string' ? item : item?.role_title || item?.roleTitle || item?.name || '').trim() !== '')
+    .map((item: any, idx: number) => {
+      if (typeof item === 'string') {
+        const clean = item.trim();
+        const expMatch = clean.match(/(\d+)\s*(?:\+\s*)?(?:yrs?|years?)/i);
+        return {
+          recordId: `${row.id}:STAFF:${idx + 1}`,
+          category: 'PERSONNEL',
+          roleTitle: clean,
+          qualification: 'Not verified',
+          experienceYears: expMatch ? Number(expMatch[1]) : 0,
+          availabilityStatus: 'UNSPECIFIED',
+          label: clean,
+          sourceDocument: rowSourceDoc,
+          sourcePageOrRef: `manpower_technical_staff[${idx}]`,
+          verificationStatus: 'UNVERIFIED',
+          isVerified: false,
+          validUpto: null,
+          isExpired: false,
+          relevantValue: clean,
+          unit: null,
+          notes: 'Unstructured personnel summary in public.companies; CV and qualification certificates not verified.',
+        };
+      }
+      const srcDoc = String(item.source_file || item.sourceDocument || '').trim();
+      const verified = item.verified === true && Boolean(srcDoc);
+      const role = String(item.role_title || item.roleTitle || item.role || `Personnel ${idx + 1}`).trim();
+      const expYrs = toFiniteNumber(item.experience_years ?? item.experienceYears) ?? 0;
+      return {
+        recordId: `${row.id}:STAFF:${idx + 1}`,
+        category: 'PERSONNEL',
+        roleTitle: role,
+        personName: typeof item.person_name === 'string' ? item.person_name : typeof item.name === 'string' ? item.name : undefined,
+        qualification: String(item.qualification || 'Not verified'),
+        experienceYears: expYrs,
+        availabilityStatus:
+          item.availability_status === 'AVAILABLE' || item.availability_status === 'COMMITTED'
+            ? item.availability_status
+            : 'UNSPECIFIED',
+        label: role,
+        sourceDocument: srcDoc || rowSourceDoc,
+        sourcePageOrRef: String(item.source_page || item.sourcePageOrRef || `manpower_technical_staff[${idx}]`),
+        verificationStatus: verified ? 'VERIFIED' : 'UNVERIFIED',
+        isVerified: verified,
+        validUpto: null,
+        isExpired: false,
+        relevantValue: expYrs,
+        unit: 'Years',
+        notes: verified ? undefined : 'Personnel record lacks verified CV / source document provenance.',
+      };
+    });
+
+  const statutoryDocuments: StatutoryDocumentKnowledgeRecord[] = (
+    Array.isArray(row.statutory_docs) ? row.statutory_docs : []
+  )
+    .filter((item: any) => item !== null && item !== undefined && String(typeof item === 'string' ? item : item?.title || item?.name || '').trim() !== '')
+    .map((item: any, idx: number) => {
+      if (typeof item === 'string') {
+        const clean = item.trim();
+        return {
+          recordId: `${row.id}:STATUTORY:${idx + 1}`,
+          category: 'STATUTORY_DOCUMENTS',
+          title: clean,
+          documentType: 'Statutory Record',
+          statusText: 'Unverified metadata',
+          label: clean,
+          sourceDocument: rowSourceDoc,
+          sourcePageOrRef: `statutory_docs[${idx}]`,
+          verificationStatus: 'UNVERIFIED',
+          isVerified: false,
+          validUpto: null,
+          isExpired: false,
+          relevantValue: clean,
+          unit: null,
+          notes: 'Unstructured statutory document label in public.companies; underlying certificate not verified.',
+        };
+      }
+      const srcDoc = String(item.source_file || item.sourceDocument || '').trim();
+      const verified = item.verified === true && Boolean(srcDoc);
+      const title = String(item.title || item.name || `Statutory Document ${idx + 1}`).trim();
+      return {
+        recordId: `${row.id}:STATUTORY:${idx + 1}`,
+        category: 'STATUTORY_DOCUMENTS',
+        title,
+        documentType: String(item.document_type || item.documentType || 'Statutory Record'),
+        referenceNumber: typeof item.reference_number === 'string' ? item.reference_number : undefined,
+        statusText: String(item.status || (verified ? 'Verified' : 'Unverified')),
+        label: title,
+        sourceDocument: srcDoc || rowSourceDoc,
+        sourcePageOrRef: String(item.source_page || item.sourcePageOrRef || `statutory_docs[${idx}]`),
+        verificationStatus: verified ? 'VERIFIED' : 'UNVERIFIED',
+        isVerified: verified,
+        validUpto: typeof item.valid_upto === 'string' ? item.valid_upto : null,
+        isExpired: false,
+        relevantValue: title,
+        unit: null,
+      };
+    });
+
+  // 7c. Document inventory metadata — strictly preserve filename-only status (NEVER claim extracted/indexed/verified!)
+  const documentInventory: CompanyDocumentInventoryRecord[] = [];
+  const seenDocNames = new Set<string>();
+  for (const [idx, rawDoc] of (Array.isArray(row.uploaded_documents) ? row.uploaded_documents : []).entries()) {
+    const fileName =
+      typeof rawDoc === 'string'
+        ? rawDoc.trim()
+        : String(rawDoc?.file_name || rawDoc?.fileName || rawDoc?.name || '').trim();
+    if (!fileName) continue;
+    const dedupeKey = fileName.toLowerCase();
+    if (seenDocNames.has(dedupeKey)) continue;
+    seenDocNames.add(dedupeKey);
+    documentInventory.push({
+      documentId: `${row.id}:UPLOAD_META:${idx + 1}`,
+      companyId: row.id,
+      fileName,
+      category: typeof rawDoc === 'object' && rawDoc?.category ? String(rawDoc.category) : 'UNCLASSIFIED_METADATA',
+      sourceOrigin: 'UPLOADED_DOCUMENTS_METADATA',
+      extractionStatus: 'NOT_EXTRACTED',
+      indexingStatus: 'NOT_INDEXED',
+      verificationStatus: 'UNVERIFIED',
+      isFilenameOnly: true,
+      notes: 'Filename-only entry in public.companies.uploaded_documents; binary not extracted, indexed, or verified.',
+    });
+  }
+
   const allRecords: VerifiedCredentialBase[] = [
     ...annualTurnovers,
+    ...constructionTurnovers,
     threeYearAverageTurnover,
     peakTurnover,
     ...netWorthRecords,
+    ...profitAfterTaxRecords,
+    ...profitBeforeTaxRecords,
+    ...workingCapitalRecords,
     solvency,
+    ...creditFacilities,
     ...similarWorks,
     ...workOrdersAndCertificates,
     ...registrations,
     ...isoAndLicences,
+    ...statutoryDocuments,
+    ...equipment,
+    ...personnel,
   ];
 
   return {
@@ -504,19 +909,26 @@ export function mapPublicCompanyRowToKnowledgeBundle(
     },
     financials: {
       annualTurnovers,
+      constructionTurnovers,
       threeYearAverageTurnover,
       peakTurnover,
       netWorthRecords,
       latestVerifiedNetWorth,
+      profitAfterTaxRecords,
+      profitBeforeTaxRecords,
+      workingCapitalRecords,
     },
     solvency,
+    creditFacilities,
     similarWorks,
     workOrdersAndCertificates,
     registrations,
     isoAndLicences,
-    equipment: [],
-    personnel: [],
+    statutoryDocuments,
+    equipment,
+    personnel,
     categoryKnowledge: [],
+    documentInventory,
     blacklisting: {
       isBlacklisted: Boolean(bl?.is_blacklisted),
       hasAffidavit: Boolean(bl?.has_affidavit),

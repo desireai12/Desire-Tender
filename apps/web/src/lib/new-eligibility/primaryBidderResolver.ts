@@ -25,7 +25,9 @@ import {
   GA_INFRA_PROJECT_CONCESSIONAIRE_REGISTRY,
 } from './gaInfraProfile';
 import {
+  fetchAllPublicCompaniesReadOnly,
   loadReadOnlyPublicCompaniesAdapter,
+  ReadOnlyPublicCompaniesAdapter,
   type PublicCompanyDbRow,
 } from './publicCompaniesKnowledgeAdapter';
 import {
@@ -41,6 +43,97 @@ export const SUPPORTED_PRIMARY_BIDDER_IDS = [
 ] as const;
 
 export type SupportedPrimaryBidderId = (typeof SUPPORTED_PRIMARY_BIDDER_IDS)[number];
+
+export interface RegisteredPrimaryBidderOption {
+  id: string;
+  name: string;
+  type: string;
+  cin?: string | null;
+  source: 'public_companies' | 'built_in_fallback';
+}
+
+/**
+ * GA-Infra-15.1: Determines whether a `public.companies` row is eligible as a
+ * selectable primary bidder (Desire Energy, GA Infra, or any future company
+ * registered with type 'Primary Bidder' / 'Desire Energy'). Never admits
+ * Competitors, SPVs, or standalone JV Partner rows as primary bidders.
+ */
+export function isEligiblePrimaryBidderRow(
+  row: Pick<PublicCompanyDbRow, 'id' | 'name' | 'type'>
+): boolean {
+  const cid = String(row?.id || '').trim();
+  if (!cid || SPV_ENTITY_IDS.has(cid)) return false;
+  const ctype = String(row?.type || '').trim().toLowerCase();
+  if (ctype.includes('spv') || ctype === 'competitor' || ctype === 'jv partner') {
+    return false;
+  }
+  return (
+    ctype === 'primary bidder' ||
+    ctype === 'desire energy' ||
+    isSupportedPrimaryBidderId(cid)
+  );
+}
+
+/**
+ * GA-Infra-15.1: Dynamically lists all eligible primary bidders from `public.companies`
+ * (strictly read-only SELECT). Supports Desire Energy, GA Infra, and any future
+ * registered primary bidder without company-specific code changes.
+ */
+export async function listRegisteredPrimaryBidders(params?: {
+  supabaseClientOverride?: SupabaseClient | null;
+  companiesOverride?: Array<Pick<PublicCompanyDbRow, 'id' | 'name' | 'type' | 'cin_registration'>>;
+}): Promise<{
+  source: 'supabase_companies' | 'built_in_fallback';
+  bidders: RegisteredPrimaryBidderOption[];
+}> {
+  let rows: Array<Pick<PublicCompanyDbRow, 'id' | 'name' | 'type' | 'cin_registration'>> =
+    params?.companiesOverride ?? [];
+
+  if (!params?.companiesOverride) {
+    rows = await fetchAllPublicCompaniesReadOnly({
+      supabaseClientOverride: params?.supabaseClientOverride,
+    });
+  }
+
+  if (rows.length > 0) {
+    const seen = new Set<string>();
+    const bidders: RegisteredPrimaryBidderOption[] = [];
+    for (const r of rows) {
+      if (!isEligiblePrimaryBidderRow(r)) continue;
+      const cid = String(r.id).trim();
+      if (seen.has(cid)) continue;
+      seen.add(cid);
+      bidders.push({
+        id: cid,
+        name: String(r.name || cid).trim(),
+        type: String(r.type || 'Primary Bidder').trim(),
+        cin: r.cin_registration ?? null,
+        source: 'public_companies',
+      });
+    }
+    if (bidders.length > 0) {
+      return { source: 'supabase_companies', bidders };
+    }
+  }
+
+  return {
+    source: 'built_in_fallback',
+    bidders: [
+      {
+        id: DESIRE_ENERGY_COMPANY_ID,
+        name: 'DESIRE ENERGY SOLUTIONS PRIVATE LIMITED',
+        type: 'Desire Energy',
+        source: 'built_in_fallback',
+      },
+      {
+        id: GA_INFRA_COMPANY_ID,
+        name: 'GA INFRA PRIVATE LIMITED',
+        type: 'Primary Bidder',
+        source: 'built_in_fallback',
+      },
+    ],
+  };
+}
 
 export interface PrimaryBidderValidationResult {
   valid: boolean;
@@ -146,16 +239,33 @@ export function validatePrimaryBidderAndPartner(params: {
   jvMode?: string | null;
   jvPartnerId?: string | null;
   allowedGaInfraPartnerIds?: Set<string>;
+  registeredPrimaryBidderIds?: Set<string> | string[];
 }): PrimaryBidderValidationResult {
   const rawLead = String(params.leadCompanyId || '').trim();
   const leadCompanyId = rawLead || DESIRE_ENERGY_COMPANY_ID;
 
-  if (!isSupportedPrimaryBidderId(leadCompanyId)) {
+  const dynamicAllowedSet = params.registeredPrimaryBidderIds
+    ? new Set(
+        Array.from(params.registeredPrimaryBidderIds)
+          .map((id) => String(id || '').trim())
+          .filter((id) => id.length > 0 && !SPV_ENTITY_IDS.has(id))
+      )
+    : null;
+
+  const isAllowedPrimary = dynamicAllowedSet
+    ? dynamicAllowedSet.has(leadCompanyId)
+    : isSupportedPrimaryBidderId(leadCompanyId);
+
+  if (!isAllowedPrimary) {
     return {
       valid: false,
       leadCompanyId,
       jvMode: 'desire_alone',
-      error: `Unsupported primary bidder "${leadCompanyId}". Supported primary bidders are: ${SUPPORTED_PRIMARY_BIDDER_IDS.join(', ')}.`,
+      error: `Unsupported primary bidder "${leadCompanyId}". Supported primary bidders are: ${
+        dynamicAllowedSet
+          ? Array.from(dynamicAllowedSet).join(', ')
+          : SUPPORTED_PRIMARY_BIDDER_IDS.join(', ')
+      }.`,
     };
   }
 
@@ -246,19 +356,37 @@ export async function resolveSelectablePartnersForPrimaryBidder(params: {
   supabaseClientOverride?: SupabaseClient | null;
   companiesOverride?: Array<Pick<PublicCompanyDbRow, 'id' | 'name' | 'type'>>;
   relationshipsOverride?: CompanyJvRelationshipDbRow[];
+  registeredPrimaryBidderIds?: Set<string> | string[];
 }): Promise<{
-  primaryCompanyId: SupportedPrimaryBidderId;
+  primaryCompanyId: SupportedPrimaryBidderId | string;
   source: 'supabase_relationships' | 'supabase_companies' | 'offline_registry';
   partners: ResolvedHistoricalJvPartner[];
 }> {
+  let derivedRegisteredIds =
+    params.registeredPrimaryBidderIds ??
+    (Array.isArray(params.companiesOverride)
+      ? params.companiesOverride.filter(isEligiblePrimaryBidderRow).map((c) => c.id)
+      : undefined);
+
+  const rawPrimary = String(params.primaryCompanyId || '').trim();
+  if (!derivedRegisteredIds && rawPrimary && !isSupportedPrimaryBidderId(rawPrimary)) {
+    const reg = await listRegisteredPrimaryBidders({
+      supabaseClientOverride: params.supabaseClientOverride,
+    });
+    if (reg.source === 'supabase_companies') {
+      derivedRegisteredIds = reg.bidders.map((b) => b.id);
+    }
+  }
+
   const validation = validatePrimaryBidderAndPartner({
     leadCompanyId: params.primaryCompanyId,
     jvMode: 'desire_alone',
+    registeredPrimaryBidderIds: derivedRegisteredIds,
   });
   if (!validation.valid) {
     throw new Error(validation.error || 'Invalid primary company ID.');
   }
-  const primaryId = validation.leadCompanyId as SupportedPrimaryBidderId;
+  const primaryId = validation.leadCompanyId;
 
   if (primaryId === GA_INFRA_COMPANY_ID) {
     let relRows: CompanyJvRelationshipDbRow[] | null = params.relationshipsOverride ?? null;
@@ -381,6 +509,91 @@ export async function resolveSelectablePartnersForPrimaryBidder(params: {
     };
   }
 
+  // GA-Infra-15.1: Dynamic future primary bidder (neither Desire Energy nor GA Infra)
+  // First check company-scoped `company_jv_relationships`, then fall back to non-isolated JV Partners.
+  if (primaryId !== DESIRE_ENERGY_COMPANY_ID) {
+    const scopedRels = (params.relationshipsOverride ?? []).filter(
+      (r) => String(r.primary_company_id || '').trim() === primaryId
+    );
+    const compNameMap = new Map<string, { name: string; type: string }>();
+    for (const c of params.companiesOverride ?? []) {
+      if (c?.id) compNameMap.set(c.id, { name: c.name, type: String(c.type || 'JV Partner') });
+    }
+    if (scopedRels.length > 0) {
+      const seen = new Set<string>();
+      const partners: ResolvedHistoricalJvPartner[] = [];
+      for (const rel of scopedRels) {
+        const pid = String(rel.partner_company_id || '').trim();
+        if (!pid || pid === primaryId || SPV_ENTITY_IDS.has(pid) || seen.has(pid)) continue;
+        seen.add(pid);
+        const meta = compNameMap.get(pid);
+        partners.push({
+          partnerId: pid,
+          partnerName: meta?.name || pid,
+          entityType: meta?.type || 'JV Partner',
+          relationshipId: rel.id,
+          jvEntityName: rel.jv_entity_name,
+          projectId: rel.project_id,
+          projectName: rel.project_name,
+          primarySharePct: rel.primary_share_pct != null ? Number(rel.primary_share_pct) : null,
+          partnerSharePct: rel.partner_share_pct != null ? Number(rel.partner_share_pct) : null,
+          shareholdingEstablished: Boolean(rel.shareholding_established),
+          executionAttribution: rel.execution_attribution,
+          relationshipType: String(rel.relationship_type || 'JV_CONSORTIUM'),
+          projectConcessionaireId: rel.project_concessionaire_id || null,
+          sourceFile: rel.source_file,
+          sourcePage: rel.source_page,
+          verificationStatus: String(rel.verification_status || 'VERIFIED'),
+          reviewNotes: rel.review_notes || null,
+          standaloneCredentialsStatus: 'PLATFORM_REGISTERED',
+        });
+      }
+      return {
+        primaryCompanyId: primaryId,
+        source: 'supabase_relationships',
+        partners,
+      };
+    }
+
+    const dynamicPartners: ResolvedHistoricalJvPartner[] = (params.companiesOverride ?? [])
+      .filter((c) => {
+        const cid = String(c?.id || '').trim();
+        const ctype = String(c?.type || '').toLowerCase();
+        if (!cid || cid === primaryId || cid === DESIRE_ENERGY_COMPANY_ID) return false;
+        if (GA_INFRA_ISOLATED_IDS.has(cid)) return false;
+        if (ctype === 'competitor' || ctype === 'desire energy' || ctype === 'primary bidder' || ctype.includes('spv')) {
+          return false;
+        }
+        return true;
+      })
+      .map((c) => ({
+        partnerId: c.id,
+        partnerName: c.name,
+        entityType: String(c.type || 'JV Partner'),
+        relationshipId: `PLATFORM:${primaryId}:${c.id}`,
+        jvEntityName: '',
+        projectId: '',
+        projectName: '',
+        primarySharePct: null,
+        partnerSharePct: null,
+        shareholdingEstablished: false,
+        executionAttribution: 'Platform-registered JV partner',
+        relationshipType: 'PLATFORM_REGISTERED',
+        projectConcessionaireId: null,
+        sourceFile: 'public.companies',
+        sourcePage: c.id,
+        verificationStatus: 'VERIFIED',
+        reviewNotes: null,
+        standaloneCredentialsStatus: 'PLATFORM_REGISTERED',
+      }));
+
+    return {
+      primaryCompanyId: primaryId,
+      source: 'supabase_companies',
+      partners: dynamicPartners,
+    };
+  }
+
   // Desire Energy (`comp-desire-01`): preserve existing platform JV partner list
   let comps: Array<Pick<PublicCompanyDbRow, 'id' | 'name' | 'type'>> = params.companiesOverride ?? [];
   if (!params.companiesOverride) {
@@ -447,23 +660,44 @@ export async function resolvePrimaryBidderKnowledgeAdapter(params: {
   leadCompanyId?: string | null;
   jvPartnerId?: string | null;
   supabaseClientOverride?: SupabaseClient | null;
+  registeredPrimaryBidderIds?: Set<string> | string[];
+  companiesOverride?: PublicCompanyDbRow[];
 }): Promise<{
-  leadCompanyId: SupportedPrimaryBidderId;
+  leadCompanyId: SupportedPrimaryBidderId | string;
   jvPartnerId?: string;
   adapter: CompanyKnowledgeSourceAdapter;
 }> {
+  let derivedRegisteredIds =
+    params.registeredPrimaryBidderIds ??
+    (Array.isArray(params.companiesOverride)
+      ? params.companiesOverride.filter(isEligiblePrimaryBidderRow).map((c) => c.id)
+      : undefined);
+
+  const rawLead = String(params.leadCompanyId || '').trim();
+  if (!derivedRegisteredIds && rawLead && !isSupportedPrimaryBidderId(rawLead)) {
+    const reg = await listRegisteredPrimaryBidders({
+      supabaseClientOverride: params.supabaseClientOverride,
+    });
+    if (reg.source === 'supabase_companies') {
+      derivedRegisteredIds = reg.bidders.map((b) => b.id);
+    }
+  }
+
   const validation = validatePrimaryBidderAndPartner({
     leadCompanyId: params.leadCompanyId,
     jvMode: params.jvPartnerId ? 'with_jv' : 'desire_alone',
     jvPartnerId: params.jvPartnerId,
+    registeredPrimaryBidderIds: derivedRegisteredIds,
   });
   if (!validation.valid) {
     throw new Error(validation.error || 'Invalid primary bidder or JV partner configuration.');
   }
 
-  const leadCompanyId = validation.leadCompanyId as SupportedPrimaryBidderId;
+  const leadCompanyId = validation.leadCompanyId;
   const jvPartnerId = validation.jvPartnerId;
 
+  // Desire Energy standalone: preserve authoritative `defaultCompanyKnowledgeAdapter`
+  // until live Supabase `comp-desire-01` row parity is explicitly verified (GA-Infra-15.1 §2B).
   if (leadCompanyId === DESIRE_ENERGY_COMPANY_ID && !jvPartnerId) {
     return {
       leadCompanyId,
@@ -471,7 +705,19 @@ export async function resolvePrimaryBidderKnowledgeAdapter(params: {
     };
   }
 
+  // Strict company-ID scoping: load ONLY the selected primary bidder (+ selected JV partner if permitted)
   const idsToLoad = jvPartnerId ? [leadCompanyId, jvPartnerId] : [leadCompanyId];
+  const allowedIdSet = new Set(idsToLoad);
+
+  if (Array.isArray(params.companiesOverride)) {
+    const scopedRows = params.companiesOverride.filter((r) => r && allowedIdSet.has(String(r.id || '').trim()));
+    return {
+      leadCompanyId,
+      jvPartnerId,
+      adapter: new ReadOnlyPublicCompaniesAdapter(scopedRows, defaultCompanyKnowledgeAdapter),
+    };
+  }
+
   const adapter = await loadReadOnlyPublicCompaniesAdapter(idsToLoad, {
     supabaseClientOverride: params.supabaseClientOverride,
   });

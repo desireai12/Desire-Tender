@@ -15,6 +15,12 @@
  */
 
 import { DESIRE_ENERGY_MASTER, type CompanyMasterProfile } from './companyMaster';
+import type { GenericCompanyEvidenceRef } from './genericTenderEvaluator';
+import type {
+  CannotCheckReasonCode,
+  DeterministicShortfallResult,
+  RetrievalCompletenessLedger,
+} from './companyEvidenceRetriever';
 
 export type ExcelCriterionStatus = 'PASS' | 'FAIL' | 'CANNOT CHECK' | 'INFO';
 
@@ -38,6 +44,106 @@ export interface ExcelKeyValueRow {
   highlightStatus?: ExcelCriterionStatus | 'ELIGIBLE' | 'NOT ELIGIBLE' | 'CANNOT DETERMINE' | 'INCOMPLETE';
 }
 
+export type DocumentRetrievalStatusKind =
+  | 'NO_INVENTORY'
+  | 'LISTED_NOT_INDEXED_OR_INSPECTED'
+  | 'UNINDEXED_NOT_SEARCHED'
+  | 'ALL_INSPECTED'
+  | 'EXTRACTION_FAILED'
+  | 'PARTIAL_INSPECTION'
+  | 'RETRIEVAL_INCOMPLETE';
+
+export interface DocumentRetrievalStatusSummary {
+  kind: DocumentRetrievalStatusKind;
+  isWarning: boolean;
+  message: string;
+}
+
+/**
+ * Shared deterministic classifier for company document-content retrieval status.
+ * Used identically by both the UI Evidence & Audit Drawer and Excel Notes & Caveats.
+ * Never infers missing inventory or conflates extraction failures / partial inspection
+ * with zero indexed/searched documents.
+ */
+export function classifyDocumentRetrievalStatus(
+  ledger: RetrievalCompletenessLedger
+): DocumentRetrievalStatusSummary {
+  const inventoried = Number(ledger.relevantDocumentsInventoried || 0);
+  const inspected = Number(ledger.documentsActuallyInspected || 0);
+  const notIndexed = Number(ledger.documentsNotIndexed || 0);
+  const extFailures = Number(ledger.extractionFailures || 0);
+
+  // State 1 — No document inventory
+  if (inventoried === 0 && inspected === 0 && notIndexed === 0 && extFailures === 0) {
+    return {
+      kind: 'NO_INVENTORY',
+      isWarning: true,
+      message:
+        'No company documents are listed in the available document inventory. Document-content coverage cannot be confirmed.',
+    };
+  }
+
+  // State 5 — Extraction failure (must never be misdescribed as simply "not indexed")
+  if (extFailures > 0) {
+    const detailParts = [`${inspected} document(s) inspected`];
+    if (notIndexed > 0) {
+      detailParts.push(`${notIndexed} document(s) not indexed`);
+    }
+    return {
+      kind: 'EXTRACTION_FAILED',
+      isWarning: true,
+      message: `Document extraction failed for ${extFailures} document(s). Their content could not be fully verified. (${detailParts.join(', ')}).`,
+    };
+  }
+
+  // State 4 — All documents actually inspected
+  if (
+    ledger.documentRetrievalComplete &&
+    inventoried > 0 &&
+    inspected === inventoried &&
+    notIndexed === 0 &&
+    extFailures === 0
+  ) {
+    return {
+      kind: 'ALL_INSPECTED',
+      isWarning: false,
+      message: `${inspected} document(s) inspected.`,
+    };
+  }
+
+  // State 6 — Partial inspection (some inspected, others unindexed)
+  if (inspected > 0 && notIndexed > 0) {
+    return {
+      kind: 'PARTIAL_INSPECTION',
+      isWarning: true,
+      message: `Document retrieval is incomplete: ${inspected} document(s) inspected and ${notIndexed} document(s) not indexed.`,
+    };
+  }
+
+  // State 2 & State 3 — Zero documents inspected, unindexed documents present
+  if (inspected === 0 && notIndexed > 0) {
+    if (inventoried > 0 && notIndexed < inventoried) {
+      return {
+        kind: 'UNINDEXED_NOT_SEARCHED',
+        isWarning: true,
+        message: 'Some company documents have not been indexed and their content was not searched.',
+      };
+    }
+    return {
+      kind: 'LISTED_NOT_INDEXED_OR_INSPECTED',
+      isWarning: true,
+      message: 'Company documents are listed, but their content has not been indexed or inspected.',
+    };
+  }
+
+  // Fallback — incomplete retrieval where ledger counts do not indicate unindexed or failed docs
+  return {
+    kind: 'RETRIEVAL_INCOMPLETE',
+    isWarning: true,
+    message: `Document retrieval is incomplete: ${inspected} of ${inventoried} document(s) inspected.`,
+  };
+}
+
 export interface ExcelCriterionRow {
   id: string;
   criterion: string;
@@ -56,6 +162,11 @@ export interface ExcelCriterionRow {
   requirementType: 'Financial' | 'Technical' | 'Others';
   sourcePage: number | null;
   evidenceRefCount: number;
+  /** Phase GA-Infra-15.2 / 15.3 evidence transparency fields (strictly additive & optional) */
+  cannotCheckReasonCode?: CannotCheckReasonCode | null;
+  shortfall?: DeterministicShortfallResult | null;
+  retrievalLedger?: RetrievalCompletenessLedger | null;
+  companyEvidenceRefs?: GenericCompanyEvidenceRef[];
 }
 
 export interface ExcelCriteriaSection {
@@ -507,40 +618,80 @@ function buildRowFromCriterion(item: any, fallbackIndex: number): ExcelCriterion
   let margin: number | null = null;
   let hasNumericMarginFormula = false;
 
-  if (parsedReq.numeric !== null) {
-    requiredValue = parsedReq.numeric;
-  } else if (isMeaningful(item?.required_value)) {
-    requiredValue = cleanStr(item.required_value);
-  }
+  const cannotCheckReasonCode: CannotCheckReasonCode | null =
+    item?.cannot_check_reason_code ?? item?.cannotCheckReasonCode ?? null;
+  const shortfall: DeterministicShortfallResult | null = item?.shortfall ?? null;
+  const retrievalLedger: RetrievalCompletenessLedger | null =
+    item?.retrieval_ledger ?? item?.retrievalLedger ?? null;
 
-  if (parsedComp.numeric !== null) {
-    companyHasValue = parsedComp.numeric;
-  } else if (isMeaningful(rawCompCandidate)) {
-    companyHasValue = cleanStr(rawCompCandidate);
-  }
+  if (shortfall && shortfall.isCalculable === true) {
+    // GA-Infra-15.3: Phase 15.2 evaluator is the sole authority for verified numerical shortfalls.
+    // Use its exact verified values directly without re-parsing or double-converting units.
+    requiredValue = shortfall.requiredValue;
+    companyHasValue = shortfall.verifiedValue;
+    unit = shortfall.unit || unit;
+    if (typeof shortfall.excessAmount === 'number' && shortfall.excessAmount > 0) {
+      margin = round2(shortfall.excessAmount);
+    } else if (typeof shortfall.shortfallAmount === 'number' && shortfall.shortfallAmount > 0) {
+      margin = round2(-shortfall.shortfallAmount);
+    } else {
+      margin = 0;
+    }
+    hasNumericMarginFormula =
+      typeof requiredValue === 'number' &&
+      Number.isFinite(requiredValue) &&
+      typeof companyHasValue === 'number' &&
+      Number.isFinite(companyHasValue);
+  } else if (shortfall && shortfall.isCalculable === false) {
+    // Strictly suppress numeric margin & Excel formula when shortfall is non-calculable
+    if (parsedReq.numeric !== null) {
+      requiredValue = parsedReq.numeric;
+    } else if (typeof shortfall.requiredValue === 'number' && Number.isFinite(shortfall.requiredValue)) {
+      requiredValue = shortfall.requiredValue;
+    } else if (isMeaningful(item?.required_value)) {
+      requiredValue = cleanStr(item.required_value);
+    }
+    if (isMeaningful(rawCompCandidate)) {
+      companyHasValue = cleanStr(rawCompCandidate);
+    }
+    margin = null;
+    hasNumericMarginFormula = false;
+  } else {
+    if (parsedReq.numeric !== null) {
+      requiredValue = parsedReq.numeric;
+    } else if (isMeaningful(item?.required_value)) {
+      requiredValue = cleanStr(item.required_value);
+    }
 
-  // Compute numeric margin ONLY when both values are finite numbers in compatible units
-  if (parsedReq.numeric !== null && parsedComp.numeric !== null) {
-    if (
-      parsedReq.canonicalUnitGroup &&
-      parsedComp.canonicalUnitGroup &&
-      parsedReq.canonicalUnitGroup === parsedComp.canonicalUnitGroup
-    ) {
-      if (parsedReq.unit === parsedComp.unit) {
+    if (parsedComp.numeric !== null) {
+      companyHasValue = parsedComp.numeric;
+    } else if (isMeaningful(rawCompCandidate)) {
+      companyHasValue = cleanStr(rawCompCandidate);
+    }
+
+    // Compute numeric margin ONLY when both values are finite numbers in compatible units
+    if (parsedReq.numeric !== null && parsedComp.numeric !== null) {
+      if (
+        parsedReq.canonicalUnitGroup &&
+        parsedComp.canonicalUnitGroup &&
+        parsedReq.canonicalUnitGroup === parsedComp.canonicalUnitGroup
+      ) {
+        if (parsedReq.unit === parsedComp.unit) {
+          margin = round2(parsedComp.numeric - parsedReq.numeric);
+          hasNumericMarginFormula = true;
+          unit = parsedReq.unit;
+        } else if (parsedReq.canonicalUnitGroup === 'INR_CR' && parsedReq.canonicalNumeric !== null && parsedComp.canonicalNumeric !== null) {
+          // Normalize both to Rs Cr so Excel formula =F{r}-E{r} is exact
+          requiredValue = parsedReq.canonicalNumeric;
+          companyHasValue = parsedComp.canonicalNumeric;
+          unit = 'Rs Cr';
+          margin = round2(parsedComp.canonicalNumeric - parsedReq.canonicalNumeric);
+          hasNumericMarginFormula = true;
+        }
+      } else if (!parsedReq.unit && !parsedComp.unit) {
         margin = round2(parsedComp.numeric - parsedReq.numeric);
         hasNumericMarginFormula = true;
-        unit = parsedReq.unit;
-      } else if (parsedReq.canonicalUnitGroup === 'INR_CR' && parsedReq.canonicalNumeric !== null && parsedComp.canonicalNumeric !== null) {
-        // Normalize both to Rs Cr so Excel formula =F{r}-E{r} is exact
-        requiredValue = parsedReq.canonicalNumeric;
-        companyHasValue = parsedComp.canonicalNumeric;
-        unit = 'Rs Cr';
-        margin = round2(parsedComp.canonicalNumeric - parsedReq.canonicalNumeric);
-        hasNumericMarginFormula = true;
       }
-    } else if (!parsedReq.unit && !parsedComp.unit) {
-      margin = round2(parsedComp.numeric - parsedReq.numeric);
-      hasNumericMarginFormula = true;
     }
   }
 
@@ -564,25 +715,47 @@ function buildRowFromCriterion(item: any, fallbackIndex: number): ExcelCriterion
         ? 'Informational / contract requirement captured from tender.'
         : 'Evaluated against verified company master records.';
 
-  // Notes & caveats: combine gap_notes, missing_evidence, rule_constraint_applied, evidence citations
+  // Notes & caveats: include typed CANNOT_CHECK reason code, shortfall status, retrieval coverage, and evidence citations
   const noteParts: string[] = [];
-  if (isMeaningful(item?.gap_notes)) {
+  if (status === 'CANNOT CHECK' && cannotCheckReasonCode) {
+    const gapText = isMeaningful(item?.gap_notes) ? cleanStr(item.gap_notes) : '';
+    if (gapText && !gapText.includes(`[${cannotCheckReasonCode}]`)) {
+      noteParts.push(`[${cannotCheckReasonCode}] ${gapText}`);
+    } else if (gapText) {
+      noteParts.push(gapText);
+    } else {
+      noteParts.push(`[${cannotCheckReasonCode}]`);
+    }
+  } else if (isMeaningful(item?.gap_notes)) {
     noteParts.push(cleanStr(item.gap_notes));
   }
+  if (shortfall && shortfall.isCalculable === false && shortfall.nonCalculableReason) {
+    noteParts.push(`Shortfall: Not calculable (${shortfall.nonCalculableReason})`);
+  }
   if (isMeaningful(item?.missing_evidence)) {
-    noteParts.push(`Missing evidence: ${cleanStr(item.missing_evidence)}`);
+    const miss = cleanStr(item.missing_evidence);
+    if (!noteParts.some((p) => p.includes(miss))) {
+      noteParts.push(`Missing evidence: ${miss}`);
+    }
   }
   if (isMeaningful(item?.rule_constraint_applied)) {
     noteParts.push(`Rule: ${cleanStr(item.rule_constraint_applied)}`);
   }
-  const refs = Array.isArray(item?.company_evidence_refs) ? item.company_evidence_refs : [];
+  if (retrievalLedger) {
+    const docSummary = classifyDocumentRetrievalStatus(retrievalLedger);
+    noteParts.push(
+      `Retrieval: ${retrievalLedger.verifiedRecordsFound} verified / ${retrievalLedger.relevantRecordsFound} structured record(s)${
+        retrievalLedger.conflictingRecordsFound > 0 ? `, ${retrievalLedger.conflictingRecordsFound} conflict(s)` : ''
+      }; ${docSummary.message}`
+    );
+  }
+  const refs: GenericCompanyEvidenceRef[] = Array.isArray(item?.company_evidence_refs) ? item.company_evidence_refs : [];
   if (refs.length > 0) {
     const refLabels = refs
-      .slice(0, 3)
       .map((r: any) => `${cleanStr(r?.label || r?.recordId)} (${cleanStr(r?.sourceDocument)}${r?.sourcePageOrRef ? `, ${r.sourcePageOrRef}` : ''})`)
       .filter(Boolean);
     if (refLabels.length > 0) {
-      noteParts.push(`Evidence: ${refLabels.join('; ')}${refs.length > 3 ? ` (+${refs.length - 3} more)` : ''}`);
+      noteParts.push(`Evidence: ${refLabels.join('; ')}`);
     }
   }
   const notesAndCaveats = noteParts.join(' | ');
@@ -603,6 +776,10 @@ function buildRowFromCriterion(item: any, fallbackIndex: number): ExcelCriterion
     requirementType: reqType,
     sourcePage: typeof item?.source_page === 'number' ? item.source_page : null,
     evidenceRefCount: refs.length,
+    cannotCheckReasonCode,
+    shortfall,
+    retrievalLedger,
+    companyEvidenceRefs: refs,
   };
 }
 

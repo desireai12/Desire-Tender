@@ -16,6 +16,11 @@
  */
 
 import type { GenericCompanyEvidenceRef } from './genericTenderEvaluator';
+import type {
+  CannotCheckReasonCode,
+  DeterministicShortfallResult,
+  RetrievalCompletenessLedger,
+} from './companyEvidenceRetriever';
 
 export type UiDisplayStatus = 'PASS' | 'FAIL' | 'CANNOT CHECK' | 'INFO';
 export type EvaluationJvMode = 'desire_alone' | 'with_jv';
@@ -430,6 +435,9 @@ export interface VisionNormalizedCriterion {
   page_ref: string;
   source_page: number | null;
   company_evidence_refs: GenericCompanyEvidenceRef[];
+  cannot_check_reason_code?: CannotCheckReasonCode | null;
+  shortfall?: DeterministicShortfallResult | null;
+  retrieval_ledger?: RetrievalCompletenessLedger | null;
   audited_category?: string;
   parameter_key?: string;
   materiality?: string;
@@ -822,6 +830,9 @@ export function deriveVisionPerspectiveData(
       ),
       source_page: sourcePage,
       company_evidence_refs: evidenceRefs,
+      cannot_check_reason_code: c?.cannot_check_reason_code ?? c?.cannotCheckReasonCode ?? null,
+      shortfall: c?.shortfall ?? null,
+      retrieval_ledger: c?.retrieval_ledger ?? c?.retrievalLedger ?? null,
     });
   });
 
@@ -1410,6 +1421,9 @@ export interface UnifiedCriterionReviewItem {
   measurement_conditions: string;
   company_evidence_summary: string;
   company_evidence_refs: GenericCompanyEvidenceRef[];
+  cannot_check_reason_code?: CannotCheckReasonCode | null;
+  shortfall?: DeterministicShortfallResult | null;
+  retrieval_ledger?: RetrievalCompletenessLedger | null;
   evidence_sources: string[];
   verification_status: string;
   review_status: CriterionReviewerWorkflowStatus;
@@ -2113,6 +2127,9 @@ export function buildCheckEligibilityFourTabModel(
       ),
       company_evidence_summary: companyEvSummary,
       company_evidence_refs: refs,
+      cannot_check_reason_code: raw?.cannot_check_reason_code ?? raw?.cannotCheckReasonCode ?? null,
+      shortfall: raw?.shortfall ?? null,
+      retrieval_ledger: raw?.retrieval_ledger ?? raw?.retrievalLedger ?? null,
       evidence_sources: evidenceSources,
       verification_status: fmtSafeVal(raw?.verification_status, 'NEEDS_REVIEW'),
       review_status:
