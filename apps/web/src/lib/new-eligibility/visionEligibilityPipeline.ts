@@ -297,11 +297,12 @@ export async function runVisionEligibilityPipeline(
 
   const extractionIsComplete = isExtractionCoverageComplete(extractionResult?.coverage, triage.totalPages);
 
-  // Phase D4.4.11: True runtime short-circuit when extraction coverage is incomplete.
-  // Preserve all extracted pages, tables, clauses, anchors, dispositions & checkpoint state,
-  // keep Stages 5-9 PENDING, and DO NOT invoke any downstream conflict/verification/evidence/
-  // reference-hint/evaluator/AI-audit/report-generation functions.
-  if (!extractionIsComplete) {
+  // Phase D4.4.11 + Fault-Tolerant Partial Assessment:
+  // Defer Stages 5-9 ONLY when extraction still has pending/retryable/interrupted pages.
+  // When all readable pages are extracted and only terminally FAILED_UNREADABLE pages remain
+  // (`canProceedWithPartialAssessment === true`), continue Stages 5-9 with explicit partial metadata.
+  const canProceedWithPartial = Boolean(extractionResult?.coverage?.canProceedWithPartialAssessment);
+  if (!extractionIsComplete && !canProceedWithPartial) {
     const cov = extractionResult?.coverage;
     const unprocessedPages = Array.isArray(cov?.unprocessedPages) ? cov.unprocessedPages : [];
     const failedOrUnreadablePages = Array.isArray(cov?.failedOrUnreadablePages)
@@ -500,13 +501,61 @@ export async function runVisionEligibilityPipeline(
   const runVerifyEvaluationReportWithAi =
     options.pipelineDeps?.verifyEvaluationReportWithAi ?? verifyEvaluationReportWithAi;
 
+  const partialFailedPages = Array.isArray(extractionResult?.coverage?.failedOrUnreadablePages)
+    ? extractionResult.coverage.failedOrUnreadablePages
+    : [];
+  const partialSucceededPages =
+    extractionResult?.coverage?.pagesExtractedSuccessfully ??
+    extractionResult?.coverage?.terminalPagesCount ??
+    triage.totalPages;
+  const partialCompletionPct =
+    extractionResult?.coverage?.extractionCompletionPercent ??
+    (triage.totalPages > 0 ? Math.round((partialSucceededPages / triage.totalPages) * 10000) / 100 : 100);
+
   tracker.completeStage(
     'GEMINI_VISION_READING',
-    `Document reading complete (${triage.totalPages}/${triage.totalPages} pages processed)`
+    canProceedWithPartial
+      ? `Completed with errors (${partialSucceededPages}/${triage.totalPages} pages extracted, ${partialCompletionPct}%; ${partialFailedPages.length} permanently unreadable: [${partialFailedPages.join(', ')}])`
+      : `Document reading complete (${triage.totalPages}/${triage.totalPages} pages processed)`
   );
 
-  // Stage 5: Table reconstruction status
+  // Stage 5: Table reconstruction status — flag any table spanning an unreadable page
   tracker.startStage('TABLE_RECONSTRUCTION', 'Validating reconstructed multi-page tables & arithmetic checks');
+  if (partialFailedPages.length > 0) {
+    const failedSet = new Set(partialFailedPages);
+    for (const tbl of extractionResult.reconstructedTables || []) {
+      const spannedFailed: number[] = [];
+      for (let p = tbl.startPage; p <= tbl.endPage; p++) {
+        if (failedSet.has(p)) spannedFailed.push(p);
+      }
+      if (spannedFailed.length > 0) {
+        const msg = `Table "${tbl.tableIdentifier}" spans permanently unreadable page(s) [${spannedFailed.join(', ')}]; continuation may be incomplete and requires manual verification.`;
+        if (!tbl.qualityReport) {
+          tbl.qualityReport = {
+            reliabilityStatus: 'NEEDS_REVIEW',
+            expectedColumnCount: tbl.expectedColumnCount || 0,
+            totalRows: tbl.rows?.length || 0,
+            dataRowsCount: (tbl.rows || []).filter(r => !r.isHeaderRow).length,
+            expandedGridRows: tbl.rows?.length || 0,
+            inconsistentColumnRows: [],
+            missingOrShiftedCells: [],
+            unreadableCells: [],
+            emptyTableOrMissingRows: false,
+            requiresHumanReview: true,
+            issues: [msg],
+          };
+        } else {
+          tbl.qualityReport.requiresHumanReview = true;
+          if (tbl.qualityReport.reliabilityStatus === 'RELIABLE') {
+            tbl.qualityReport.reliabilityStatus = 'NEEDS_REVIEW';
+          }
+          if (!tbl.qualityReport.issues.includes(msg)) {
+            tbl.qualityReport.issues.push(msg);
+          }
+        }
+      }
+    }
+  }
   tracker.completeStage(
     'TABLE_RECONSTRUCTION',
     `Reconstructed ${extractionResult.reconstructedTables.length} table(s) without row truncation`
@@ -1731,22 +1780,246 @@ export function formatPipelineResponseForLegacyContract(
     },
     clauses_breakdown: clausesBreakdown,
     audit_warnings: rep.auditWarnings,
+    extraction_completeness: (() => {
+      const cov = pipelineResult.extractionResult?.coverage;
+      const st = pipelineResult.extractionResult?.checkpointState;
+      const totalPages = cov?.totalPages ?? pipelineResult.triage.totalPages;
+      const succeededPages = cov?.pagesExtractedSuccessfully ?? cov?.terminalPagesCount ?? totalPages;
+      const failedPages = cov?.failedOrUnreadablePages ?? [];
+      const pendingPages = (cov?.pagesPending ?? 0) + (cov?.pagesRetryPending ?? 0);
+      const completionPct =
+        cov?.extractionCompletionPercent ??
+        (totalPages > 0 ? Math.round((succeededPages / totalPages) * 10000) / 100 : 100);
+      const isPartial = Boolean(cov?.canProceedWithPartialAssessment);
+      const failedPageDetails = failedPages.map((pg) => {
+        const ps = st?.pageStates?.[pg];
+        return (
+          ps ?? {
+            pageNumber: pg,
+            status: st?.pageDispositions?.[pg] === 'FAILED_UNREADABLE' ? 'FAILED_UNREADABLE' : 'RETRY_PENDING',
+            attempts: 1,
+            maxAttempts: 3,
+            errorCategory: 'UNREADABLE_CONTENT',
+            failureReason: 'Page could not be extracted.',
+            lastAttemptAt: st?.updatedAt ?? null,
+          }
+        );
+      });
+      const failedSet = new Set(failedPages);
+      const affectedTables = (pipelineResult.extractionResult?.reconstructedTables || [])
+        .filter((t) => {
+          for (let p = t.startPage; p <= t.endPage; p++) {
+            if (failedSet.has(p)) return true;
+          }
+          return false;
+        })
+        .map((t) => ({
+          tableIdentifier: t.tableIdentifier,
+          startPage: t.startPage,
+          endPage: t.endPage,
+        }));
+      const impactSummary = isPartial
+        ? `Partial extraction (${succeededPages}/${totalPages} pages, ${completionPct}%). ` +
+          `${failedPages.length} page(s) permanently unreadable [${failedPages.join(', ')}]. ` +
+          (rep.summary.failCount > 0
+            ? 'Verified disqualifying failure(s) were established from readable pages.'
+            : 'Unreadable pages could contain criteria affecting eligibility; manual verification is required.')
+        : `Complete extraction (${succeededPages}/${totalPages} pages, ${completionPct}%).`;
+      return {
+        total_pages: totalPages,
+        successfully_processed_pages: succeededPages,
+        permanently_failed_pages: failedPages.length,
+        pending_pages: pendingPages,
+        extraction_completion_percent: completionPct,
+        extraction_status:
+          cov?.extractionStatus ?? (isPartial ? 'COMPLETED_WITH_ERRORS' : 'COMPLETE'),
+        failed_page_numbers: failedPages,
+        failed_page_details: failedPageDetails,
+        affected_tables: affectedTables,
+        impact_summary: impactSummary,
+        is_partial_extraction: isPartial,
+      };
+    })(),
     processing_progress: pipelineResult.processingProgress,
     ai_verification_notice: pipelineResult.aiVerificationGateNotice,
     ai_verifications: pipelineResult.aiVerifications,
   };
+
+  // Fault-Tolerant Partial Assessment Verdict Materiality Rule (GA-Infra-15.7):
+  // - Case A (Conclusive FAIL): Verified criterion FAIL exists AND all unreadable pages are
+  //   demonstrably non-material (e.g. confirmed low-relevance / boilerplate / drawing pages
+  //   not touching qualification tables, corrigenda, or human-review sections) -> preserve NOT ELIGIBLE.
+  // - Case B & C (Provisional FAIL / Unknown Relevance): Verified criterion FAIL exists AND one or
+  //   more unreadable pages could contain an amendment, exemption, alternative route, or have unknown
+  //   relevance -> retain every individual criterion FAIL, but set overall verdict to
+  //   PROVISIONAL / REQUIRES MANUAL VERIFICATION.
+  // - Case D (No verified FAIL + partial extraction): PROVISIONAL / REQUIRES MANUAL VERIFICATION.
+  // - Case E (Insufficient evidence): CANNOT_CHECK preserved (never converted to FAIL).
+  const isPartialExtraction = Boolean(
+    pipelineResult.extractionResult?.coverage?.canProceedWithPartialAssessment
+  );
+  const partialFailedPagesList: number[] = Array.isArray(
+    pipelineResult.extractionResult?.coverage?.failedOrUnreadablePages
+  )
+    ? pipelineResult.extractionResult!.coverage.failedOrUnreadablePages
+    : [];
+  const verdictMateriality = assessPartialExtractionVerdictMateriality({
+    isPartialExtraction,
+    failedPages: partialFailedPagesList,
+    failCount: rep.summary.failCount,
+    checkpointState: pipelineResult.extractionResult?.checkpointState,
+    triage: pipelineResult.triage,
+    affectedTablePages: new Set(
+      ((evaluationReport as any).extraction_completeness?.affected_tables || []).flatMap((t: any) => {
+        const ps: number[] = [];
+        for (let p = Number(t.startPage || 0); p <= Number(t.endPage || 0); p++) {
+          if (p > 0) ps.push(p);
+        }
+        return ps;
+      })
+    ),
+  });
+
+  if ((evaluationReport as any).extraction_completeness) {
+    (evaluationReport as any).extraction_completeness.verdict_materiality = verdictMateriality;
+    if (isPartialExtraction) {
+      (evaluationReport as any).extraction_completeness.impact_summary = verdictMateriality.explanation;
+    }
+  }
+
+  const effectiveLegacyVerdict = verdictMateriality.isProvisionalOverall
+    ? 'PROVISIONAL / REQUIRES MANUAL VERIFICATION'
+    : legacyVerdict;
+  if (verdictMateriality.isProvisionalOverall) {
+    (evaluationReport as any).verdict = effectiveLegacyVerdict;
+    (evaluationReport as any).overall_verdict = 'PROVISIONAL_MANUAL_VERIFICATION';
+  }
 
   return {
     status: 'success',
     pipeline: 'vision_c4_generic',
     filename: meta.filename,
     tender_id: meta.tenderId,
-    verdict: legacyVerdict,
+    verdict: effectiveLegacyVerdict,
     top_card: topCard,
     sections: rep.sections,
     rendered_text: renderedText,
     evaluation_report: evaluationReport,
     report: evaluationReport,
+  };
+}
+
+export interface PartialVerdictMaterialityAssessment {
+  isProvisionalOverall: boolean;
+  classification: 'COMPLETE' | 'CONCLUSIVE_FAIL' | 'PROVISIONAL_FAIL' | 'PROVISIONAL_NO_FAIL';
+  potentiallyMaterialFailedPages: number[];
+  confirmedNonMaterialFailedPages: number[];
+  unknownRelevanceFailedPages: number[];
+  explanation: string;
+}
+
+/**
+ * Deterministically determines whether unreadable pages in a partial extraction could
+ * materially affect the overall eligibility verdict (e.g. via a corrigendum, addendum,
+ * exemption, or alternative qualification condition).
+ * Never assumes unknown-relevance unreadable pages are irrelevant.
+ */
+export function assessPartialExtractionVerdictMateriality(params: {
+  isPartialExtraction: boolean;
+  failedPages: number[];
+  failCount: number;
+  checkpointState?: ExtractionCheckpointState;
+  triage?: PdfTriageReport;
+  affectedTablePages?: Set<number>;
+}): PartialVerdictMaterialityAssessment {
+  if (!params.isPartialExtraction || params.failedPages.length === 0) {
+    return {
+      isProvisionalOverall: false,
+      classification: 'COMPLETE',
+      potentiallyMaterialFailedPages: [],
+      confirmedNonMaterialFailedPages: [],
+      unknownRelevanceFailedPages: [],
+      explanation: 'All tender pages were extracted completely.',
+    };
+  }
+
+  const lowRelSet = new Set<number>(params.checkpointState?.locallyAccountedLowRelevancePages || []);
+  const humanRevSet = new Set<number>(params.checkpointState?.humanReviewRequiredPages || []);
+  const criticalOrCorrigendumPages = new Set<number>();
+  for (const b of params.checkpointState?.batches || []) {
+    if (b.priority === 'CRITICAL') {
+      for (const p of b.pageNumbers) criticalOrCorrigendumPages.add(p);
+    }
+    for (const cp of b.linkedCorrigendaPages || []) criticalOrCorrigendumPages.add(cp);
+  }
+  const triageByPage = new Map((params.triage?.pages || []).map(p => [p.pageNumber, p]));
+  const affectedSet = params.affectedTablePages ?? new Set<number>();
+
+  const potentiallyMaterialFailedPages: number[] = [];
+  const confirmedNonMaterialFailedPages: number[] = [];
+  const unknownRelevanceFailedPages: number[] = [];
+
+  for (const pg of params.failedPages) {
+    const tInfo = triageByPage.get(pg);
+    const explicitlyMaterial =
+      affectedSet.has(pg) ||
+      humanRevSet.has(pg) ||
+      criticalOrCorrigendumPages.has(pg) ||
+      tInfo?.triageDisposition === 'CRITICAL_VISION_REQUIRED' ||
+      Boolean(tInfo?.hasQualificationSignals) ||
+      Boolean(tInfo?.hasCorrigendumSignals) ||
+      Boolean(tInfo?.hasJvSignals) ||
+      Boolean(tInfo?.hasTableSignals);
+
+    const explicitlyNonMaterial = !explicitlyMaterial && lowRelSet.has(pg);
+
+    if (explicitlyNonMaterial) {
+      confirmedNonMaterialFailedPages.push(pg);
+    } else if (explicitlyMaterial) {
+      potentiallyMaterialFailedPages.push(pg);
+    } else {
+      // Unknown relevance -> never assume irrelevant
+      unknownRelevanceFailedPages.push(pg);
+      potentiallyMaterialFailedPages.push(pg);
+    }
+  }
+
+  if (params.failCount > 0) {
+    if (potentiallyMaterialFailedPages.length === 0) {
+      return {
+        isProvisionalOverall: false,
+        classification: 'CONCLUSIVE_FAIL',
+        potentiallyMaterialFailedPages: [],
+        confirmedNonMaterialFailedPages,
+        unknownRelevanceFailedPages: [],
+        explanation:
+          `Conclusive FAIL: ${params.failCount} verified criterion failure(s) established on readable pages, ` +
+          `and all ${confirmedNonMaterialFailedPages.length} unreadable page(s) [${confirmedNonMaterialFailedPages.join(', ')}] ` +
+          `are confirmed non-material (boilerplate/drawing/low-relevance) and cannot overturn eligibility.`,
+      };
+    }
+    return {
+      isProvisionalOverall: true,
+      classification: 'PROVISIONAL_FAIL',
+      potentiallyMaterialFailedPages,
+      confirmedNonMaterialFailedPages,
+      unknownRelevanceFailedPages,
+      explanation:
+        `Provisional FAIL (Manual Verification Required): ${params.failCount} verified criterion failure(s) retained from readable pages, ` +
+        `but ${potentiallyMaterialFailedPages.length} unreadable page(s) [${potentiallyMaterialFailedPages.join(', ')}] ` +
+        `could contain a tender amendment, exemption, or alternative qualification condition that materially changes eligibility.`,
+    };
+  }
+
+  return {
+    isProvisionalOverall: true,
+    classification: 'PROVISIONAL_NO_FAIL',
+    potentiallyMaterialFailedPages,
+    confirmedNonMaterialFailedPages,
+    unknownRelevanceFailedPages,
+    explanation:
+      `Provisional verdict (Manual Verification Required): No verified failure on readable pages, ` +
+      `but ${params.failedPages.length} unreadable page(s) [${params.failedPages.join(', ')}] prevent an unconditional PASS.`,
   };
 }
 
@@ -1971,7 +2244,7 @@ export async function runAutomaticAssessmentForDurableJob(params: {
 }> {
   const state = params.envelope.checkpointState;
   const coverage = evaluateCheckpointCoverage(state);
-  if (!isExtractionCoverageComplete(coverage, state.totalPages)) {
+  if (!isExtractionCoverageComplete(coverage, state.totalPages) && !coverage.canProceedWithPartialAssessment) {
     throw new Error(
       `[ASSESSMENT_GATE_BLOCKED] Cannot run automatic eligibility assessment for job ${params.envelope.jobId}: ${coverage.reason}`
     );

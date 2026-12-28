@@ -28,13 +28,15 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
   const isPaused = progress.overallStatus === 'PAUSED';
   const isIncomplete = progress.overallStatus === 'INCOMPLETE';
   const isCompleted = progress.overallStatus === 'COMPLETED';
+  const isCompletedWithErrors = progress.overallStatus === 'COMPLETED_WITH_ERRORS';
   const isRunning = progress.overallStatus === 'RUNNING';
+  const failedPagesCount = Number(progress.pagesFailed ?? progress.pagesPermanentlyUnreadable ?? 0);
 
   const statusPillClass = isCompleted
     ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
     : isFailed
       ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 border-rose-300 dark:border-rose-700'
-      : isPaused || isIncomplete
+      : isPaused || isIncomplete || isCompletedWithErrors
         ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-300 border-amber-300 dark:border-amber-700'
         : 'bg-sky-100 text-sky-900 dark:bg-sky-950 dark:text-sky-300 border-sky-300 dark:border-sky-700';
 
@@ -85,7 +87,7 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
       </div>
 
       {/* Live Page & Progress Metrics */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-6 gap-3">
         <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#111c33] border border-slate-200 dark:border-slate-800">
           <span className="text-[10px] font-mono text-slate-500 uppercase font-bold block">Total Pages</span>
           <span data-testid="progress-total-pages" className="text-base font-mono font-bold text-slate-900 dark:text-white">
@@ -93,9 +95,15 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
           </span>
         </div>
         <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60">
-          <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 uppercase font-bold block">Pages Processed</span>
+          <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 uppercase font-bold block">Successfully Processed</span>
           <span data-testid="progress-pages-processed" className="text-base font-mono font-bold text-emerald-800 dark:text-emerald-300">
             {progress.pagesProcessed}
+          </span>
+        </div>
+        <div className="p-3 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60">
+          <span className="text-[10px] font-mono text-rose-700 dark:text-rose-400 uppercase font-bold block">Failed / Unreadable</span>
+          <span data-testid="progress-pages-failed" className="text-base font-mono font-bold text-rose-800 dark:text-rose-300">
+            {failedPagesCount}
           </span>
         </div>
         <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60">
@@ -105,13 +113,13 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
           </span>
         </div>
         <div className="p-3 rounded-xl bg-slate-50 dark:bg-[#111c33] border border-slate-200 dark:border-slate-800">
-          <span className="text-[10px] font-mono text-slate-500 uppercase font-bold block">Document Reading</span>
+          <span className="text-[10px] font-mono text-slate-500 uppercase font-bold block">Extraction Completion</span>
           <span data-testid="progress-reading-pct" className="text-base font-mono font-bold text-slate-900 dark:text-white">
             {progress.documentReadingPercent}%
           </span>
         </div>
         <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60">
-          <span className="text-[10px] font-mono text-indigo-700 dark:text-indigo-300 uppercase font-bold block">Assessment Progress</span>
+          <span className="text-[10px] font-mono text-indigo-700 dark:text-indigo-300 uppercase font-bold block">Assessment Status</span>
           {progress.pagesPending > 0 || progress.totalPages === 0 ? (
             <>
               <span data-testid="progress-overall-pct" className="text-sm font-mono font-bold text-amber-800 dark:text-amber-300 block">
@@ -121,6 +129,10 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
                 Eligibility Verdict: Not available yet
               </span>
             </>
+          ) : isCompletedWithErrors ? (
+            <span data-testid="progress-overall-pct" className="text-xs font-mono font-bold text-amber-800 dark:text-amber-300 block">
+              Completed (Partial)
+            </span>
           ) : (
             <span data-testid="progress-overall-pct" className="text-base font-mono font-bold text-indigo-900 dark:text-indigo-200">
               {progress.overallAssessmentPercent}%
@@ -233,8 +245,8 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
         </div>
       )}
 
-      {/* Explicit Paused / Failed / Incomplete Notice */}
-      {(isFailed || isPaused || isIncomplete) && (() => {
+      {/* Explicit Paused / Failed / Incomplete / Completed-with-Errors Notice */}
+      {(isFailed || isPaused || isIncomplete || isCompletedWithErrors) && (() => {
         const isConflictReviewOnly =
           isIncomplete &&
           progress.pagesPending === 0 &&
@@ -249,22 +261,34 @@ export const ProcessingProgressPanel: React.FC<ProcessingProgressPanelProps> = (
               }`}
           >
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-            <div>
+            <div className="space-y-1">
               <strong className="uppercase font-mono">
                 {isFailed
                   ? 'Processing Failed'
-                  : isPaused
-                    ? 'Processing Paused'
-                    : isConflictReviewOnly
-                      ? 'Unresolved Tender Conflict — Review Required'
-                      : 'Incomplete Coverage'}
+                  : isCompletedWithErrors
+                    ? 'Completed With Errors — Partial Assessment Ready (Manual Verification Recommended)'
+                    : isPaused
+                      ? 'Processing Paused'
+                      : isConflictReviewOnly
+                        ? 'Unresolved Tender Conflict — Review Required'
+                        : 'Incomplete Coverage'}
               </strong>
               <p className="mt-0.5">
                 {progress.errorMessage ||
-                  (isConflictReviewOnly
-                    ? 'All tender pages were read and classified, but one or more conflicting tender clauses require human review before a definitive eligibility verdict can be confirmed.'
-                    : 'Document extraction or verification did not cover 100% of tender pages. Overall progress is held below 100% and definitive eligibility cannot be confirmed.')}
+                  (isCompletedWithErrors
+                    ? `Processed ${progress.pagesProcessed}/${progress.totalPages} pages (${progress.documentReadingPercent}%). ${failedPagesCount} page(s) could not be extracted after maximum retries; the partial assessment report is available below.`
+                    : isConflictReviewOnly
+                      ? 'All tender pages were read and classified, but one or more conflicting tender clauses require human review before a definitive eligibility verdict can be confirmed.'
+                      : 'Document extraction or verification did not cover 100% of tender pages. Overall progress is held below 100% and definitive eligibility cannot be confirmed.')}
               </p>
+              {Array.isArray(progress.failedPageDetails) && progress.failedPageDetails.length > 0 && (
+                <div className="text-[11px] font-mono opacity-90">
+                  Failed pages:{' '}
+                  {progress.failedPageDetails
+                    .map((fp) => `p.${fp.pageNumber} (${fp.attempts}/${fp.maxAttempts} attempts — ${fp.status})`)
+                    .join(', ')}
+                </div>
+              )}
             </div>
           </div>
         );

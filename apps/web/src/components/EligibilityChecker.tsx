@@ -544,7 +544,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
         setProcessingProgress(buildProgressSnapshotFromDurableJob(job));
 
         const wfStatus = String(job.workflow_status || job.status || '').toUpperCase();
-        if (wfStatus === 'EXTRACTION_COMPLETED') {
+        if (wfStatus === 'EXTRACTION_COMPLETED' || wfStatus === 'COMPLETED_WITH_ERRORS') {
           let resultPayload = payload.result || null;
           if (!resultPayload && job.assessment_result_ready) {
             const resFetch = await fetch(
@@ -1802,7 +1802,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
       <ProcessingProgressPanel progress={processingProgress} />
 
       {/* Durable Checkpoint Pause / Resume Banner (Phase D4) */}
-      {resumableJob && !analyzing && (
+      {resumableJob && (resumableJob as any).resumable !== false && !analyzing && (
         <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/70 border-2 border-amber-400 dark:border-amber-600 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-amber-950 dark:text-amber-100 shadow-sm">
           <div className="space-y-1">
             <div className="flex items-center space-x-2">

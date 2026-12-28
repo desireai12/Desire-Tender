@@ -32,10 +32,13 @@ import {
 } from './tenderStorageIsolation';
 import {
   evaluateCheckpointCoverage,
+  getPermanentlyFailedPages,
+  getRetryableFailedPages,
   requeueDeferredBatchesForRetry,
   type CheckpointBatchRecord,
   type CheckpointCoverageReport,
   type ExtractionCheckpointState,
+  type PageExtractionState,
 } from './extractionCheckpoint';
 import { analysePdfIntelligence, type PdfIntelligenceAnalysisResult } from './pdfIntelligenceAnalyser';
 import {
@@ -200,6 +203,11 @@ export interface PersistedJobProgressView {
   pages_pending: number;
   pages_retry_pending: number;
   pages_failed: number;
+  pages_permanently_unreadable?: number;
+  failed_page_numbers?: number[];
+  failed_page_details?: PageExtractionState[];
+  extraction_completion_percent?: number;
+  extraction_status?: 'COMPLETE' | 'COMPLETED_WITH_ERRORS' | 'IN_PROGRESS' | 'NO_USABLE_PAGES';
   pages_unresolved: number;
   total_batches: number;
   completed_batches: number;
@@ -238,6 +246,8 @@ export function mapLifecycleToEnvelopeStatus(
       return 'PAUSED_RETRY';
     case 'EXTRACTION_COMPLETED':
       return 'COMPLETED';
+    case 'COMPLETED_WITH_ERRORS':
+      return 'COMPLETED_WITH_ERRORS';
     case 'INCOMPLETE_REVIEW_REQUIRED':
       return 'INCOMPLETE_REVIEW_REQUIRED';
     case 'FAILED':
@@ -257,6 +267,7 @@ export function inferLifecycleFromEnvelope(
   if (env.status === 'WAITING_RATE_LIMIT') return 'WAITING_RATE_LIMIT';
   if (env.status === 'INCOMPLETE_REVIEW_REQUIRED') return 'INCOMPLETE_REVIEW_REQUIRED';
   if (env.status === 'FAILED') return 'FAILED';
+  if (env.status === 'COMPLETED_WITH_ERRORS') return 'COMPLETED_WITH_ERRORS';
   if (env.status === 'COMPLETED' && coverage?.isComplete) return 'EXTRACTION_COMPLETED';
   if (env.status === 'PAUSED_RETRY') return 'RETRY_PENDING';
   return 'RUNNING';
@@ -322,6 +333,39 @@ export function buildPersistedJobProgressView(
   const pagesFailed = coverage?.pagesFailed ?? 0;
   const pagesUnresolved =
     coverage?.pagesUnresolved ?? Math.max(0, pagesTotal - pagesExtractedSuccessfully);
+  const permanentlyUnreadablePages = coverage?.permanentlyUnreadablePages ?? [];
+  const failedPageNumbers = coverage?.failedOrUnreadablePages ?? [];
+  const failedPageDetails: PageExtractionState[] = failedPageNumbers.map((pg) => {
+    const ps = env.checkpointState?.pageStates?.[pg];
+    return (
+      ps ?? {
+        pageNumber: pg,
+        status:
+          env.checkpointState?.pageDispositions?.[pg] === 'FAILED_UNREADABLE'
+            ? 'FAILED_UNREADABLE'
+            : 'RETRY_PENDING',
+        attempts: 1,
+        maxAttempts: 3,
+        errorCategory: 'UNREADABLE_CONTENT',
+        failureReason: 'Page extraction failed.',
+        lastAttemptAt: env.updatedAt ?? null,
+      }
+    );
+  });
+  const extractionCompletionPercent =
+    coverage?.extractionCompletionPercent ??
+    (pagesTotal > 0 ? Math.round((pagesExtractedSuccessfully / pagesTotal) * 10000) / 100 : 0);
+  const extractionStatus = coverage?.extractionStatus ?? 'IN_PROGRESS';
+  const hasRetryableWork =
+    pagesPending > 0 ||
+    pagesRetryPending > 0 ||
+    pendingBatches.length > 0 ||
+    (env.checkpointState ? getRetryableFailedPages(env.checkpointState).length > 0 : false);
+  const assessmentResultReady = Boolean(
+    env.workflowMetadata?.finalizedAt && env.workflowMetadata?.assessmentCompleted
+  );
+  const pendingDownstreamOnly =
+    Boolean(coverage?.isComplete || coverage?.canProceedWithPartialAssessment) && !assessmentResultReady;
 
   const unresolvedHumanPages = env.checkpointState
     ? getUnresolvedHumanReviewPages(
@@ -363,6 +407,11 @@ export function buildPersistedJobProgressView(
     pages_pending: pagesPending,
     pages_retry_pending: pagesRetryPending,
     pages_failed: pagesFailed,
+    pages_permanently_unreadable: permanentlyUnreadablePages.length,
+    failed_page_numbers: failedPageNumbers,
+    failed_page_details: failedPageDetails,
+    extraction_completion_percent: extractionCompletionPercent,
+    extraction_status: extractionStatus,
     pages_unresolved: pagesUnresolved,
     total_batches: batches.length,
     completed_batches: completedBatches,
@@ -381,18 +430,19 @@ export function buildPersistedJobProgressView(
     finalized_summary: env.workflowMetadata?.finalizedResultSummary ?? null,
     downstream_assessment_eligible: Boolean(env.workflowMetadata?.downstreamAssessmentEligible),
     assessment_completed: Boolean(env.workflowMetadata?.assessmentCompleted),
-    assessment_result_ready: Boolean(
-      env.workflowMetadata?.finalizedAt && env.workflowMetadata?.assessmentCompleted
-    ),
+    assessment_result_ready: assessmentResultReady,
     checkpoint_version: env.workflowMetadata?.checkpointVersion ?? 0,
     resumable:
-      env.status === 'QUEUED' ||
-      env.status === 'PAUSED_CONTINUE' ||
-      env.status === 'PAUSED_QUOTA' ||
-      env.status === 'PAUSED_RETRY' ||
-      env.status === 'WAITING_RATE_LIMIT' ||
-      env.status === 'INCOMPLETE_REVIEW_REQUIRED' ||
-      env.status === 'READING',
+      !assessmentResultReady &&
+      (hasRetryableWork ||
+        pendingDownstreamOnly ||
+        env.status === 'QUEUED' ||
+        env.status === 'PAUSED_CONTINUE' ||
+        env.status === 'PAUSED_QUOTA' ||
+        env.status === 'PAUSED_RETRY' ||
+        env.status === 'WAITING_RATE_LIMIT' ||
+        env.status === 'INCOMPLETE_REVIEW_REQUIRED' ||
+        env.status === 'READING'),
     updated_at: env.updatedAt,
   };
 }
@@ -403,9 +453,103 @@ function isTerminalExtractedDisposition(d?: string): boolean {
   return d === 'RELEVANT' || d === 'REVIEWED_NO_CRITERIA' || d === 'NEEDS_REVIEW';
 }
 
+function mergeSinglePageExtractionState(
+  pageNumber: number,
+  persistedState: PageExtractionState | undefined,
+  candidateState: PageExtractionState | undefined,
+  mergedDisposition: string | undefined
+): PageExtractionState | undefined {
+  if (!persistedState && !candidateState) return undefined;
+
+  const maxAttempts = Math.max(
+    persistedState?.maxAttempts ?? 3,
+    candidateState?.maxAttempts ?? 3
+  );
+  const highestAttempts = Math.max(
+    persistedState?.attempts ?? 0,
+    candidateState?.attempts ?? 0
+  );
+
+  // Explicit state-aware precedence:
+  // 1. Genuine SUCCEEDED always wins (can supersede FAILED_UNREADABLE, never regresses)
+  if (
+    persistedState?.status === 'SUCCEEDED' ||
+    candidateState?.status === 'SUCCEEDED' ||
+    isTerminalExtractedDisposition(mergedDisposition)
+  ) {
+    const winner =
+      candidateState?.status === 'SUCCEEDED'
+        ? candidateState
+        : persistedState?.status === 'SUCCEEDED'
+          ? persistedState
+          : candidateState ?? persistedState!;
+    return {
+      pageNumber,
+      status: 'SUCCEEDED',
+      attempts: Math.max(1, highestAttempts),
+      maxAttempts,
+      errorCategory: null,
+      failureReason: null,
+      lastAttemptAt: winner.lastAttemptAt ?? persistedState?.lastAttemptAt ?? candidateState?.lastAttemptAt ?? null,
+    };
+  }
+
+  // 2. FAILED_UNREADABLE cannot regress to PENDING or RETRY_PENDING and never loses attempts
+  if (persistedState?.status === 'FAILED_UNREADABLE' || candidateState?.status === 'FAILED_UNREADABLE') {
+    const winner =
+      persistedState?.status === 'FAILED_UNREADABLE' && candidateState?.status === 'FAILED_UNREADABLE'
+        ? (candidateState.attempts ?? 0) >= (persistedState.attempts ?? 0)
+          ? candidateState
+          : persistedState
+        : persistedState?.status === 'FAILED_UNREADABLE'
+          ? persistedState
+          : candidateState!;
+    return {
+      pageNumber,
+      status: 'FAILED_UNREADABLE',
+      attempts: highestAttempts,
+      maxAttempts,
+      errorCategory: winner.errorCategory ?? null,
+      failureReason: winner.failureReason ?? null,
+      lastAttemptAt: winner.lastAttemptAt ?? null,
+    };
+  }
+
+  // 3. RETRY_PENDING preserves the higher attempt count and latest error metadata
+  if (persistedState?.status === 'RETRY_PENDING' || candidateState?.status === 'RETRY_PENDING') {
+    const winner =
+      (persistedState?.attempts ?? 0) > (candidateState?.attempts ?? 0)
+        ? persistedState!
+        : (candidateState?.attempts ?? 0) > (persistedState?.attempts ?? 0)
+          ? candidateState!
+          : candidateState?.status === 'RETRY_PENDING'
+            ? candidateState
+            : persistedState!;
+    return {
+      pageNumber,
+      status: 'RETRY_PENDING',
+      attempts: highestAttempts,
+      maxAttempts,
+      errorCategory: winner.errorCategory ?? persistedState?.errorCategory ?? candidateState?.errorCategory ?? null,
+      failureReason: winner.failureReason ?? persistedState?.failureReason ?? candidateState?.failureReason ?? null,
+      lastAttemptAt: winner.lastAttemptAt ?? persistedState?.lastAttemptAt ?? candidateState?.lastAttemptAt ?? null,
+    };
+  }
+
+  // 4. PENDING fallback — never erase persisted entry if candidate lacks it
+  const base = candidateState ?? persistedState!;
+  return {
+    ...base,
+    pageNumber,
+    attempts: highestAttempts,
+    maxAttempts,
+  };
+}
+
 /**
  * Merges a candidate updated checkpoint against the latest persisted Storage snapshot so
- * a replayed or slow worker can NEVER regress a COMPLETED batch or duplicate clauses/tables.
+ * a replayed or slow worker can NEVER regress a COMPLETED batch, SUCCEEDED page,
+ * terminal FAILED_UNREADABLE page, higher attempt count, or duplicate clauses/tables.
  */
 export function mergeMonotonicCheckpointState(
   persisted: ExtractionCheckpointState | null,
@@ -415,25 +559,66 @@ export function mergeMonotonicCheckpointState(
     return candidate;
   }
 
-  // If candidate explicitly performed bisection (replaced a batch index with child batches), keep candidate batch set
-  // while ensuring any batch already COMPLETED in `persisted` stays COMPLETED.
-  const persistedByIdx = new Map(persisted.batches.map(b => [b.batchIndex, b]));
-  const mergedBatches = candidate.batches.map(cb => {
-    const pb = persistedByIdx.get(cb.batchIndex);
-    if (pb && pb.status === 'COMPLETED' && cb.status !== 'COMPLETED') {
-      return pb;
-    }
-    return cb;
-  });
-
   const mergedDispositions = { ...candidate.pageDispositions };
   for (let p = 1; p <= candidate.totalPages; p++) {
     const pDisp = persisted.pageDispositions[p];
     const cDisp = mergedDispositions[p];
     if (isTerminalExtractedDisposition(pDisp) && !isTerminalExtractedDisposition(cDisp)) {
       mergedDispositions[p] = pDisp;
+    } else if (
+      pDisp === 'FAILED_UNREADABLE' &&
+      !isTerminalExtractedDisposition(cDisp) &&
+      cDisp !== 'FAILED_UNREADABLE'
+    ) {
+      // FAILED_UNREADABLE cannot regress to PENDING / PROCESSING_RETRY / FAILED / UNREADABLE
+      mergedDispositions[p] = 'FAILED_UNREADABLE';
     }
   }
+
+  const hasAnyPageStates = Boolean(persisted.pageStates || candidate.pageStates);
+  let mergedPageStates: Record<number, PageExtractionState> | undefined = undefined;
+  if (hasAnyPageStates) {
+    mergedPageStates = {};
+    const allPageNums = new Set<number>();
+    for (const k of Object.keys(persisted.pageStates || {})) allPageNums.add(Number(k));
+    for (const k of Object.keys(candidate.pageStates || {})) allPageNums.add(Number(k));
+    for (const p of Array.from(allPageNums)) {
+      if (!Number.isFinite(p) || p <= 0) continue;
+      const merged = mergeSinglePageExtractionState(
+        p,
+        persisted.pageStates?.[p],
+        candidate.pageStates?.[p],
+        mergedDispositions[p]
+      );
+      if (merged) {
+        mergedPageStates[p] = merged;
+        if (merged.status === 'FAILED_UNREADABLE' && !isTerminalExtractedDisposition(mergedDispositions[p])) {
+          mergedDispositions[p] = 'FAILED_UNREADABLE';
+        }
+      }
+    }
+  }
+
+  // Preserve COMPLETED batches and terminally DEFERRED_FAILED batches whose pages are all FAILED_UNREADABLE
+  const persistedByIdx = new Map(persisted.batches.map(b => [b.batchIndex, b]));
+  const mergedBatches = candidate.batches.map(cb => {
+    const pb = persistedByIdx.get(cb.batchIndex);
+    if (!pb) return cb;
+    if (pb.status === 'COMPLETED' && cb.status !== 'COMPLETED') {
+      return pb;
+    }
+    if (
+      pb.status === 'DEFERRED_FAILED' &&
+      cb.status !== 'COMPLETED' &&
+      pb.pageNumbers.every(pg => mergedDispositions[pg] === 'FAILED_UNREADABLE')
+    ) {
+      return pb;
+    }
+    return {
+      ...cb,
+      attemptCount: Math.max(pb.attemptCount ?? 0, cb.attemptCount ?? 0),
+    };
+  });
 
   const candidateHasBatch = (batchIdx: any) =>
     candidate.extractedClauses.some(c => c._batchIndex === batchIdx);
@@ -450,6 +635,7 @@ export function mergeMonotonicCheckpointState(
   return {
     ...candidate,
     pageDispositions: mergedDispositions,
+    ...(mergedPageStates ? { pageStates: mergedPageStates } : {}),
     batches: mergedBatches,
     extractedClauses: [...candidate.extractedClauses, ...extraClauses],
     extractedTables: [...candidate.extractedTables, ...extraTables],
@@ -495,6 +681,7 @@ export const DURABLE_MAX_CONSECUTIVE_TRANSIENT_RETRIES = 3;
 export interface DurableWorkflowExecutionOutcome {
   outcome:
     | 'EXTRACTION_COMPLETED'
+    | 'COMPLETED_WITH_ERRORS'
     | 'INCOMPLETE_REVIEW_REQUIRED'
     | 'PAUSED_QUOTA'
     | 'RETRY_PENDING'
@@ -796,9 +983,24 @@ export async function executeDurableHybridExtractionWorkflow(
         if (hasPlannedBatches) {
           let state = existing.checkpointState;
           if (payload.retryDeferredBatches) {
-            state = requeueDeferredBatchesForRetry(state, payload.retryDeferredBatchIndices);
+            // Never retry terminally FAILED_UNREADABLE pages (already exhausted max 3 attempts)
+            const terminalSet = new Set(getPermanentlyFailedPages(state));
+            const eligibleIndices = state.batches
+              .filter(
+                b =>
+                  b.status === 'DEFERRED_FAILED' &&
+                  (!payload.retryDeferredBatchIndices ||
+                    payload.retryDeferredBatchIndices.includes(b.batchIndex)) &&
+                  b.pageNumbers.some(pg => !terminalSet.has(pg))
+              )
+              .map(b => b.batchIndex);
+            if (eligibleIndices.length > 0) {
+              state = requeueDeferredBatchesForRetry(state, eligibleIndices);
+            }
           }
-          const alreadyCompletedAll = existing.workflowMetadata?.finalizedAt != null;
+          const alreadyCompletedAll =
+            existing.workflowMetadata?.finalizedAt != null &&
+            existing.workflowMetadata?.assessmentCompleted === true;
           if (!alreadyCompletedAll) {
             await persistEnvelope(state, 'RUNNING', null, 'OK', {
               completedStepIds: [initStepId],
@@ -1137,7 +1339,67 @@ export async function executeDurableHybridExtractionWorkflow(
     postLoopEnv.workflowMetadata?.humanReviewRequiredPages
   );
 
-  if (!coverage.isComplete || unresolvedHumanPages.length > 0) {
+  // Zero usable pages extracted (0 pending, 0 retryable, 0 succeeded) -> explicit processing failure report (no fabricated verdict)
+  if (coverage.extractionStatus === 'NO_USABLE_PAGES') {
+    const noUsableMsg =
+      `PROCESSING FAILED: No usable pages could be extracted from ${payload.filename} ` +
+      `(0/${coverage.totalPages} pages succeeded; ${coverage.failedOrUnreadablePages.length} failed/unreadable). ` +
+      `Cannot generate an eligibility assessment without readable tender content.`;
+    const failedPersist = await withAtomicJobLease(async () => {
+      if (typeof deps.storage.uploadJobResult === 'function') {
+        await deps.storage.uploadJobResult(payload.userId, payload.jobId, {
+          status: 'processing_failed',
+          pipeline: 'vision_c4_generic',
+          tender_id: payload.jobId,
+          filename: payload.filename,
+          tender_title: payload.tenderTitle || payload.filename,
+          verdict: 'PROCESSING FAILED — NO USABLE PAGES EXTRACTED',
+          overall_verdict: 'PROCESSING_FAILED',
+          error_message: noUsableMsg,
+          extraction_completeness: {
+            total_pages: coverage.totalPages,
+            successfully_processed_pages: 0,
+            permanently_failed_pages: coverage.failedOrUnreadablePages.length,
+            pending_pages: 0,
+            extraction_completion_percent: 0,
+            extraction_status: 'NO_USABLE_PAGES',
+            failed_page_numbers: coverage.failedOrUnreadablePages,
+            impact_summary: noUsableMsg,
+            is_partial_extraction: false,
+          },
+          clauses_breakdown: [],
+        });
+      }
+      return persistEnvelope(postState, 'FAILED', noUsableMsg, 'OK', {
+        currentBatchMode: null,
+        humanReviewRequiredPages: unresolvedHumanPages,
+        downstreamAssessmentEligible: false,
+        assessmentCompleted: false,
+        lastError: noUsableMsg,
+      });
+    });
+    if (failedPersist.skippedActiveLease) {
+      return failedPersist.skippedOutcome;
+    }
+    return {
+      outcome: 'FAILED',
+      workflowId: expectedWorkflowId,
+      jobId: payload.jobId,
+      stepsExecuted,
+      batchesCompletedInRun,
+      sleepCalls,
+      finalized: false,
+      downstreamAssessmentEligible: false,
+      downstreamAssessmentInvoked: false,
+      progress: buildPersistedJobProgressView(failedPersist.value),
+      errorMessage: noUsableMsg,
+    };
+  }
+
+  const isPartialReady = coverage.canProceedWithPartialAssessment === true;
+  const isFullyComplete = coverage.isComplete && unresolvedHumanPages.length === 0;
+
+  if (!isFullyComplete && !isPartialReady) {
     const hasOnlyDeferredOrHumanReview =
       coverage.pendingBatches.length === 0 && (coverage.failedBatches.length > 0 || unresolvedHumanPages.length > 0);
     const incompleteLifecycle: DurableWorkflowLifecycleStatus = hasOnlyDeferredOrHumanReview
@@ -1172,6 +1434,11 @@ export async function executeDurableHybridExtractionWorkflow(
       errorMessage: reason,
     };
   }
+
+  const finalLifecycleForRun: 'EXTRACTION_COMPLETED' | 'COMPLETED_WITH_ERRORS' = isFullyComplete
+    ? 'EXTRACTION_COMPLETED'
+    : 'COMPLETED_WITH_ERRORS';
+  const finalPauseNoticeForRun = isFullyComplete ? null : coverage.reason;
 
   const finalizeStepId = buildDurableFinalizeStepId(expectedWorkflowId);
   const finalizedOutcome = await step.run(finalizeStepId, async () => {
@@ -1231,8 +1498,8 @@ export async function executeDurableHybridExtractionWorkflow(
       const finalizedTimestamp = nowIso();
       const savedFinal = await persistEnvelope(
         latestBeforeFinalize.checkpointState,
-        'EXTRACTION_COMPLETED',
-        null,
+        finalLifecycleForRun,
+        finalPauseNoticeForRun,
         'OK',
         {
           completedStepIds: [finalizeStepId],
@@ -1298,7 +1565,7 @@ export async function executeDurableHybridExtractionWorkflow(
     : undefined;
 
   return {
-    outcome: 'EXTRACTION_COMPLETED',
+    outcome: finalLifecycleForRun,
     workflowId: expectedWorkflowId,
     jobId: payload.jobId,
     stepsExecuted,
@@ -1309,7 +1576,7 @@ export async function executeDurableHybridExtractionWorkflow(
     downstreamAssessmentInvoked,
     progress: finalEnvelope ? buildPersistedJobProgressView(finalEnvelope) : null,
     consolidated: reloadedConsolidated,
-    errorMessage: null,
+    errorMessage: finalPauseNoticeForRun,
   };
 }
 
@@ -1610,7 +1877,12 @@ export async function handleStartDurableExtractionRequest(params: {
 
   if (existingEnv) {
     const alreadyCov = existingEnv.checkpointState ? evaluateCheckpointCoverage(existingEnv.checkpointState) : null;
-    if (alreadyCov?.isComplete && existingEnv.workflowMetadata?.finalizedAt) {
+    const isTerminalDone =
+      Boolean(alreadyCov?.isComplete || alreadyCov?.canProceedWithPartialAssessment) &&
+      Boolean(existingEnv.workflowMetadata?.finalizedAt) &&
+      existingEnv.workflowMetadata?.assessmentCompleted === true;
+    if (isTerminalDone) {
+      const doneLifecycle = alreadyCov?.isComplete ? 'EXTRACTION_COMPLETED' : 'COMPLETED_WITH_ERRORS';
       return {
         httpStatus: 200,
         body: {
@@ -1619,7 +1891,7 @@ export async function handleStartDurableExtractionRequest(params: {
           already_completed: true,
           job_id: jobId,
           workflow_id: workflowId,
-          lifecycle_status: 'EXTRACTION_COMPLETED',
+          lifecycle_status: doneLifecycle,
           job: buildPersistedJobProgressView(existingEnv),
         },
       };

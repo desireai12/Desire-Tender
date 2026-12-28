@@ -1207,6 +1207,18 @@ export function buildEligibilityExcelViewModel(
     });
   }
 
+  const ec = report?.extraction_completeness || null;
+  if (ec && ec.is_partial_extraction) {
+    const failedNums = Array.isArray(ec.failed_page_numbers) ? ec.failed_page_numbers : [];
+    unclearAndAudit.push({
+      tag: 'COMPLETENESS',
+      detail:
+        `PARTIAL EXTRACTION — Completed with errors: ${ec.successfully_processed_pages}/${ec.total_pages} pages (${ec.extraction_completion_percent}%). ` +
+        `Permanently unreadable page(s): [${failedNums.join(', ')}]. ` +
+        `${cleanStr(ec.impact_summary, 'Manual verification required for unreadable pages.')}`,
+    });
+  }
+
   const auditWarnings: string[] = Array.isArray(perspective?.auditWarnings)
     ? perspective.auditWarnings
     : Array.isArray(report?.audit_warnings)
@@ -1534,8 +1546,24 @@ export function buildEligibilityExcelViewModel(
     { label: 'Job / Tender ID', value: cleanStr(report?.tender_id, 'Not stated') },
     { label: 'Company profile', value: companyProfileRunInfoText },
     { label: 'Tender file', value: filename },
-    { label: 'Document page coverage', value: cleanStr(perspective?.dynamicPageRange || telemetry?.pageRange, 'All extracted pages') },
-    { label: 'Completeness gate', value: ca ? (ca.isComplete ? 'COMPLETE' : 'INCOMPLETE') : 'Evaluated' },
+    {
+      label: 'Document page coverage',
+      value:
+        ec && ec.is_partial_extraction
+          ? `${ec.successfully_processed_pages}/${ec.total_pages} pages (${ec.extraction_completion_percent}% — ${ec.permanently_failed_pages} unreadable: [${(ec.failed_page_numbers || []).join(', ')}])`
+          : cleanStr(perspective?.dynamicPageRange || telemetry?.pageRange, 'All extracted pages'),
+    },
+    {
+      label: 'Completeness gate',
+      value:
+        ec && ec.is_partial_extraction
+          ? 'COMPLETED_WITH_ERRORS (PROVISIONAL)'
+          : ca
+            ? ca.isComplete
+              ? 'COMPLETE'
+              : 'INCOMPLETE'
+            : 'Evaluated',
+    },
     { label: 'Verification model', value: modelsUsed.length > 0 ? modelsUsed.join(', ') : cleanStr(telemetry?.modelUsed, 'gemini-3.1-flash-lite') },
     { label: 'Evaluation mode', value: cleanStr(perspective?.perspectiveLabel || perspective?.entityName, 'Desire Energy Standalone') },
     {

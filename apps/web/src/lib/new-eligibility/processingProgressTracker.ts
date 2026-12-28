@@ -26,7 +26,13 @@ export type ProcessingStageKey =
 
 export type ProcessingStageStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'PAUSED';
 
-export type OverallProcessingStatus = 'RUNNING' | 'COMPLETED' | 'PAUSED' | 'FAILED' | 'INCOMPLETE';
+export type OverallProcessingStatus =
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'COMPLETED_WITH_ERRORS'
+  | 'PAUSED'
+  | 'FAILED'
+  | 'INCOMPLETE';
 
 export interface ProcessingStageState {
   key: ProcessingStageKey;
@@ -87,6 +93,18 @@ export interface TenderProcessingProgressSnapshot {
   pagesLocallyReviewed?: number;
   pagesRetryPending?: number;
   pagesFailed?: number;
+  pagesPermanentlyUnreadable?: number;
+  failedPageNumbers?: number[];
+  failedPageDetails?: Array<{
+    pageNumber: number;
+    status: string;
+    attempts: number;
+    maxAttempts: number;
+    errorCategory?: string | null;
+    failureReason?: string | null;
+  }>;
+  extractionStatus?: 'COMPLETE' | 'COMPLETED_WITH_ERRORS' | 'IN_PROGRESS' | 'NO_USABLE_PAGES';
+  assessmentStatusLabel?: string;
   pagesUnresolved?: number;
   pagesTotal?: number;
   /** Document reading completion percentage derived strictly from unique pages processed / total pages. */
@@ -600,7 +618,9 @@ export function buildProgressSnapshotFromDurableJob(
   const failedBatches = Math.max(0, Number(job?.failed_batches ?? 0) || 0);
   const wfStatus = String(job?.workflow_status || job?.status || 'QUEUED').toUpperCase();
   const assessmentCompleted = Boolean(job?.assessment_completed);
-  const extractionFinalized = Boolean(job?.finalized_at) || wfStatus === 'EXTRACTION_COMPLETED';
+  const isCompletedWithErrors = wfStatus === 'COMPLETED_WITH_ERRORS';
+  const extractionFinalized =
+    Boolean(job?.finalized_at) || wfStatus === 'EXTRACTION_COMPLETED' || isCompletedWithErrors;
   const fullyCompleted =
     extractionFinalized &&
     assessmentCompleted &&
@@ -608,6 +628,10 @@ export function buildProgressSnapshotFromDurableJob(
     pagesExtracted >= totalPages &&
     pagesUnresolved === 0 &&
     failedBatches === 0;
+  const completedWithErrors =
+    extractionFinalized &&
+    assessmentCompleted &&
+    (isCompletedWithErrors || (pagesFailed > 0 && pagesExtracted > 0 && Number(job?.pages_pending ?? 0) === 0));
 
   const updatedAt = String(job?.updated_at || new Date().toISOString());
   const batchModeLabel =
@@ -627,24 +651,24 @@ export function buildProgressSnapshotFromDurableJob(
 
   const overallStatus: OverallProcessingStatus = fullyCompleted
     ? 'COMPLETED'
-    : isFailedStatus
-      ? 'FAILED'
-      : isPausedStatus
-        ? wfStatus === 'INCOMPLETE_REVIEW_REQUIRED'
-          ? 'INCOMPLETE'
-          : 'PAUSED'
-        : 'RUNNING';
+    : completedWithErrors
+      ? 'COMPLETED_WITH_ERRORS'
+      : isFailedStatus
+        ? 'FAILED'
+        : isPausedStatus
+          ? wfStatus === 'INCOMPLETE_REVIEW_REQUIRED'
+            ? 'INCOMPLETE'
+            : 'PAUSED'
+          : 'RUNNING';
 
   const planningReady = totalPages > 0 && totalBatches > 0;
   const readingDone =
     totalPages > 0 &&
-    pagesExtracted >= totalPages &&
-    pagesUnresolved === 0 &&
-    failedBatches === 0 &&
-    extractionFinalized;
+    extractionFinalized &&
+    (fullyCompleted || completedWithErrors || (pagesExtracted >= totalPages && pagesUnresolved === 0 && failedBatches === 0));
 
   let currentStage: ProcessingStageKey = 'PDF_UPLOADED';
-  if (fullyCompleted) {
+  if (fullyCompleted || completedWithErrors) {
     currentStage = 'FINAL_REPORT_GENERATION';
   } else if (readingDone) {
     currentStage = 'AI_ELIGIBILITY_VERIFICATION';
@@ -693,11 +717,13 @@ export function buildProgressSnapshotFromDurableJob(
         status = 'PENDING';
       }
     } else {
-      if (fullyCompleted) {
+      if (fullyCompleted || completedWithErrors) {
         status = 'COMPLETED';
         detail =
           def.key === 'FINAL_REPORT_GENERATION'
-            ? 'Final Financial → Technical → Others report ready'
+            ? completedWithErrors
+              ? 'Partial assessment report ready (provisional — manual review recommended for unreadable pages)'
+              : 'Final Financial → Technical → Others report ready'
             : 'Completed';
       } else if (readingDone && !isFailedStatus) {
         status = def.key === 'AI_ELIGIBILITY_VERIFICATION' ? 'RUNNING' : 'COMPLETED';
@@ -721,8 +747,14 @@ export function buildProgressSnapshotFromDurableJob(
     };
   });
 
+  const rawDocPct =
+    typeof job?.extraction_completion_percent === 'number'
+      ? job.extraction_completion_percent
+      : totalPages > 0
+        ? Math.round((pagesExtracted / totalPages) * 10000) / 100
+        : 0;
   const documentReadingPercent =
-    totalPages > 0 ? Math.min(100, Math.round((pagesExtracted / totalPages) * 100)) : 0;
+    totalPages > 0 && pagesExtracted < totalPages ? Math.min(99.99, rawDocPct) : Math.min(100, rawDocPct);
 
   let weightedScore = 0;
   for (const def of PROCESSING_STAGE_DEFINITIONS) {
@@ -737,16 +769,29 @@ export function buildProgressSnapshotFromDurableJob(
       weightedScore += def.weight * 0.4;
     }
   }
-  const overallAssessmentPercent = fullyCompleted ? 100 : Math.min(99, Math.round(weightedScore));
+  const overallAssessmentPercent = fullyCompleted
+    ? 100
+    : completedWithErrors
+      ? Math.min(99.99, Math.round(weightedScore * 100) / 100)
+      : Math.min(99, Math.round(weightedScore));
 
   const currentStageObj = stages.find((s) => s.key === currentStage);
   const statusMessage = fullyCompleted
     ? `Eligibility assessment complete (${totalPages}/${totalPages} pages verified).`
-    : String(
+    : completedWithErrors
+      ? `Completed with errors: ${pagesExtracted}/${totalPages} pages (${documentReadingPercent}%) extracted; ${pagesFailed} permanently unreadable. Partial assessment report is ready.`
+      : String(
         job?.pause_reason ||
           currentStageObj?.detail ||
           `Background extraction in progress (${pagesExtracted}/${totalPages || '?'} pages)...`
       );
+
+  const pagesStrictlyPending = Math.max(
+    0,
+    Number(job?.pages_pending ?? Math.max(0, pagesUnresolved - pagesFailed)) + pagesRetryPending
+  );
+  const failedPageNumbers = Array.isArray(job?.failed_page_numbers) ? job.failed_page_numbers : [];
+  const failedPageDetails = Array.isArray(job?.failed_page_details) ? job.failed_page_details : [];
 
   return {
     filename,
@@ -755,10 +800,21 @@ export function buildProgressSnapshotFromDurableJob(
     currentStageLabel: currentStageObj?.label || currentStage,
     totalPages,
     pagesProcessed: pagesExtracted,
-    pagesPending: pagesUnresolved,
+    pagesPending: pagesStrictlyPending,
     pagesExtractedSuccessfully: pagesExtracted,
     pagesRetryPending,
     pagesFailed,
+    pagesPermanentlyUnreadable: Number(job?.pages_permanently_unreadable ?? pagesFailed),
+    failedPageNumbers,
+    failedPageDetails,
+    extractionStatus: job?.extraction_status,
+    assessmentStatusLabel: fullyCompleted
+      ? 'Completed'
+      : completedWithErrors
+        ? 'Completed with partial extraction'
+        : readingDone
+          ? 'Processing'
+          : 'Pending extraction',
     pagesUnresolved,
     pagesTotal: totalPages,
     documentReadingPercent,
@@ -775,7 +831,7 @@ export function buildProgressSnapshotFromDurableJob(
     currentBatchIndex: completedBatches < totalBatches ? completedBatches : null,
     currentPageRange: null,
     statusMessage,
-    errorMessage: isFailedStatus ? statusMessage : null,
+    errorMessage: isFailedStatus || completedWithErrors ? statusMessage : null,
     stages,
     updatedAt,
   };

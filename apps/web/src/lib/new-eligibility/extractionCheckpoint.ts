@@ -58,6 +58,28 @@ export interface CheckpointBatchRecord {
   tablesCount: number;
 }
 
+export const MAX_PAGE_EXTRACTION_ATTEMPTS = 3;
+
+export type PageErrorCategory =
+  | 'UNREADABLE_CONTENT'
+  | 'RECITATION_BLOCK'
+  | 'EMPTY_RESPONSE'
+  | 'MALFORMED_OUTPUT'
+  | 'TIMEOUT'
+  | 'QUOTA_EXHAUSTED'
+  | 'TRANSIENT_NETWORK'
+  | 'UNKNOWN';
+
+export interface PageExtractionState {
+  pageNumber: number;
+  status: 'PENDING' | 'SUCCEEDED' | 'RETRY_PENDING' | 'FAILED_UNREADABLE';
+  attempts: number;
+  maxAttempts: number;
+  errorCategory?: PageErrorCategory | null;
+  failureReason?: string | null;
+  lastAttemptAt?: string | null;
+}
+
 export interface ExtractionCheckpointState {
   jobId: string;
   documentSha256: string;
@@ -70,6 +92,8 @@ export interface ExtractionCheckpointState {
   textBatchCount?: number;
   visionBatchCount?: number;
   pageDispositions: Record<number, PageDisposition>;
+  /** Per-page extraction state & attempt accounting (Fault-Tolerant Extraction) */
+  pageStates?: Record<number, PageExtractionState>;
   batches: CheckpointBatchRecord[];
   extractedClauses: Array<Record<string, any>>;
   extractedTables: Array<Record<string, any>>;
@@ -122,6 +146,14 @@ export interface CheckpointCoverageReport {
   deferredFailedBatches?: number[];
   /** Non-deferred FAILED batches that require explicit intervention before continuing. */
   blockingFailedBatches?: number[];
+  /** Pages terminally marked FAILED_UNREADABLE after exhausting max page attempts (3). */
+  permanentlyUnreadablePages?: number[];
+  /** Exact 2-decimal page extraction completion percentage (e.g. 682/684 -> 99.71; never rounded to 100 if any page failed/pending). */
+  extractionCompletionPercent?: number;
+  /** True when all readable pages finished (0 pending/retryable) and >=1 usable page succeeded despite terminal unreadable pages. */
+  canProceedWithPartialAssessment?: boolean;
+  /** Explicit extraction completion status across complete, partial, in-progress, and zero-usable-pages outcomes. */
+  extractionStatus?: 'COMPLETE' | 'COMPLETED_WITH_ERRORS' | 'IN_PROGRESS' | 'NO_USABLE_PAGES';
   reason: string;
 }
 
@@ -294,6 +326,7 @@ export function recordBatchSuccess(
   const newAnchors: Array<Record<string, any>> = (output.anchors || []).map(a => ({ ...a, _batchIndex: batchIndex }));
 
   const nextDispositions: Record<number, PageDisposition> = { ...state.pageDispositions };
+  const nextPageStates: Record<number, PageExtractionState> = { ...(state.pageStates || {}) };
   const ocrSet = new Set<number>(state.ocrFallbackPages);
   const processedMap = new Map((output.pagesProcessed || []).map(p => [p.page_number, p]));
   const omittedPages: number[] = [];
@@ -301,6 +334,7 @@ export function recordBatchSuccess(
   for (const pageNum of target.pageNumbers) {
     const info = processedMap.get(pageNum);
     const existing = nextDispositions[pageNum];
+    const prevPageState = nextPageStates[pageNum];
     const hasClausesOnPage = newClauses.some(c => Number(c.source_page) === pageNum);
     const hasTablesOnPage = newTables.some(
       t => Number(t.start_page) <= pageNum && Number(t.end_page) >= pageNum
@@ -311,13 +345,42 @@ export function recordBatchSuccess(
       if (existing !== 'RELEVANT') {
         nextDispositions[pageNum] = hasClausesOnPage || hasTablesOnPage ? 'NEEDS_REVIEW' : 'UNREADABLE';
       }
+      if (nextDispositions[pageNum] === 'RELEVANT' || nextDispositions[pageNum] === 'NEEDS_REVIEW') {
+        nextPageStates[pageNum] = {
+          pageNumber: pageNum,
+          status: 'SUCCEEDED',
+          attempts: Math.max(1, (prevPageState?.attempts ?? 0) + 1),
+          maxAttempts: prevPageState?.maxAttempts ?? MAX_PAGE_EXTRACTION_ATTEMPTS,
+          errorCategory: null,
+          failureReason: null,
+          lastAttemptAt: now,
+        };
+      }
     } else if (hasClausesOnPage || hasTablesOnPage || info?.has_qualification_criteria || info?.has_tables) {
       nextDispositions[pageNum] = 'RELEVANT';
+      nextPageStates[pageNum] = {
+        pageNumber: pageNum,
+        status: 'SUCCEEDED',
+        attempts: Math.max(1, (prevPageState?.attempts ?? 0) + 1),
+        maxAttempts: prevPageState?.maxAttempts ?? MAX_PAGE_EXTRACTION_ATTEMPTS,
+        errorCategory: null,
+        failureReason: null,
+        lastAttemptAt: now,
+      };
     } else if (info) {
       // Explicit per-page result confirms page was examined and has no qualification criteria
       if (existing !== 'RELEVANT' && existing !== 'NEEDS_REVIEW') {
         nextDispositions[pageNum] = 'REVIEWED_NO_CRITERIA';
       }
+      nextPageStates[pageNum] = {
+        pageNumber: pageNum,
+        status: 'SUCCEEDED',
+        attempts: Math.max(1, (prevPageState?.attempts ?? 0) + 1),
+        maxAttempts: prevPageState?.maxAttempts ?? MAX_PAGE_EXTRACTION_ATTEMPTS,
+        errorCategory: null,
+        failureReason: null,
+        lastAttemptAt: now,
+      };
     } else if (existing === 'RELEVANT' || existing === 'REVIEWED_NO_CRITERIA') {
       // Already verified by a prior completed overlap batch (e.g. CHECKPOINT_REUSED)
       nextDispositions[pageNum] = existing;
@@ -325,7 +388,12 @@ export function recordBatchSuccess(
       // Phase GA-Infra-10.1: Page omitted from `pagesProcessed` with no extracted clauses/tables
       // must NOT be marked `REVIEWED_NO_CRITERIA`; keep unresolved so coverage stays < 100% and retryable.
       omittedPages.push(pageNum);
-      if (existing !== 'NEEDS_REVIEW' && existing !== 'UNREADABLE' && existing !== 'FAILED') {
+      if (
+        existing !== 'NEEDS_REVIEW' &&
+        existing !== 'UNREADABLE' &&
+        existing !== 'FAILED' &&
+        existing !== 'FAILED_UNREADABLE'
+      ) {
         nextDispositions[pageNum] = 'PENDING';
       }
     }
@@ -359,6 +427,7 @@ export function recordBatchSuccess(
   return {
     ...state,
     pageDispositions: nextDispositions,
+    pageStates: nextPageStates,
     batches: nextBatches,
     extractedClauses: [...priorClauses, ...newClauses],
     extractedTables: [...priorTables, ...newTables],
@@ -655,6 +724,137 @@ export function getResumableBatches(
 }
 
 /**
+ * Fault-Tolerant Per-Page Retry & Terminal Failure Tracker.
+ *
+ * Rules:
+ *  1. Never overwrites a previously SUCCEEDED page (`RELEVANT` or `REVIEWED_NO_CRITERIA`).
+ *  2. Quota exhaustion (`QUOTA_EXHAUSTED`) and transient network/503 interruptions (`TRANSIENT_NETWORK`)
+ *     do NOT consume the page's 3-attempt readability budget — page stays `RETRY_PENDING`.
+ *  3. Content/extraction failures increment `attempts` up to `maxAttempts` (default 3 total attempts).
+ *     - While `attempts < maxAttempts`: page stays `RETRY_PENDING` (`PROCESSING_RETRY`) and batch stays `RETRY_PENDING`.
+ *     - Once `attempts >= maxAttempts`: page is marked terminally `FAILED_UNREADABLE` and its single-page
+ *       batch is marked `DEFERRED_FAILED` so extraction continues with all remaining pages.
+ */
+export function recordPageAttemptFailure(
+  state: ExtractionCheckpointState,
+  batchIndex: number,
+  pageNumber: number,
+  errorCategory: PageErrorCategory,
+  failureReason: string,
+  options?: { maxAttempts?: number }
+): {
+  updatedState: ExtractionCheckpointState;
+  pageState: PageExtractionState;
+  isTerminalUnreadable: boolean;
+} {
+  const now = new Date().toISOString();
+  const maxAttempts = options?.maxAttempts ?? MAX_PAGE_EXTRACTION_ATTEMPTS;
+  const existingDisp = state.pageDispositions[pageNumber];
+  const nextPageStates: Record<number, PageExtractionState> = { ...(state.pageStates || {}) };
+  const prev = nextPageStates[pageNumber];
+
+  // Never overwrite an already-succeeded page
+  if (
+    existingDisp === 'RELEVANT' ||
+    existingDisp === 'REVIEWED_NO_CRITERIA' ||
+    prev?.status === 'SUCCEEDED'
+  ) {
+    const preserved: PageExtractionState = prev ?? {
+      pageNumber,
+      status: 'SUCCEEDED',
+      attempts: 1,
+      maxAttempts,
+      errorCategory: null,
+      failureReason: null,
+      lastAttemptAt: now,
+    };
+    return { updatedState: state, pageState: preserved, isTerminalUnreadable: false };
+  }
+
+  const isSystemTransient =
+    errorCategory === 'QUOTA_EXHAUSTED' || errorCategory === 'TRANSIENT_NETWORK';
+  const nextAttempts = isSystemTransient
+    ? prev?.attempts ?? 0
+    : Math.min(maxAttempts, (prev?.attempts ?? 0) + 1);
+  const isTerminalUnreadable = !isSystemTransient && nextAttempts >= maxAttempts;
+
+  const pageState: PageExtractionState = {
+    pageNumber,
+    status: isTerminalUnreadable ? 'FAILED_UNREADABLE' : 'RETRY_PENDING',
+    attempts: nextAttempts,
+    maxAttempts,
+    errorCategory,
+    failureReason,
+    lastAttemptAt: now,
+  };
+  nextPageStates[pageNumber] = pageState;
+
+  const nextDispositions: Record<number, PageDisposition> = {
+    ...state.pageDispositions,
+    [pageNumber]: isTerminalUnreadable ? 'FAILED_UNREADABLE' : 'PROCESSING_RETRY',
+  };
+
+  const nextBatches = state.batches.map(b => {
+    if (b.batchIndex !== batchIndex || b.status === 'COMPLETED') return b;
+    const allPagesTerminal = b.pageNumbers.every(
+      p => nextDispositions[p] === 'FAILED_UNREADABLE' || nextDispositions[p] === 'RELEVANT' || nextDispositions[p] === 'REVIEWED_NO_CRITERIA'
+    );
+    return {
+      ...b,
+      status: (isTerminalUnreadable && allPagesTerminal
+        ? 'DEFERRED_FAILED'
+        : 'RETRY_PENDING') as CheckpointBatchStatus,
+      attemptCount: isSystemTransient ? b.attemptCount : b.attemptCount + 1,
+      lastError: failureReason,
+      deferredReason: isTerminalUnreadable && allPagesTerminal ? failureReason : b.deferredReason ?? null,
+    };
+  });
+
+  return {
+    updatedState: {
+      ...state,
+      pageDispositions: nextDispositions,
+      pageStates: nextPageStates,
+      batches: nextBatches,
+      updatedAt: now,
+    },
+    pageState,
+    isTerminalUnreadable,
+  };
+}
+
+export function getPermanentlyFailedPages(state: ExtractionCheckpointState): number[] {
+  const out: number[] = [];
+  for (let p = 1; p <= state.totalPages; p++) {
+    if (
+      state.pageDispositions[p] === 'FAILED_UNREADABLE' ||
+      state.pageStates?.[p]?.status === 'FAILED_UNREADABLE'
+    ) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+export function getRetryableFailedPages(state: ExtractionCheckpointState): number[] {
+  const out: number[] = [];
+  for (let p = 1; p <= state.totalPages; p++) {
+    const disp = state.pageDispositions[p] || 'PENDING';
+    const ps = state.pageStates?.[p];
+    if (disp === 'RELEVANT' || disp === 'REVIEWED_NO_CRITERIA' || disp === 'FAILED_UNREADABLE') {
+      continue;
+    }
+    if (ps && (ps.status === 'SUCCEEDED' || ps.status === 'FAILED_UNREADABLE' || ps.attempts >= ps.maxAttempts)) {
+      continue;
+    }
+    if (disp === 'PROCESSING_RETRY' || disp === 'FAILED' || disp === 'UNREADABLE' || disp === 'NEEDS_REVIEW_EXHAUSTED') {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+/**
  * Enforces strict completeness gating across all pages 1..N and all batches.
  * Never returns READY_FOR_EVALUATION while required pages or batches remain unprocessed, deferred, or failed.
  * Failed/unreadable pages NEVER count toward `pagesExtractedSuccessfully` / `terminalPagesCount`.
@@ -662,6 +862,7 @@ export function getResumableBatches(
 export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): CheckpointCoverageReport {
   const unprocessedPages: number[] = [];
   const failedOrUnreadablePages: number[] = [];
+  const permanentlyUnreadablePages: number[] = [];
   let pagesExtractedSuccessfully = 0;
   let pagesPending = 0;
   let pagesRetryPending = 0;
@@ -675,9 +876,17 @@ export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): Ch
     } else if (disp === 'PROCESSING_RETRY') {
       unprocessedPages.push(p);
       pagesRetryPending++;
-    } else if (disp === 'FAILED' || disp === 'UNREADABLE' || disp === 'NEEDS_REVIEW_EXHAUSTED') {
+    } else if (
+      disp === 'FAILED' ||
+      disp === 'UNREADABLE' ||
+      disp === 'NEEDS_REVIEW_EXHAUSTED' ||
+      disp === 'FAILED_UNREADABLE'
+    ) {
       failedOrUnreadablePages.push(p);
       pagesFailed++;
+      if (disp === 'FAILED_UNREADABLE' || state.pageStates?.[p]?.status === 'FAILED_UNREADABLE') {
+        permanentlyUnreadablePages.push(p);
+      }
     } else {
       pagesExtractedSuccessfully++;
     }
@@ -705,6 +914,40 @@ export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): Ch
     failedBatches.length === 0 &&
     completedBatches === state.batches.length;
 
+  const rawPct =
+    state.totalPages > 0
+      ? Math.round((pagesExtractedSuccessfully / state.totalPages) * 10000) / 100
+      : 0;
+  const extractionCompletionPercent =
+    pagesExtractedSuccessfully < state.totalPages ? Math.min(99.99, rawPct) : rawPct;
+
+  const allFailuresTerminal =
+    failedOrUnreadablePages.length > 0 &&
+    failedOrUnreadablePages.every(
+      p =>
+        state.pageDispositions[p] === 'FAILED_UNREADABLE' ||
+        state.pageStates?.[p]?.status === 'FAILED_UNREADABLE'
+    );
+
+  const canProceedWithPartialAssessment =
+    !isComplete &&
+    state.totalPages > 0 &&
+    pagesPending === 0 &&
+    pagesRetryPending === 0 &&
+    pendingBatches.length === 0 &&
+    blockingFailedBatches.length === 0 &&
+    pagesExtractedSuccessfully > 0 &&
+    (allFailuresTerminal || (deferredFailedBatches.length > 0 && failedOrUnreadablePages.length > 0));
+
+  const extractionStatus: 'COMPLETE' | 'COMPLETED_WITH_ERRORS' | 'IN_PROGRESS' | 'NO_USABLE_PAGES' =
+    isComplete
+      ? 'COMPLETE'
+      : pagesPending === 0 && pagesRetryPending === 0 && pendingBatches.length === 0
+        ? pagesExtractedSuccessfully > 0
+          ? 'COMPLETED_WITH_ERRORS'
+          : 'NO_USABLE_PAGES'
+        : 'IN_PROGRESS';
+
   let reason = `All ${state.totalPages} pages across ${state.batches.length} batch(es) completed with zero failures.`;
   if (!isComplete) {
     const parts: string[] = [];
@@ -713,7 +956,9 @@ export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): Ch
     if (pendingBatches.length > 0) parts.push(`${pendingBatches.length} pending batch(es)`);
     if (blockingFailedBatches.length > 0) parts.push(`${blockingFailedBatches.length} failed batch(es)`);
     if (deferredFailedBatches.length > 0) parts.push(`${deferredFailedBatches.length} deferred batch(es)`);
-    reason = `INCOMPLETE EXTRACTION: ${parts.join(', ')} remaining.`;
+    reason = canProceedWithPartialAssessment
+      ? `COMPLETED WITH ERRORS (${extractionCompletionPercent}%): ${pagesExtractedSuccessfully}/${state.totalPages} pages extracted; ${failedOrUnreadablePages.length} page(s) permanently unreadable [${failedOrUnreadablePages.join(', ')}].`
+      : `INCOMPLETE EXTRACTION: ${parts.join(', ')} remaining.`;
   }
 
   return {
@@ -729,6 +974,10 @@ export function evaluateCheckpointCoverage(state: ExtractionCheckpointState): Ch
     pagesTotal: state.totalPages,
     unprocessedPages,
     failedOrUnreadablePages,
+    permanentlyUnreadablePages,
+    extractionCompletionPercent,
+    canProceedWithPartialAssessment,
+    extractionStatus,
     totalBatches: state.batches.length,
     completedBatches,
     pendingBatches,

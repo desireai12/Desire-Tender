@@ -25,7 +25,8 @@ export type PageDisposition =
   | 'NEEDS_REVIEW'
   | 'NEEDS_REVIEW_EXHAUSTED'
   | 'UNREADABLE'
-  | 'FAILED';
+  | 'FAILED'
+  | 'FAILED_UNREADABLE';
 
 export type PageDetectedCategory =
   | 'FINANCIAL'

@@ -63,6 +63,7 @@ import {
   recordBatchFailure,
   recordBatchTransientPause,
   recordBatchDeferredFailure,
+  recordPageAttemptFailure,
   requeueDeferredBatchesForRetry,
   bisectBatchInCheckpoint,
   escalateBatchToVisionInCheckpoint,
@@ -2739,16 +2740,25 @@ export async function executeSingleHybridBatchStep(
         visionResult,
       };
     }
-    const errMsg = visionResult.errorMessage || `Single-page Vision batch [p.${latestSpec.startPage}] failed.`;
-    state = recordBatchFailure(state, latestSpec.batchIndex, errMsg, false);
+    const targetPage = latestSpec.pageNumbers[0] ?? latestSpec.startPage;
+    const errMsg = visionResult.errorMessage || `Single-page Vision batch [p.${targetPage}] failed.`;
+    const pageFail = recordPageAttemptFailure(
+      state,
+      latestSpec.batchIndex,
+      targetPage,
+      'UNREADABLE_CONTENT',
+      errMsg
+    );
+    state = pageFail.updatedState;
     await checkpointStore.save(state);
+    options?.progressTracker?.recordBatchRetry(latestSpec.batchIndex, latestSpec.pageNumbers, errMsg);
     return {
       batchIndex: latestSpec.batchIndex,
       pageNumbers: [...latestSpec.pageNumbers],
       executedMode: 'VISION_MULTIMODAL',
-      outcome: 'FAILED',
-      shouldPauseInvocation: true,
-      pauseReason: errMsg,
+      outcome: pageFail.isTerminalUnreadable ? 'DEFERRED_FAILED' : 'PAUSED_RETRY',
+      shouldPauseInvocation: !pageFail.isTerminalUnreadable,
+      pauseReason: pageFail.isTerminalUnreadable ? null : errMsg,
       retryAfterMs: null,
       bisectionsAdded: 0,
       escalatedToVision,
@@ -2866,8 +2876,19 @@ export async function executeSingleHybridBatchStep(
       };
     }
 
-    const deferErr = `Single-page Vision Batch ${latestSpec.batchIndex + 1} (Page ${targetPage}) blocked by RECITATION and unreadable via local text; deferred as DEFERRED_FAILED.`;
-    state = recordBatchDeferredFailure(state, latestSpec.batchIndex, deferErr);
+    const deferErr = `Single-page Vision Batch ${latestSpec.batchIndex + 1} (Page ${targetPage}) blocked by RECITATION across original Vision, paraphrased Vision, and local text fallback; marked FAILED_UNREADABLE.`;
+    // All 3 recovery attempts (original Vision + paraphrased Vision + local PDF text) have been exhausted
+    let recState = state;
+    for (let a = (recState.pageStates?.[targetPage]?.attempts ?? 0); a < 3; a++) {
+      recState = recordPageAttemptFailure(
+        recState,
+        latestSpec.batchIndex,
+        targetPage,
+        'RECITATION_BLOCK',
+        deferErr
+      ).updatedState;
+    }
+    state = recState;
     await checkpointStore.save(state);
     options?.progressTracker?.recordBatchRetry(latestSpec.batchIndex, latestSpec.pageNumbers, deferErr);
     return {
@@ -2940,6 +2961,85 @@ export async function executeSingleHybridBatchStep(
         visionResult.quotaKind === 'TPM_RATE_LIMIT' ||
         visionResult.quotaKind === 'TRANSIENT_RATE_LIMIT' ||
         visionResult.quotaKind === 'HARD_QUOTA_EXHAUSTED');
+
+    // Fault-tolerant page-level isolation for non-quota, non-billing Vision content failures:
+    // 1) Multi-page batch -> bisect to isolate only the unreadable page(s)
+    // 2) Single-page batch -> retry up to 3 total attempts, then mark FAILED_UNREADABLE and continue
+    const isContentFailure =
+      visionResult.status === 'FAILED' &&
+      !isRecoverableTransient &&
+      visionResult.recommendedPauseStatus !== 'PAUSED_QUOTA' &&
+      !/safety|policy\s*block|billing/i.test(errMsg);
+
+    if (isContentFailure && latestSpec.pageNumbers.length > 1 && bisectedSoFar < MAX_BISECTIONS_PER_INVOCATION) {
+      state = bisectBatchInCheckpoint(state, latestSpec.batchIndex);
+      await checkpointStore.save(state);
+      options?.progressTracker?.setTotalBatches(state.batches.length);
+      options?.progressTracker?.recordBatchRetry(
+        latestSpec.batchIndex,
+        latestSpec.pageNumbers,
+        `${errMsg} (bisected to isolate failing page)`
+      );
+      return {
+        batchIndex: latestSpec.batchIndex,
+        pageNumbers: [...latestSpec.pageNumbers],
+        executedMode: 'VISION_MULTIMODAL',
+        outcome: 'BISECTED',
+        shouldPauseInvocation: false,
+        pauseReason: null,
+        retryAfterMs: null,
+        bisectionsAdded: 1,
+        escalatedToVision,
+        callsMade,
+        retriesUsed,
+        clausesAdded: 0,
+        tablesAdded: 0,
+        updatedState: state,
+        coverage: evaluateCheckpointCoverage(state),
+        textResult,
+        visionResult,
+      };
+    }
+
+    if (isContentFailure && latestSpec.pageNumbers.length === 1) {
+      const targetPage = latestSpec.pageNumbers[0];
+      const errCat = /empty/i.test(errMsg)
+        ? 'EMPTY_RESPONSE'
+        : /json|malformed|parse/i.test(errMsg)
+          ? 'MALFORMED_OUTPUT'
+          : /timeout|aborted/i.test(errMsg)
+            ? 'TIMEOUT'
+            : 'UNREADABLE_CONTENT';
+      const pageFail = recordPageAttemptFailure(
+        state,
+        latestSpec.batchIndex,
+        targetPage,
+        errCat,
+        errMsg
+      );
+      state = pageFail.updatedState;
+      await checkpointStore.save(state);
+      options?.progressTracker?.recordBatchRetry(latestSpec.batchIndex, latestSpec.pageNumbers, errMsg);
+      return {
+        batchIndex: latestSpec.batchIndex,
+        pageNumbers: [...latestSpec.pageNumbers],
+        executedMode: 'VISION_MULTIMODAL',
+        outcome: pageFail.isTerminalUnreadable ? 'DEFERRED_FAILED' : 'PAUSED_RETRY',
+        shouldPauseInvocation: !pageFail.isTerminalUnreadable,
+        pauseReason: pageFail.isTerminalUnreadable ? null : errMsg,
+        retryAfterMs: null,
+        bisectionsAdded: 0,
+        escalatedToVision,
+        callsMade,
+        retriesUsed,
+        clausesAdded: 0,
+        tablesAdded: 0,
+        updatedState: state,
+        coverage: evaluateCheckpointCoverage(state),
+        textResult,
+        visionResult,
+      };
+    }
 
     state = isRecoverableTransient
       ? recordBatchTransientPause(state, latestSpec.batchIndex, errMsg)

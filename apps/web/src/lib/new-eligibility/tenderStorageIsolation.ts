@@ -192,6 +192,7 @@ export type DurableWorkflowLifecycleStatus =
   | 'PAUSED_QUOTA'
   | 'RETRY_PENDING'
   | 'EXTRACTION_COMPLETED'
+  | 'COMPLETED_WITH_ERRORS'
   | 'INCOMPLETE_REVIEW_REQUIRED'
   | 'FAILED';
 
@@ -671,6 +672,7 @@ export interface DurableJobCheckpointEnvelope {
     | 'PAUSED_QUOTA'
     | 'PAUSED_RETRY'
     | 'INCOMPLETE_REVIEW_REQUIRED'
+    | 'COMPLETED_WITH_ERRORS'
     | 'COMPLETED'
     | 'FAILED';
   pauseReason: string | null;
