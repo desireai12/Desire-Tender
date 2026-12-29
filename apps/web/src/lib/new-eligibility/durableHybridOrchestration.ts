@@ -31,6 +31,7 @@ import {
   validateScopedStoragePath,
 } from './tenderStorageIsolation';
 import {
+  enqueueSinglePageRetriesForUnreadablePages,
   evaluateCheckpointCoverage,
   getPermanentlyFailedPages,
   getRetryableFailedPages,
@@ -599,26 +600,85 @@ export function mergeMonotonicCheckpointState(
     }
   }
 
-  // Preserve COMPLETED batches and terminally DEFERRED_FAILED batches whose pages are all FAILED_UNREADABLE
+  // Preserve COMPLETED batches, terminally DEFERRED_FAILED batches, and any newer persisted batches
+  // missing from a stale candidate (without resurrecting bisected parents or duplicating active single-page retries).
   const persistedByIdx = new Map(persisted.batches.map(b => [b.batchIndex, b]));
-  const mergedBatches = candidate.batches.map(cb => {
+  const mergedByIdx = new Map<number, CheckpointBatchRecord>();
+
+  for (const cb of candidate.batches) {
     const pb = persistedByIdx.get(cb.batchIndex);
-    if (!pb) return cb;
+    if (!pb) {
+      mergedByIdx.set(cb.batchIndex, cb);
+      continue;
+    }
     if (pb.status === 'COMPLETED' && cb.status !== 'COMPLETED') {
-      return pb;
+      mergedByIdx.set(cb.batchIndex, pb);
+      continue;
     }
     if (
       pb.status === 'DEFERRED_FAILED' &&
       cb.status !== 'COMPLETED' &&
       pb.pageNumbers.every(pg => mergedDispositions[pg] === 'FAILED_UNREADABLE')
     ) {
-      return pb;
+      mergedByIdx.set(cb.batchIndex, pb);
+      continue;
     }
-    return {
+    mergedByIdx.set(cb.batchIndex, {
       ...cb,
       attemptCount: Math.max(pb.attemptCount ?? 0, cb.attemptCount ?? 0),
-    };
-  });
+    });
+  }
+
+  for (const pb of persisted.batches) {
+    if (mergedByIdx.has(pb.batchIndex)) continue;
+    // Do not resurrect a non-terminal multi-page batch that candidate intentionally bisected into smaller sub-batches
+    const isReplacedByCandidateBisection =
+      pb.status !== 'COMPLETED' &&
+      pb.status !== 'DEFERRED_FAILED' &&
+      pb.pageNumbers.length > 1 &&
+      pb.pageNumbers.every(pg =>
+        candidate.batches.some(
+          cb =>
+            cb.batchIndex > pb.batchIndex &&
+            cb.pageNumbers.length < pb.pageNumbers.length &&
+            cb.pageNumbers.includes(pg)
+        )
+      );
+    if (isReplacedByCandidateBisection) {
+      continue;
+    }
+    // Prevent duplicate active single-page retry batches for the same page across different batchIndex values
+    if (pb.pageNumbers.length === 1 && pb.status !== 'COMPLETED' && pb.status !== 'DEFERRED_FAILED') {
+      const targetPg = pb.pageNumbers[0];
+      let dupCandidateKey: number | null = null;
+      for (const [idx, existing] of mergedByIdx.entries()) {
+        if (
+          existing.pageNumbers.length === 1 &&
+          existing.pageNumbers[0] === targetPg &&
+          existing.status !== 'COMPLETED' &&
+          existing.status !== 'DEFERRED_FAILED' &&
+          !persistedByIdx.has(idx)
+        ) {
+          dupCandidateKey = idx;
+          break;
+        }
+      }
+      if (dupCandidateKey !== null) {
+        const dupCand = mergedByIdx.get(dupCandidateKey)!;
+        mergedByIdx.delete(dupCandidateKey);
+        mergedByIdx.set(pb.batchIndex, {
+          ...pb,
+          attemptCount: Math.max(pb.attemptCount ?? 0, dupCand.attemptCount ?? 0),
+        });
+        continue;
+      }
+    }
+    mergedByIdx.set(pb.batchIndex, pb);
+  }
+
+  const mergedBatches = Array.from(mergedByIdx.values()).sort(
+    (a, b) => a.batchIndex - b.batchIndex
+  );
 
   const candidateHasBatch = (batchIdx: any) =>
     candidate.extractedClauses.some(c => c._batchIndex === batchIdx);
@@ -1088,6 +1148,39 @@ export async function executeDurableHybridExtractionWorkflow(
       b => b.status !== 'COMPLETED' && b.status !== 'DEFERRED_FAILED'
     );
     if (resumable.length === 0) {
+      // Reload the latest persisted checkpoint inside the atomic lease before deciding whether to
+      // enqueue isolated single-page Vision retries, preventing pre-lease races and duplicate batches.
+      const enqueueCheck = await withAtomicJobLease(async () => {
+        const latestInsideLease = await deps.storage.downloadCheckpoint<DurableJobCheckpointEnvelope>(
+          payload.userId,
+          payload.jobId
+        );
+        if (latestInsideLease?.workflowMetadata?.finalizedAt) {
+          return { shouldContinue: false, enqueuedPages: [] as number[] };
+        }
+        const latestState = latestInsideLease?.checkpointState ?? state;
+        const latestResumable = latestState.batches.filter(
+          b => b.status !== 'COMPLETED' && b.status !== 'DEFERRED_FAILED'
+        );
+        if (latestResumable.length > 0) {
+          return { shouldContinue: true, enqueuedPages: [] as number[] };
+        }
+        const enq = enqueueSinglePageRetriesForUnreadablePages(latestState);
+        if (enq.enqueuedPages.length === 0) {
+          return { shouldContinue: false, enqueuedPages: [] as number[] };
+        }
+        await persistEnvelope(enq.updatedState, 'RUNNING', null, 'OK', {
+          currentBatchMode: 'VISION_MULTIMODAL',
+          lastProgressAt: nowIso(),
+        });
+        return { shouldContinue: true, enqueuedPages: enq.enqueuedPages };
+      });
+      if (enqueueCheck.skippedActiveLease) {
+        return enqueueCheck.skippedOutcome;
+      }
+      if (enqueueCheck.value.shouldContinue) {
+        continue;
+      }
       break;
     }
 

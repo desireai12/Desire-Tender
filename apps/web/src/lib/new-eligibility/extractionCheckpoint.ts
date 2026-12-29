@@ -342,19 +342,56 @@ export function recordBatchSuccess(
 
     if (info?.is_scanned_or_degraded) {
       ocrSet.add(pageNum);
-      if (existing !== 'RELEVANT') {
-        nextDispositions[pageNum] = hasClausesOnPage || hasTablesOnPage ? 'NEEDS_REVIEW' : 'UNREADABLE';
-      }
-      if (nextDispositions[pageNum] === 'RELEVANT' || nextDispositions[pageNum] === 'NEEDS_REVIEW') {
-        nextPageStates[pageNum] = {
+      const alreadySucceeded =
+        existing === 'RELEVANT' ||
+        existing === 'REVIEWED_NO_CRITERIA' ||
+        prevPageState?.status === 'SUCCEEDED';
+      if (alreadySucceeded) {
+        // Protect already-SUCCEEDED pages (RELEVANT or REVIEWED_NO_CRITERIA) from regressing
+        // due to a stale or overlapping batch, without incrementing attempt counts.
+        if (existing === 'RELEVANT' || existing === 'REVIEWED_NO_CRITERIA') {
+          nextDispositions[pageNum] = existing;
+        }
+        nextPageStates[pageNum] = prevPageState ?? {
           pageNumber: pageNum,
           status: 'SUCCEEDED',
-          attempts: Math.max(1, (prevPageState?.attempts ?? 0) + 1),
-          maxAttempts: prevPageState?.maxAttempts ?? MAX_PAGE_EXTRACTION_ATTEMPTS,
+          attempts: 1,
+          maxAttempts: MAX_PAGE_EXTRACTION_ATTEMPTS,
           errorCategory: null,
           failureReason: null,
           lastAttemptAt: now,
         };
+      } else {
+        nextDispositions[pageNum] = hasClausesOnPage || hasTablesOnPage ? 'NEEDS_REVIEW' : 'UNREADABLE';
+        const maxAtt = prevPageState?.maxAttempts ?? MAX_PAGE_EXTRACTION_ATTEMPTS;
+        if (nextDispositions[pageNum] === 'NEEDS_REVIEW') {
+          nextPageStates[pageNum] = {
+            pageNumber: pageNum,
+            status: 'SUCCEEDED',
+            attempts: Math.max(1, (prevPageState?.attempts ?? 0) + 1),
+            maxAttempts: maxAtt,
+            errorCategory: null,
+            failureReason: null,
+            lastAttemptAt: now,
+          };
+        } else {
+          const nextAtt = Math.min(maxAtt, (prevPageState?.attempts ?? 0) + 1);
+          const isTerminal = nextAtt >= maxAtt;
+          if (isTerminal) {
+            nextDispositions[pageNum] = 'FAILED_UNREADABLE';
+          }
+          nextPageStates[pageNum] = {
+            pageNumber: pageNum,
+            status: isTerminal ? 'FAILED_UNREADABLE' : 'RETRY_PENDING',
+            attempts: nextAtt,
+            maxAttempts: maxAtt,
+            errorCategory: 'UNREADABLE_CONTENT',
+            failureReason: isTerminal
+              ? `Page ${pageNum} remained scanned/degraded with no extractable content after ${nextAtt}/${maxAtt} attempts.`
+              : `Page ${pageNum} reported as scanned/degraded with no extractable content (attempt ${nextAtt}/${maxAtt}).`,
+            lastAttemptAt: now,
+          };
+        }
       }
     } else if (hasClausesOnPage || hasTablesOnPage || info?.has_qualification_criteria || info?.has_tables) {
       nextDispositions[pageNum] = 'RELEVANT';
@@ -852,6 +889,91 @@ export function getRetryableFailedPages(state: ExtractionCheckpointState): numbe
     }
   }
   return out;
+}
+
+/**
+ * Spawns isolated single-page VISION_MULTIMODAL retry batches for any retryable
+ * `UNREADABLE` / `FAILED` pages that were left behind inside already-`COMPLETED`
+ * multi-page batches (e.g. Gemini returned `is_scanned_or_degraded: true` with 0 clauses).
+ * Never touches already-SUCCEEDED pages or terminally FAILED_UNREADABLE pages (attempts >= 3).
+ */
+export function enqueueSinglePageRetriesForUnreadablePages(
+  state: ExtractionCheckpointState
+): { updatedState: ExtractionCheckpointState; enqueuedPages: number[] } {
+  const retryablePages = getRetryableFailedPages(state);
+  if (retryablePages.length === 0) {
+    return { updatedState: state, enqueuedPages: [] };
+  }
+
+  const coveredByActiveBatch = new Set<number>();
+  for (const b of state.batches) {
+    if (b.status !== 'COMPLETED' && b.status !== 'DEFERRED_FAILED') {
+      for (const p of b.pageNumbers) coveredByActiveBatch.add(p);
+    }
+  }
+
+  const toEnqueue = retryablePages.filter(p => !coveredByActiveBatch.has(p));
+  if (toEnqueue.length === 0) {
+    return { updatedState: state, enqueuedPages: [] };
+  }
+
+  const now = new Date().toISOString();
+  let nextIdx = state.batches.reduce((m, b) => Math.max(m, b.batchIndex), -1) + 1;
+  const nextPageStates: Record<number, PageExtractionState> = { ...(state.pageStates || {}) };
+  const addedBatches: CheckpointBatchRecord[] = [];
+
+  for (const pg of toEnqueue) {
+    const prev = nextPageStates[pg];
+    const currentAttempts = Math.max(1, prev?.attempts ?? 1);
+    const maxAttempts = prev?.maxAttempts ?? MAX_PAGE_EXTRACTION_ATTEMPTS;
+    if (currentAttempts >= maxAttempts) {
+      continue;
+    }
+    nextPageStates[pg] = {
+      pageNumber: pg,
+      status: 'RETRY_PENDING',
+      attempts: currentAttempts,
+      maxAttempts,
+      errorCategory: prev?.errorCategory ?? 'UNREADABLE_CONTENT',
+      failureReason: prev?.failureReason ?? `Page ${pg} was unreadable in batch; retrying individually.`,
+      lastAttemptAt: prev?.lastAttemptAt ?? now,
+    };
+    addedBatches.push({
+      batchIndex: nextIdx++,
+      pageNumbers: [pg],
+      startPage: pg,
+      endPage: pg,
+      overlapPages: [],
+      priority: 'UNCERTAIN',
+      status: 'RETRY_PENDING',
+      attemptCount: currentAttempts,
+      modelUsed: null,
+      extractionMethod: null,
+      batchMode: 'VISION_MULTIMODAL',
+      escalatedFromText: true,
+      escalationReason: `Isolated single-page retry for unreadable page ${pg}`,
+      batchReason: `Single-page fault-tolerant retry (attempt ${currentAttempts + 1}/${maxAttempts})`,
+      completedAt: null,
+      lastError: prev?.failureReason ?? null,
+      clausesCount: 0,
+      tablesCount: 0,
+    });
+  }
+
+  if (addedBatches.length === 0) {
+    return { updatedState: state, enqueuedPages: [] };
+  }
+
+  return {
+    updatedState: {
+      ...state,
+      pageStates: nextPageStates,
+      batches: [...state.batches, ...addedBatches],
+      visionBatchCount: (state.visionBatchCount ?? 0) + addedBatches.length,
+      updatedAt: now,
+    },
+    enqueuedPages: addedBatches.map(b => b.startPage),
+  };
 }
 
 /**

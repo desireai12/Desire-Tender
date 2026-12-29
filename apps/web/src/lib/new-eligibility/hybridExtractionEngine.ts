@@ -2244,7 +2244,18 @@ export async function executeSingleHybridBatchStep(
   }
 
   const completedPagesSet = new Set<number>(
-    state.batches.filter(b => b.status === 'COMPLETED').flatMap(b => b.pageNumbers)
+    state.batches
+      .filter(b => b.status === 'COMPLETED')
+      .flatMap(b => b.pageNumbers)
+      .filter(p => {
+        const d = state.pageDispositions[p];
+        return (
+          d === 'RELEVANT' ||
+          d === 'REVIEWED_NO_CRITERIA' ||
+          d === 'NEEDS_REVIEW' ||
+          d === 'FAILED_UNREADABLE'
+        );
+      })
   );
 
   // Duplicate-submission guard: reuse if every page in this batch is already covered by COMPLETED batches
