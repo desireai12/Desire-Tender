@@ -1,5 +1,11 @@
 {
   "buildCommand": "npm --prefix apps/web run build",
   "outputDirectory": "apps/web/.next",
-  "framework": "nextjs"
+  "framework": "nextjs",
+  "crons": [
+    {
+      "path": "/api/v1/scraper/cron",
+      "schedule": "0 3 * * *"
+    }
+  ]
 }

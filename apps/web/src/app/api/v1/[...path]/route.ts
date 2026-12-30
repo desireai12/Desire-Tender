@@ -4,6 +4,15 @@ import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { STATE_PORTALS, KEYWORD_CATEGORIES, crawlStateGePNICPortal } from '@/lib/gepnic-crawler';
 import { crawlTelanganaPortal } from '@/lib/telangana-crawler';
 import { crawlGujaratNProcurePortal } from '@/lib/nprocure-crawler';
+import { computeTenderStatus } from '@/lib/scraper/tenderExpiry';
+import {
+  DEFAULT_AUTOMATED_PORTALS,
+  DEFAULT_SCAN_KEYWORDS,
+  createSupabaseScraperAdapter,
+  evaluateScraperWriteGuard,
+  getPortalInventory,
+  runScraperBatch,
+} from '@/lib/scraper/orchestrator';
 import { normalizeStatus } from '@/lib/tender-status';
 import { retrieveRAGContextForTender, ingestDocumentInBackground, INGESTION_TRACKER } from '@/lib/rag';
 import { getBuildStamp } from '@/lib/buildStamp';
@@ -4019,12 +4028,20 @@ Return valid JSON only:
             status: 'unconfigured',
             message: 'Supabase client not configured — using offline data',
             active_count: 0,
+            expired_count: 0,
+            unknown_deadline_count: 0,
+            total_discovery_count: 0,
             total_market_value_cr: 0,
+            total_historical_value_cr: 0,
             top_states: [],
             top_sectors: [],
             priority_tenders: [],
             all_tenders: [],
-            last_updated: null
+            last_updated: null,
+            last_attempted_at: null,
+            last_successful_at: null,
+            latest_run: null,
+            write_guard: evaluateScraperWriteGuard(),
           }, { status: 200 });
         }
 
@@ -4038,8 +4055,33 @@ Return valid JSON only:
           return NextResponse.json({ status: 'error', message: sbErr.message }, { status: 500 });
         }
 
+        // Fetch latest scraper_runs metadata gracefully (table may not be migrated yet)
+        let lastAttemptedAt: string | null = null;
+        let lastSuccessfulAt: string | null = null;
+        let latestRun: any = null;
+        try {
+          const { data: recentRuns, error: runErr } = await supabase
+            .from('scraper_runs')
+            .select('id, trigger_type, status, started_at, completed_at, total_portals, attempted_portals, successful_portals, failed_portals, blocked_portals, total_matches_found, records_inserted, records_updated, records_skipped, error_summary')
+            .order('started_at', { ascending: false })
+            .limit(10);
+
+          if (!runErr && Array.isArray(recentRuns) && recentRuns.length > 0) {
+            latestRun = recentRuns[0];
+            lastAttemptedAt = recentRuns[0].started_at || null;
+            const lastOk = recentRuns.find(
+              (r: any) => r.status === 'completed' || r.status === 'completed_with_warnings'
+            );
+            if (lastOk) {
+              lastSuccessfulAt = lastOk.completed_at || lastOk.started_at || null;
+            }
+          }
+        } catch {
+          // Graceful fallback before migration is applied
+        }
+
         const rawRows = rows || [];
-        // Filter out internal test rows and duplicate entries
+        // Filter out internal test rows, duplicates, and internal lifecycle records
         const JUNK_IDS = new Set(['TND-714135', 'TND-848273', 'TND-261164', 'TEST', 'ASDF']);
         const seenIds = new Set<string>();
         const allRows = rawRows.filter(r => {
@@ -4048,19 +4090,26 @@ Return valid JSON only:
           if (JUNK_IDS.has(idUpper) || nameLower === 'test' || nameLower === 'asdf' || nameLower.startsWith('test tender')) {
             return false;
           }
+          // Strictly isolate DISCOVERY records from internal lifecycle records (1_ELIGIBILITY..6_TENDER_RESULT)
+          if (r.current_stage && r.current_stage !== 'DISCOVERY') {
+            return false;
+          }
           if (seenIds.has(idUpper)) {
-            return false; // Deduplicate
+            return false;
           }
           seenIds.add(idUpper);
           return true;
         });
 
-        const activeCount = allRows.length;
-        let totalValCr = 0.0;
+        let activeCount = 0;
+        let expiredCount = 0;
+        let unknownDeadlineCount = 0;
+        let activeValCr = 0.0;
+        let historicalValCr = 0.0;
         let latestUpdate: string | null = null;
-        const statesMap: Record<string, { count: number; val: number; authority: string }> = {};
-        const sectorsMap: Record<string, { count: number; val: number }> = {};
-        const priorityList: any[] = [];
+        const statesMap: Record<string, { count: number; expiredCount: number; val: number; authority: string }> = {};
+        const sectorsMap: Record<string, { count: number; expiredCount: number; val: number }> = {};
+        const allTenderItems: any[] = [];
 
         const VALID_INDIAN_STATES = [
           'Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chhattisgarh', 
@@ -4072,6 +4121,8 @@ Return valid JSON only:
           'Dadra and Nagar Haveli', 'Daman and Diu', 'Central (All India)', 'Coal India (CIL)'
         ];
 
+        const nowDate = new Date();
+
         for (const row of allRows) {
           if (row.updated_at && (!latestUpdate || row.updated_at > latestUpdate)) {
             latestUpdate = row.updated_at;
@@ -4082,7 +4133,25 @@ Return valid JSON only:
 
           const elig = row.eligibility_result as any;
           const valCr = parseFloat(elig?.value_cr) || 0.0;
-          totalValCr += valCr;
+          historicalValCr += valCr;
+
+          // Accurate deadline & status computation (IST-aware, never assumes missing deadline = OPEN)
+          const dueDateStr = elig?.due_date || null;
+          const sourceStatus = elig?.source_status || row.stage_status || null;
+          const statusCalc = computeTenderStatus({
+            dueDate: dueDateStr,
+            sourceStatus,
+            now: nowDate,
+          });
+
+          if (statusCalc.isOpen) {
+            activeCount += 1;
+            activeValCr += valCr;
+          } else if (statusCalc.computedStatus === 'EXPIRED') {
+            expiredCount += 1;
+          } else if (statusCalc.computedStatus === 'UNKNOWN') {
+            unknownDeadlineCount += 1;
+          }
 
           // ─── STRICT 3-TIER STATE RESOLUTION LOGIC ──────────────────
           let resolvedState: string | null = null;
@@ -4152,38 +4221,32 @@ Return valid JSON only:
           const authority = resolvedAuthority;
 
           if (!statesMap[state]) {
-            statesMap[state] = { count: 0, val: 0.0, authority };
+            statesMap[state] = { count: 0, expiredCount: 0, val: 0.0, authority };
           }
-          statesMap[state].count += 1;
-          statesMap[state].val += valCr;
+          if (statusCalc.isOpen) {
+            statesMap[state].count += 1;
+            statesMap[state].val += valCr;
+          } else if (statusCalc.isExpired) {
+            statesMap[state].expiredCount += 1;
+          }
 
           const sector = row.project_category || 'Infrastructure EPC';
           if (!sectorsMap[sector]) {
-            sectorsMap[sector] = { count: 0, val: 0.0 };
+            sectorsMap[sector] = { count: 0, expiredCount: 0, val: 0.0 };
           }
-          sectorsMap[sector].count += 1;
-          sectorsMap[sector].val += valCr;
-
-          // Days left calculation (null if no valid deadline provided)
-          let daysLeft: number | null = null;
-          if (elig?.due_date) {
-            try {
-              const parsedDate = Date.parse(elig.due_date);
-              if (!isNaN(parsedDate)) {
-                const diff = Math.ceil((parsedDate - Date.now()) / (1000 * 60 * 60 * 24));
-                daysLeft = diff > 0 ? diff : 0;
-              }
-            } catch {}
+          if (statusCalc.isOpen) {
+            sectorsMap[sector].count += 1;
+            sectorsMap[sector].val += valCr;
+          } else if (statusCalc.isExpired) {
+            sectorsMap[sector].expiredCount += 1;
           }
 
           const itemValCr = Math.round(valCr * 100) / 100;
           const emdLakhs = parseFloat(elig?.emd_lakhs) || null;
           const tenderFee = parseFloat(elig?.tender_fee) || null;
-          const dueDateStr = elig?.due_date || null;
           const pubDateStr = elig?.publish_date || (row.created_at ? row.created_at.split('T')[0] : null);
           const portalUrl = elig?.portal_url || null;
 
-          // Real eligibility evaluation data check (no hardcoded/fake formula fallbacks)
           const isEvaluated = Boolean(elig && typeof elig.score === 'number');
           const realScore = isEvaluated ? elig.score : null;
           const realStatus = isEvaluated ? (elig.score >= 90 ? 'Direct Eligible' : 'JV Recommended') : 'Not analysed';
@@ -4194,7 +4257,7 @@ Return valid JSON only:
             license_category: elig.license_category ?? null
           } : 'Not analysed';
 
-          priorityList.push({
+          allTenderItems.push({
             id: row.id,
             nit: row.id,
             nit_number: row.id,
@@ -4206,14 +4269,20 @@ Return valid JSON only:
             sector,
             costCr: itemValCr,
             estimated_cost_cr: itemValCr,
+            value_status: elig?.value_status || (itemValCr > 0 ? 'extracted' : 'unknown'),
             emd_lakhs: emdLakhs,
             tender_fee: tenderFee,
             publish_date: pubDateStr,
             due_date: dueDateStr,
             dueDate: dueDateStr,
-            days_left: daysLeft,
-            daysLeft,
-            stage: 'Open (Live)',
+            parsed_due_date_iso: statusCalc.parsedDueDateIso,
+            days_left: statusCalc.daysLeft,
+            daysLeft: statusCalc.daysLeft,
+            stage: statusCalc.displayStage,
+            computed_status: statusCalc.computedStatus,
+            source_status: statusCalc.sourceStatus,
+            is_expired: statusCalc.isExpired,
+            is_open: statusCalc.isOpen,
             eligibility_match_pct: realScore,
             matchPct: realScore,
             desire_qual_status: realStatus,
@@ -4231,9 +4300,11 @@ Return valid JSON only:
         }
 
         const topStates = Object.entries(statesMap)
+          .filter(([, d]) => d.count > 0)
           .map(([st, d]) => ({
             state: st,
             count: d.count,
+            expiredCount: d.expiredCount,
             val: `₹${Math.round(d.val * 100) / 100} Cr`,
             valNum: d.val,
             authority: d.authority
@@ -4245,24 +4316,37 @@ Return valid JSON only:
           });
 
         const topSectors = Object.entries(sectorsMap)
+          .filter(([, d]) => d.count > 0)
           .map(([sec, d]) => ({
             name: sec,
             count: d.count,
+            expiredCount: d.expiredCount,
             value: `₹${Math.round(d.val * 100) / 100} Cr`,
             valNum: d.val,
             tag: d.val >= 50 ? 'High Value' : 'Active NIT'
           }))
           .sort((a, b) => (b.count !== a.count ? b.count - a.count : b.valNum - a.valNum));
 
+        // Priority list only includes genuinely open / closing soon tenders (never expired)
+        const openTendersOnly = allTenderItems.filter((t) => t.is_open);
+
         return NextResponse.json({
           status: 'success',
           active_count: activeCount,
-          total_market_value_cr: Math.round(totalValCr * 100) / 100,
+          expired_count: expiredCount,
+          unknown_deadline_count: unknownDeadlineCount,
+          total_discovery_count: allRows.length,
+          total_market_value_cr: Math.round(activeValCr * 100) / 100,
+          total_historical_value_cr: Math.round(historicalValCr * 100) / 100,
           top_states: topStates,
           top_sectors: topSectors,
-          priority_tenders: priorityList.slice(0, 6),
-          all_tenders: priorityList,
-          last_updated: latestUpdate
+          priority_tenders: openTendersOnly.slice(0, 6),
+          all_tenders: allTenderItems,
+          last_updated: latestUpdate,
+          last_attempted_at: lastAttemptedAt,
+          last_successful_at: lastSuccessfulAt || latestUpdate,
+          latest_run: latestRun,
+          write_guard: evaluateScraperWriteGuard(),
         });
       } catch (err: any) {
         console.error('[LIVE_SUMMARY_EXCEPTION]', err);
@@ -4277,141 +4361,132 @@ Return valid JSON only:
         status: 'online',
         default_min_value_cr: 10.0,
         available_portals: Object.keys(STATE_PORTALS),
+        automated_portals: DEFAULT_AUTOMATED_PORTALS,
+        portal_inventory: getPortalInventory(),
         keyword_categories: KEYWORD_CATEGORIES,
-        all_keywords: Array.from(new Set(allKws)).sort()
+        all_keywords: Array.from(new Set(allKws)).sort(),
+        write_guard: evaluateScraperWriteGuard(),
       });
     }
 
     if (subPath === 'scraper/scan' && method === 'POST') {
-      const states: string[] = body?.states || ['Rajasthan', 'Haryana'];
-      const keywords: string[] = body?.keywords || ['Solar', 'STP or treatment', 'Water Supply'];
-      const minValueCr: number = body?.min_value_cr !== undefined ? parseFloat(body.min_value_cr) : 10.0;
-      // Adaptively scale maxPerKw to keep scan fast when many states are selected
+      const states: string[] = Array.isArray(body?.states) && body.states.length > 0
+        ? body.states
+        : DEFAULT_AUTOMATED_PORTALS;
+      const keywords: string[] = Array.isArray(body?.keywords) && body.keywords.length > 0
+        ? body.keywords
+        : DEFAULT_SCAN_KEYWORDS;
+      const minValueCr: number = body?.min_value_cr !== undefined ? parseFloat(body.min_value_cr) : 1.0;
       const requestedMax = parseInt(body?.max_per_kw) || 6;
       const maxPerKw = states.length > 6 ? Math.min(requestedMax, 3) : requestedMax;
+      const cursor = body?.cursor !== undefined ? Math.max(0, parseInt(body.cursor) || 0) : 0;
+      // Default to small 5-portal batches when scanning many portals; preserve single-batch for small manual selections
+      const defaultBatchSize = states.length <= 10 ? states.length : 5;
+      const batchSize = body?.batch_size !== undefined
+        ? Math.max(1, Math.min(parseInt(body.batch_size) || 5, 10))
+        : defaultBatchSize;
+      const runId = typeof body?.run_id === 'string' && body.run_id.trim() ? body.run_id.trim() : undefined;
+      const dryRun = Boolean(body?.dry_run);
+      const portalTimeoutMs = body?.portal_timeout_ms !== undefined
+        ? Math.max(5000, Math.min(parseInt(body.portal_timeout_ms) || 18000, 30000))
+        : 18000;
 
-      const allDiscovered: any[] = [];
-      const CONCURRENCY_LIMIT = 8;
-      const GLOBAL_DEADLINE_MS = 45000; // Inter-batch deadline check. Note: real worst-case is ~55s (45s check + up to 10s for the final in-flight batch)
       const startTime = Date.now();
-      let timedOutEarly = false;
-      const successfullyScannedStates: string[] = [];
-      let lastSbError: any = null;
-      let syncedCount = 0;
+      const adapter = supabase ? createSupabaseScraperAdapter(supabase) : null;
+      const summary = await runScraperBatch({
+        states,
+        keywords,
+        minValueCr,
+        maxPerKw,
+        batchSize,
+        cursor,
+        portalTimeoutMs,
+        maxRetries: 1,
+        runId,
+        triggerType: 'manual',
+        triggeredBy: session?.employee_id || 'user',
+        dryRun,
+        adapter,
+      });
 
-      // Process portals in concurrent batches of 8 with strict 10s state caps
-      for (let i = 0; i < states.length; i += CONCURRENCY_LIMIT) {
-        // Enforce global deadline check before starting each batch
-        if (Date.now() - startTime > GLOBAL_DEADLINE_MS) {
-          timedOutEarly = true;
-          break;
-        }
+      const allDiscovered = summary.portalResults.flatMap((r) => r.tenders);
+      const statesSucceeded = summary.portalResults
+        .filter((r) => r.status === 'success' || r.status === 'empty')
+        .map((r) => r.portalName);
+      const statesFailed = summary.portalResults
+        .filter((r) => r.status !== 'success' && r.status !== 'empty' && r.status !== 'skipped')
+        .map((r) => ({
+          state: r.portalName,
+          status: r.status,
+          http_status: r.httpStatus,
+          error_code: r.errorCode,
+          error_message: r.errorMessage,
+        }));
 
-        const chunk = states.slice(i, i + CONCURRENCY_LIMIT);
-        const chunkPromises = chunk.map(async (state) => {
-          try {
-            let crawlPromise: Promise<any[]>;
-            if (state === 'Gujarat') {
-              // Gujarat nProcure enforces state-level IP geofencing (India IPs only).
-              // Vercel serverless runs in AWS US-East, which is blocked at TCP SYN level.
-              return {
-                state: 'Gujarat',
-                tenders: [],
-                error: 'GEO_FENCED_MANUAL_SEARCH_ONLY: Gujarat (nProcure) drops non-India serverless requests. Search directly via https://tender.nprocure.com or run from an Indian IP.'
-              };
-            } else if (state === 'Telangana') {
-              crawlPromise = crawlTelanganaPortal(keywords, minValueCr, maxPerKw);
-            } else {
-              const portalUrl = STATE_PORTALS[state];
-              if (!portalUrl) return { state, tenders: [] };
-              crawlPromise = crawlStateGePNICPortal(state, portalUrl, keywords, minValueCr, maxPerKw);
-            }
-
-            // Strict 22s cap per individual portal (GePNIC or dedicated non-NIC)
-            const timeoutPromise = new Promise<any[]>((_, reject) => 
-              setTimeout(() => reject(new Error(`22s Timeout for ${state}`)), 22000)
-            );
-            const tenders = await Promise.race([crawlPromise, timeoutPromise]);
-            return { state, tenders: Array.isArray(tenders) ? tenders : [], error: null };
-          } catch (crawlErr: any) {
-            console.warn(`[PORTAL_ERROR] ${state}:`, crawlErr?.message || crawlErr);
-            return { state, tenders: [], error: crawlErr?.message || String(crawlErr) };
-          }
-        });
-
-        const chunkResults = await Promise.allSettled(chunkPromises);
-        const chunkDiscovered: any[] = [];
-        for (const res of chunkResults) {
-          if (res.status === 'fulfilled' && res.value) {
-            successfullyScannedStates.push(res.value.state);
-            if (res.value.tenders.length > 0) {
-              chunkDiscovered.push(...res.value.tenders);
-              allDiscovered.push(...res.value.tenders);
-            }
-          }
-        }
-
-        // PROGRESSIVE SYNC: Persist newly discovered batch immediately into Supabase
-        if (supabase && chunkDiscovered.length > 0) {
-          try {
-            // Deduplicate by ID to prevent Postgres "ON CONFLICT DO UPDATE command cannot affect row a second time"
-            const uniqueRecords = new Map<string, any>();
-            chunkDiscovered.forEach((t, idx) => {
-              const uniqueId = String(t.tender_id || `tnd-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`).trim().slice(0, 95);
-              if (!uniqueRecords.has(uniqueId)) {
-                uniqueRecords.set(uniqueId, {
-                  id: uniqueId,
-                  tender_name: String(t.title || 'Untitled Tender').trim().slice(0, 250),
-                  project_category: String(t.sector || 'Infrastructure EPC').trim().slice(0, 50),
-                  department_assigned: String(t.department || t.state || 'General').trim().slice(0, 95),
-                  current_stage: 'DISCOVERY',
-                  stage_status: String(t.status || 'Live').trim().slice(0, 50),
-                  eligibility_result: {
-                    state: t.state,
-                    amount_inr: t.amount_inr,
-                    value_cr: t.value_cr,
-                    due_date: t.due_date,
-                    portal_url: t.portal_url || t.document_link,
-                    source: t.remarks || 'Live Government Portal'
-                  },
-                  updated_at: new Date().toISOString()
-                });
-              }
-            });
-
-            const rowsToUpsert = Array.from(uniqueRecords.values());
-            const { data, error } = await supabase.from('tenders').upsert(rowsToUpsert, { onConflict: 'id' });
-            if (error) {
-              lastSbError = error.message || error;
-              console.warn('[SCRAPER_SCAN] Progressive Supabase upsert error:', error);
-            } else {
-              syncedCount += rowsToUpsert.length;
-            }
-          } catch (sbErr: any) {
-            lastSbError = sbErr?.message || String(sbErr);
-            console.warn('[SCRAPER_SCAN] Progressive Supabase upsert error:', sbErr);
-          }
-        }
-      }
+      const isOperationalSuccess =
+        summary.status === 'completed' ||
+        summary.status === 'completed_with_warnings' ||
+        summary.status === 'partial';
 
       return NextResponse.json({
-        success: true,
-        states_scanned: successfullyScannedStates,
-        requested_states_count: states.length,
+        success: isOperationalSuccess,
+        run_id: summary.runId,
+        status: summary.status,
+        states_scanned: statesSucceeded,
+        states_failed: statesFailed,
+        requested_states_count: summary.totalPortals,
+        attempted_portals: summary.attemptedPortals,
+        successful_portals: summary.successfulPortals,
+        empty_portals: summary.emptyPortals,
+        failed_portals: summary.failedPortals,
+        blocked_portals: summary.blockedPortals,
         keywords_searched: keywords,
         min_value_cr_filter: minValueCr,
-        total_matches_found: allDiscovered.length,
+        total_matches_found: summary.totalMatchesFound,
+        records_inserted: summary.recordsInserted,
+        records_updated: summary.recordsUpdated,
+        records_skipped: summary.recordsSkipped,
+        batch_index: summary.batchIndex,
+        total_batches: summary.totalBatches,
+        cursor: summary.cursor,
+        next_cursor: summary.nextCursor,
+        has_more: summary.hasMore,
         scan_duration_sec: Math.round((Date.now() - startTime) / 1000),
-        partial_scan: timedOutEarly,
+        partial_scan: summary.hasMore || summary.failedPortals > 0 || summary.blockedPortals > 0,
+        error_summary: summary.errorSummary,
+        write_guard: summary.writeGuard,
+        portal_results: summary.portalResults.map((r) => ({
+          portal_id: r.portalId,
+          portal_name: r.portalName,
+          portal_url: r.portalUrl,
+          status: r.status,
+          http_status: r.httpStatus,
+          form_found: r.formFound,
+          captcha_detected: r.captchaDetected,
+          keywords_attempted: r.keywordsAttempted,
+          records_found: r.recordsFound,
+          detail_fetch_failures: r.detailFetchFailures,
+          records_filtered_out: r.recordsFilteredOut,
+          retry_count: r.retryCount,
+          duration_ms: r.durationMs,
+          error_code: r.errorCode,
+          error_message: r.errorMessage,
+          partial_result: r.partialResult,
+        })),
         supabase_sync: {
           is_configured: isSupabaseConfigured,
           has_supabase_instance: Boolean(supabase),
           has_env_url: Boolean(process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL),
           has_env_key: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY),
-          last_error: lastSbError,
-          synced_count: syncedCount
+          write_allowed: summary.writeGuard.writeAllowed,
+          write_blocked_reason: summary.writeGuard.writeAllowed ? null : summary.writeGuard.reason,
+          last_error: summary.dbSyncError,
+          synced_count: summary.recordsInserted + summary.recordsUpdated,
+          inserted_count: summary.recordsInserted,
+          updated_count: summary.recordsUpdated,
+          skipped_count: summary.recordsSkipped,
         },
-        tenders: allDiscovered
+        tenders: allDiscovered,
       });
     }
 

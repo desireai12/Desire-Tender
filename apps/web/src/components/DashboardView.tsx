@@ -74,11 +74,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [homeSearchInput, setHomeSearchInput] = useState('');
   const [isLoadingSummary, setIsLoadingSummary] = useState(true);
   const [activeTendersCount, setActiveTendersCount] = useState<number>(0);
+  const [expiredTendersCount, setExpiredTendersCount] = useState<number>(0);
   const [totalMarketValueCr, setTotalMarketValueCr] = useState<number>(0);
   const [topStates, setTopStates] = useState<LiveStateStat[]>([]);
   const [topSectors, setTopSectors] = useState<LiveSectorStat[]>([]);
   const [priorityTenders, setPriorityTenders] = useState<LivePriorityTender[]>([]);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const [lastAttempted, setLastAttempted] = useState<string | null>(null);
+  const [lastSuccessful, setLastSuccessful] = useState<string | null>(null);
+  const [latestRun, setLatestRun] = useState<any>(null);
 
   // Fetch real data from /api/v1/tenders/live-summary
   const loadLiveSummary = useCallback(async () => {
@@ -92,11 +96,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         const data = await res.json();
         if (data.status === 'success') {
           setActiveTendersCount(data.active_count || 0);
+          setExpiredTendersCount(data.expired_count || 0);
           setTotalMarketValueCr(data.total_market_value_cr || 0);
           setTopStates(data.top_states || []);
           setTopSectors(data.top_sectors || []);
           setPriorityTenders(data.priority_tenders || []);
           setLastUpdated(data.last_updated || null);
+          setLastAttempted(data.last_attempted_at || null);
+          setLastSuccessful(data.last_successful_at || data.last_updated || null);
+          setLatestRun(data.latest_run || null);
         }
       }
     } catch (err) {
@@ -127,7 +135,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     { 
       label: 'Active Tenders in India', 
       value: isLoadingSummary ? 'Loading...' : `${activeTendersCount} Live`, 
-      sub: 'Verified Live Government Portals', 
+      sub: expiredTendersCount > 0 ? `${expiredTendersCount} Expired (Historical)` : 'Verified Live Government Portals', 
       icon: Globe2, 
       color: 'text-emerald-800 dark:text-emerald-400', 
       bg: 'bg-emerald-50 dark:bg-emerald-950/60' 
@@ -183,6 +191,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {/* Live Freshness Indicator & Manual Refresh Button */}
             <DataFreshnessBar
               lastUpdated={lastUpdated}
+              lastAttempted={lastAttempted}
+              lastSuccessful={lastSuccessful}
+              latestRun={latestRun}
               onRefreshComplete={loadLiveSummary}
               className="w-full sm:w-auto"
             />

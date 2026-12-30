@@ -52,8 +52,12 @@ export interface IndiaTenderItem {
   tender_fee: number;
   publish_date: string;
   due_date: string;
-  days_left: number;
+  days_left: number | null;
   stage: string;
+  computed_status?: string;
+  source_status?: string | null;
+  is_expired?: boolean;
+  is_open?: boolean;
   eligibility_match_pct: number;
   desire_qual_status: string;
   scope_highlights: string[];
@@ -148,6 +152,13 @@ function matchesSectorCategory(tenderSector: string, categoryId: string): boolea
   return s.includes(c);
 }
 
+function itemOrStatusColor(tender: IndiaTenderItem): string {
+  if (tender.is_expired) return 'text-slate-500 dark:text-slate-400';
+  if (tender.computed_status === 'CLOSING_SOON') return 'text-amber-600 dark:text-amber-400';
+  if (tender.computed_status === 'UNKNOWN') return 'text-slate-500 dark:text-slate-400';
+  return 'text-emerald-700 dark:text-emerald-400';
+}
+
 interface IndiaTendersSectorViewProps {
   onNavigate?: (tab: NavTab) => void;
   onImportTender?: (tender: IndiaTenderItem) => void;
@@ -162,6 +173,10 @@ export const IndiaTendersSectorView: React.FC<IndiaTendersSectorViewProps> = ({
   const [tenders, setTenders] = useState<IndiaTenderItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const [lastAttempted, setLastAttempted] = useState<string | null>(null);
+  const [lastSuccessful, setLastSuccessful] = useState<string | null>(null);
+  const [latestRun, setLatestRun] = useState<any>(null);
+  const [includeExpired, setIncludeExpired] = useState<boolean>(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedState, setSelectedState] = useState<string>('ALL');
@@ -198,9 +213,13 @@ export const IndiaTendersSectorView: React.FC<IndiaTendersSectorViewProps> = ({
           emd_lakhs: parseFloat(t.emd_lakhs) || 0,
           tender_fee: parseFloat(t.tender_fee) || 0,
           publish_date: t.publish_date || '2026-08-25',
-          due_date: t.due_date || t.dueDate || 'Live NIT',
-          days_left: parseInt(t.days_left ?? t.daysLeft) || 14,
-          stage: (t.stage || 'Open (Live)') as any,
+          due_date: t.due_date || t.dueDate || 'Deadline Unknown',
+          days_left: t.days_left ?? t.daysLeft ?? null,
+          stage: (t.stage || 'Deadline Unknown') as any,
+          computed_status: t.computed_status || 'UNKNOWN',
+          source_status: t.source_status ?? null,
+          is_expired: Boolean(t.is_expired),
+          is_open: Boolean(t.is_open),
           eligibility_match_pct: parseInt(t.eligibility_match_pct ?? t.matchPct) || 90,
           desire_qual_status: (t.desire_qual_status || t.status || 'Direct Eligible') as any,
           scope_highlights: Array.isArray(t.scope_highlights) ? t.scope_highlights : [t.sector, t.authority],
@@ -214,6 +233,9 @@ export const IndiaTendersSectorView: React.FC<IndiaTendersSectorViewProps> = ({
         }));
         setTenders(list);
         setLastUpdated(json.last_updated || null);
+        setLastAttempted(json.last_attempted_at || null);
+        setLastSuccessful(json.last_successful_at || json.last_updated || null);
+        setLatestRun(json.latest_run || null);
       }
     } catch (err) {
       console.error('Error fetching live tenders in IndiaTendersSectorView:', err);
@@ -260,6 +282,11 @@ export const IndiaTendersSectorView: React.FC<IndiaTendersSectorViewProps> = ({
   // Filter Logic across real tenders
   const filteredTenders = useMemo(() => {
     return tenders.filter((item) => {
+      // Exclude expired tenders by default unless user explicitly enables Include Expired or selects Expired stage
+      if (!includeExpired && selectedStage !== 'Expired' && item.is_expired) {
+        return false;
+      }
+
       // Search query
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
@@ -297,7 +324,7 @@ export const IndiaTendersSectorView: React.FC<IndiaTendersSectorViewProps> = ({
 
       return true;
     });
-  }, [tenders, searchQuery, selectedState, selectedSector, selectedValueRange, selectedStage]);
+  }, [tenders, includeExpired, searchQuery, selectedState, selectedSector, selectedValueRange, selectedStage]);
 
   // Reset page on filter change
   useEffect(() => {
@@ -401,7 +428,13 @@ export const IndiaTendersSectorView: React.FC<IndiaTendersSectorViewProps> = ({
 
         {/* Live Freshness Indicator & Manual Refresh Button */}
         <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800">
-          <DataFreshnessBar lastUpdated={lastUpdated} onRefreshComplete={loadData} />
+          <DataFreshnessBar
+            lastUpdated={lastUpdated}
+            lastAttempted={lastAttempted}
+            lastSuccessful={lastSuccessful}
+            latestRun={latestRun}
+            onRefreshComplete={loadData}
+          />
         </div>
 
         {/* 1.1 Direct Government Portals Launcher Strip */}
@@ -574,11 +607,21 @@ export const IndiaTendersSectorView: React.FC<IndiaTendersSectorViewProps> = ({
               className="px-3 py-2.5 text-xs rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-medium focus:outline-none focus:border-emerald-600 cursor-pointer"
             >
               <option value="ALL">All Tender Stages</option>
-              <option value="Open (Live)">Live (Active Bidding)</option>
-              <option value="Pre-Bid Meeting">Pre-Bid Meeting Stage</option>
-              <option value="Corrigendum Issued">Corrigendum Issued</option>
-              <option value="Technical Bid Opening Soon">Technical Bid Opening Soon</option>
+              <option value="Open (Live)">Open (Live)</option>
+              <option value="Closing Soon">Closing Soon (≤7d)</option>
+              <option value="Expired">Expired (Historical)</option>
+              <option value="Deadline Unknown">Deadline Unknown</option>
             </select>
+
+            <label className="flex items-center space-x-1.5 px-3 py-2 text-xs rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-medium cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={includeExpired}
+                onChange={(e) => setIncludeExpired(e.target.checked)}
+                className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              />
+              <span>Include Expired</span>
+            </label>
 
             {/* Layout Toggle */}
             <div className="flex items-center border border-slate-300 dark:border-slate-700 rounded-xl overflow-hidden bg-slate-50 dark:bg-slate-900">
@@ -762,8 +805,12 @@ export const IndiaTendersSectorView: React.FC<IndiaTendersSectorViewProps> = ({
                       </div>
                       <div>
                         <span className="text-[10px] font-mono uppercase text-slate-500 block">Due Date</span>
-                        <span className="font-bold text-rose-600 dark:text-rose-400">
-                          {tender.days_left}d Left
+                        <span className={`font-bold ${itemOrStatusColor(tender)}`}>
+                          {tender.is_expired
+                            ? 'Expired'
+                            : tender.days_left !== null
+                            ? `${tender.days_left}d Left`
+                            : 'Unknown'}
                         </span>
                       </div>
                     </div>
@@ -963,10 +1010,12 @@ export const IndiaTendersSectorView: React.FC<IndiaTendersSectorViewProps> = ({
 
                         <td className="p-3.5 align-top whitespace-nowrap">
                           <div className="font-bold text-slate-900 dark:text-white">{tender.due_date}</div>
-                          <span className={`text-[10px] font-mono font-bold ${
-                            tender.days_left <= 10 ? 'text-rose-600' : 'text-emerald-700 dark:text-emerald-400'
-                          }`}>
-                            {tender.days_left} Days Left
+                          <span className={`text-[10px] font-mono font-bold ${itemOrStatusColor(tender)}`}>
+                            {tender.is_expired
+                              ? 'Expired'
+                              : tender.days_left !== null
+                              ? `${tender.days_left} Days Left`
+                              : 'Unknown'}
                           </span>
                         </td>
 
