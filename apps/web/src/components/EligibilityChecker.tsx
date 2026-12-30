@@ -47,6 +47,7 @@ import {
   type EvaluationJvMode,
   type UiPrimaryBidderPartnerOption,
 } from '@/lib/new-eligibility/eligibilityUiAdapter';
+import { requestEligibilityExcelExport } from '@/lib/new-eligibility/eligibilityExcelClient';
 import { EligibilityExcelResultView } from './EligibilityExcelResultView';
 import { ProcessingProgressPanel } from './ProcessingProgressPanel';
 import {
@@ -444,6 +445,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
   const MAX_TENDER_PDF_BYTES_UI = 35 * 1024 * 1024; // 35 MB D4 maximum
   const [isExportingExcel, setIsExportingExcel] = useState<boolean>(false);
   const [excelExportError, setExcelExportError] = useState<string | null>(null);
+  const [completedJobId, setCompletedJobId] = useState<string | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMountedRef = useRef<boolean>(true);
 
@@ -557,6 +559,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
             }
           }
           if (resultPayload && applyCompletedReport(resultPayload)) {
+            setCompletedJobId(jobId);
             stopPollingDurableJob();
             setAnalyzing(false);
             return;
@@ -747,6 +750,7 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     let handoffToDurablePolling = false;
     stopPollingDurableJob();
     setReport(null);
+    setCompletedJobId(null);
     setAnalyzing(true);
     setAnalysisError(null);
     setIsStoredReport(false);
@@ -1530,49 +1534,41 @@ export const EligibilityChecker: React.FC<EligibilityCheckerProps> = ({ initialT
     printWindow.document.close();
   };
 
-  // Real Excel (.xlsx) Export Handler — generated server-side from the exact same structured assessment data
+  // Real Excel (.xlsx) Export Handler — prefers lightweight job_id server-side lookup (~200 bytes)
+  // to avoid HTTP 413 request-body limits on large assessments (e.g. 684-page / 453-criterion PDFs).
   const handleDownloadExcel = async () => {
     if (!report || !perspective || isExportingExcel) return;
     setIsExportingExcel(true);
     setExcelExportError(null);
     try {
-      const response = await fetch(`${API_BASE_URL}/tender/export-excel`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          ...getAuthHeaders(),
-        },
-        body: JSON.stringify({
-          report,
-          perspective,
-          job_id: resumableJob?.job_id || report?.tender_id || undefined,
-        }),
+      const durableJobId = String(
+        resumableJob?.job_id ||
+          completedJobId ||
+          (typeof report?.tender_id === 'string' && report.tender_id.startsWith('job_')
+            ? report.tender_id
+            : '') ||
+          ''
+      ).trim();
+
+      const exportRes = await requestEligibilityExcelExport({
+        apiBaseUrl: API_BASE_URL,
+        authHeaders: getAuthHeaders(),
+        durableJobId,
+        activeAnalysisOption,
+        selectedJvPartnerId: selectedJvPartnerId || undefined,
+        report,
+        perspective,
       });
 
-      if (!response.ok) {
-        let errMessage = `Excel export failed (HTTP ${response.status}).`;
-        try {
-          const errJson = await response.json();
-          if (errJson?.message) errMessage = errJson.message;
-        } catch {}
-        setExcelExportError(errMessage);
+      if (!exportRes.ok) {
+        setExcelExportError(exportRes.errorMessage);
         return;
       }
 
-      const blob = await response.blob();
-      const disposition = response.headers.get('Content-Disposition') || '';
-      const filenameMatch = disposition.match(/filename="?([^"]+)"?/i);
-      const fallbackSlug = String(report.filename || report.tender_title || 'Tender')
-        .replace(/\.pdf$/i, '')
-        .replace(/[^a-zA-Z0-9_-]+/g, '_')
-        .slice(0, 64);
-      const downloadName = filenameMatch?.[1] || `${fallbackSlug || 'Tender'}_Eligibility_Result.xlsx`;
-
-      const url = window.URL.createObjectURL(blob);
+      const url = window.URL.createObjectURL(exportRes.blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = downloadName;
+      anchor.download = exportRes.downloadFilename;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();

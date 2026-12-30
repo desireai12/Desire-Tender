@@ -13,10 +13,18 @@
 
 import ExcelJS from 'exceljs';
 import {
+  buildEligibilityExcelViewModel,
   EXCEL_CRITERIA_COLUMNS,
   type EligibilityExcelViewModel,
   type ExcelCriterionStatus,
 } from './eligibilityExcelModel';
+import {
+  deriveVisionPerspectiveData,
+  isVisionPipelineReport,
+  resolveJvSelection,
+} from './eligibilityUiAdapter';
+import { handleDurableJobResultLookup } from './durableHybridOrchestration';
+import type { ScopedTenderStorageService } from './tenderStorageIsolation';
 
 // Palette matching reference workbook (`GWSSB_Ankleshwar - Eligibility Result.xlsx`)
 const COLOR_NAVY = 'FF1F3864';
@@ -725,4 +733,240 @@ export async function generateEligibilityExcelBuffer(
 
   const arrayBuffer = await wb.xlsx.writeBuffer();
   return Buffer.from(arrayBuffer);
+}
+
+/**
+ * Unwraps a persisted durable job result payload into the normalized report object
+ * expected by `deriveVisionPerspectiveData` and `buildEligibilityExcelViewModel`,
+ * mirroring `EligibilityChecker.applyCompletedReport()`.
+ */
+export function unwrapPersistedAssessmentReport(rawResult: any): Record<string, any> | null {
+  if (!rawResult || typeof rawResult !== 'object') return null;
+  const inner = rawResult.evaluation_report || rawResult.report;
+  if (inner && typeof inner === 'object') {
+    const rep: Record<string, any> = { ...inner };
+    if (rawResult.pipeline && !rep.pipeline) rep.pipeline = rawResult.pipeline;
+    if (rawResult.top_card && !rep.top_card) rep.top_card = rawResult.top_card;
+    if (rawResult.sections && !rep.sections) rep.sections = rawResult.sections;
+    if (rawResult.rendered_text && !rep.rendered_text) rep.rendered_text = rawResult.rendered_text;
+    if (rawResult.verdict && !rep.verdict) rep.verdict = rawResult.verdict;
+    return rep;
+  }
+  return rawResult as Record<string, any>;
+}
+
+export interface EligibilityExcelExportRequestParams {
+  userId: string;
+  body: Record<string, any> | null | undefined;
+  storage: ScopedTenderStorageService | null;
+}
+
+export type EligibilityExcelExportResult =
+  | {
+      ok: true;
+      httpStatus: 200;
+      buffer: Buffer;
+      filename: string;
+      viewModel: EligibilityExcelViewModel;
+      sourceMode: 'storage_job_id' | 'direct_payload';
+    }
+  | {
+      ok: false;
+      httpStatus: 400 | 401 | 403 | 404 | 409 | 500;
+      errorType: string;
+      message: string;
+    };
+
+/**
+ * Authoritative server-side Excel export handler.
+ *
+ * Supports lightweight ID-based requests (`{ job_id, active_analysis_option, selected_jv_partner_id }`, ~200 bytes)
+ * that load the full persisted assessment from employee-scoped Storage (eliminating HTTP 413 on large tenders
+ * such as 684-page / 453-criterion assessments), while preserving backward compatibility for small direct-payload
+ * exports without a persisted durable job_id.
+ */
+export async function handleEligibilityExcelExportRequest(
+  params: EligibilityExcelExportRequestParams
+): Promise<EligibilityExcelExportResult> {
+  const cleanUserId = String(params.userId || '').trim();
+  if (!cleanUserId) {
+    return {
+      ok: false,
+      httpStatus: 401,
+      errorType: 'AUTH_SESSION_INVALID',
+      message: 'Authenticated session is missing employee identity.',
+    };
+  }
+
+  const body = params.body || {};
+  const cleanJobId = String(body.job_id || '').trim();
+  let reportPayload: Record<string, any> | null = null;
+  let perspectivePayload: any = null;
+  let sourceMode: 'storage_job_id' | 'direct_payload' = 'direct_payload';
+
+  // Authoritative lookup precedence: when `job_id` is supplied, ALWAYS load the persisted
+  // assessment from employee-scoped private Storage and NEVER allow client-supplied `body.report`
+  // or `body.perspective` to override it.
+  if (cleanJobId) {
+    if (!params.storage) {
+      return {
+        ok: false,
+        httpStatus: 500,
+        errorType: 'STORAGE_NOT_CONFIGURED',
+        message: 'Private tender storage is not configured on this server for job-based Excel export.',
+      };
+    }
+
+    const resultRes = await handleDurableJobResultLookup({
+      storage: params.storage,
+      userId: cleanUserId,
+      jobId: cleanJobId,
+    });
+
+    if (resultRes.httpStatus !== 200) {
+      const errBody = (resultRes.body || {}) as Record<string, any>;
+      const status = (
+        resultRes.httpStatus === 400 ||
+        resultRes.httpStatus === 401 ||
+        resultRes.httpStatus === 403 ||
+        resultRes.httpStatus === 404 ||
+        resultRes.httpStatus === 409
+          ? resultRes.httpStatus
+          : 500
+      ) as 400 | 401 | 403 | 404 | 409 | 500;
+      return {
+        ok: false,
+        httpStatus: status,
+        errorType: String(errBody.error_type || 'JOB_RESULT_LOOKUP_FAILED'),
+        message: String(errBody.message || `Unable to load persisted assessment result for job ${cleanJobId}.`),
+      };
+    }
+
+    const rawLookupPayload = (resultRes.body as any)?.result ?? (resultRes.body as any)?.report ?? null;
+    reportPayload = unwrapPersistedAssessmentReport(rawLookupPayload);
+    perspectivePayload = null;
+    sourceMode = 'storage_job_id';
+  } else {
+    reportPayload = body.report && typeof body.report === 'object' ? body.report : null;
+    perspectivePayload = body.perspective && typeof body.perspective === 'object' ? body.perspective : null;
+    sourceMode = 'direct_payload';
+  }
+
+  if (!reportPayload || typeof reportPayload !== 'object') {
+    return {
+      ok: false,
+      httpStatus: 400,
+      errorType: 'INVALID_PAYLOAD',
+      message: 'Structured eligibility report payload or valid job_id is required for Excel export.',
+    };
+  }
+
+  // Derive the exact requested perspective server-side strictly from persisted assessment data.
+  // Never trust client-supplied `selected_jv_partner_summary` or unvalidated partner IDs.
+  if (!perspectivePayload && isVisionPipelineReport(reportPayload)) {
+    const rawOption = String(body.active_analysis_option || 'desire').trim().toLowerCase();
+    const activeOption: 'desire' | 'jv' | 'combined' =
+      rawOption === 'jv' || rawOption === 'combined' ? rawOption : 'desire';
+
+    const profilePartnerId = String(
+      reportPayload?.company_profiles?.partner?.companyId || ''
+    ).trim();
+    const jvEvalPartnerId = String(
+      reportPayload?.jv_evaluation?.partnerId || ''
+    ).trim();
+    const requestedPartnerId = String(body.selected_jv_partner_id || '').trim();
+    const needsPartnerValidation =
+      activeOption === 'jv' || activeOption === 'combined' || Boolean(requestedPartnerId);
+
+    // Reject conflicting persisted JV partner IDs rather than silently choosing one
+    if (
+      needsPartnerValidation &&
+      profilePartnerId &&
+      jvEvalPartnerId &&
+      profilePartnerId !== jvEvalPartnerId
+    ) {
+      return {
+        ok: false,
+        httpStatus: 409,
+        errorType: 'JV_PARTNER_DATA_CONFLICT',
+        message:
+          'Persisted assessment contains conflicting JV partner identifiers between company_profiles and jv_evaluation.',
+      };
+    }
+
+    const persistedPartnerId = profilePartnerId || jvEvalPartnerId;
+    const persistedPartnerName = profilePartnerId
+      ? String(reportPayload?.company_profiles?.partner?.companyName || profilePartnerId).trim()
+      : String(reportPayload?.jv_evaluation?.partnerName || jvEvalPartnerId).trim();
+
+    if (requestedPartnerId) {
+      if (!persistedPartnerId) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          errorType: 'JV_PARTNER_NOT_AUTHORIZED',
+          message: 'Requested JV partner is not authorized for this standalone assessment.',
+        };
+      }
+      if (requestedPartnerId !== persistedPartnerId) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          errorType: 'JV_PARTNER_MISMATCH',
+          message: 'Requested JV partner does not match the authorized partner persisted in this assessment.',
+        };
+      }
+    }
+
+    if ((activeOption === 'jv' || activeOption === 'combined') && !persistedPartnerId) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        errorType: 'JV_PARTNER_NOT_AVAILABLE',
+        message: `Cannot export "${activeOption}" perspective because this assessment does not contain an authorized JV partner.`,
+      };
+    }
+
+    const partnerCompanies: Array<{
+      id: string;
+      name: string;
+      type?: string;
+      average_turnover?: number;
+      net_worth?: number;
+    }> = persistedPartnerId
+      ? [
+          {
+            id: persistedPartnerId,
+            name: persistedPartnerName,
+            type: 'JV Partner',
+          },
+        ]
+      : [];
+
+    const effectivePartnerId =
+      activeOption === 'desire' && !requestedPartnerId ? '' : persistedPartnerId;
+    const jvResolution = resolveJvSelection(effectivePartnerId, partnerCompanies, reportPayload);
+    perspectivePayload = deriveVisionPerspectiveData(reportPayload, jvResolution, activeOption);
+  }
+
+  try {
+    const viewModel = buildEligibilityExcelViewModel(reportPayload, perspectivePayload);
+    const buffer = await generateEligibilityExcelBuffer(viewModel);
+    const filename = `${viewModel.filenameSlug}_Eligibility_Result.xlsx`;
+    return {
+      ok: true,
+      httpStatus: 200,
+      buffer,
+      filename,
+      viewModel,
+      sourceMode,
+    };
+  } catch (excelErr: any) {
+    return {
+      ok: false,
+      httpStatus: 500,
+      errorType: 'EXCEL_EXPORT_FAILED',
+      message: `Failed to generate Excel workbook: ${excelErr?.message || 'Unknown error'}`,
+    };
+  }
 }

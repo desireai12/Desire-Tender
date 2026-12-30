@@ -42,8 +42,7 @@ import { PDFDocument } from 'pdf-lib';
 import { ELIGIBILITY_CONFIG, resolveConfiguredEligibilityGeminiModel } from '@/lib/eligibility.config';
 import { handleCostingRun } from '@/lib/costing/api/costingRoute';
 import { handleSorComparisonRoute } from '@/lib/boq-sor-comparison/api/route';
-import { buildEligibilityExcelViewModel } from '@/lib/new-eligibility/eligibilityExcelModel';
-import { generateEligibilityExcelBuffer } from '@/lib/new-eligibility/eligibilityExcelExporter';
+import { handleEligibilityExcelExportRequest } from '@/lib/new-eligibility/eligibilityExcelExporter';
 import {
   listRegisteredPrimaryBidders,
   resolvePrimaryBidderKnowledgeAdapter,
@@ -3589,54 +3588,31 @@ async function handleRequest(req: NextRequest, params: { path: string[] }) {
         );
       }
 
-      let reportPayload = body?.report;
-      const perspectivePayload = body?.perspective;
+      const exportRes = await handleEligibilityExcelExportRequest({
+        userId,
+        body,
+        storage: createScopedTenderStorageService(),
+      });
 
-      // Optional job_id fallback: load persisted finalized report from employee-scoped storage
-      if (!reportPayload && body?.job_id) {
-        const storageService = createScopedTenderStorageService();
-        if (storageService) {
-          const resultRes = await handleDurableJobResultLookup({
-            storage: storageService,
-            userId,
-            jobId: String(body.job_id).trim(),
-          });
-          if (resultRes.httpStatus === 200 && (resultRes.body as any)?.report) {
-            reportPayload = (resultRes.body as any).report;
-          }
-        }
-      }
-
-      if (!reportPayload || typeof reportPayload !== 'object') {
-        return NextResponse.json(
-          { status: 'error', error_type: 'INVALID_PAYLOAD', message: 'Structured eligibility report payload is required for Excel export.' },
-          { status: 400 }
-        );
-      }
-
-      try {
-        const viewModel = buildEligibilityExcelViewModel(reportPayload, perspectivePayload);
-        const xlsxBuffer = await generateEligibilityExcelBuffer(viewModel);
-        const downloadFilename = `${viewModel.filenameSlug}_Eligibility_Result.xlsx`;
-
-        return new NextResponse(new Uint8Array(xlsxBuffer), {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            'Content-Disposition': `attachment; filename="${downloadFilename}"`,
-            'Cache-Control': 'no-store',
-          },
-        });
-      } catch (excelErr: any) {
+      if (!exportRes.ok) {
         return NextResponse.json(
           {
             status: 'error',
-            error_type: 'EXCEL_EXPORT_FAILED',
-            message: `Failed to generate Excel workbook: ${excelErr?.message || 'Unknown error'}`,
+            error_type: exportRes.errorType,
+            message: exportRes.message,
           },
-          { status: 500 }
+          { status: exportRes.httpStatus }
         );
       }
+
+      return new NextResponse(new Uint8Array(exportRes.buffer), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'Content-Disposition': `attachment; filename="${exportRes.filename}"`,
+          'Cache-Control': 'no-store',
+        },
+      });
     }
 
     // ═══ TENDER ANALYZE ═══════════════════════════════════════════════════════
