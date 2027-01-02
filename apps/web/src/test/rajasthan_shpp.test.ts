@@ -3,6 +3,9 @@ import { STATE_PORTALS } from '../lib/gepnic-crawler';
 import {
   SHPP_BASE_URL,
   SHPP_BID_DETAIL_ENDPOINT,
+  SHPP_DEFAULT_MAX_PAGES,
+  SHPP_DEFAULT_PAGE_SIZE,
+  SHPP_MAX_PAGE_SIZE,
   SHPP_PUBLISHED_TENDERS_ENDPOINT,
   buildShppDetailUrl,
   crawlRajasthanShppPortalDetailed,
@@ -332,6 +335,142 @@ async function main() {
     assert.equal(stats.error, null);
     assert.equal(stats.skipped, 1, 'Protected lifecycle row must be skipped');
     assert.equal(dbRows.get('SHPP_Works_2026-27_0001_155').current_stage, '3_COST_ESTIMATION');
+  });
+
+  await runTest('15. Pagination defaults: pageSize=400, maxPageSize=500, maxPages=1, initial pageNumber=0', async () => {
+    assert.equal(SHPP_DEFAULT_PAGE_SIZE, 400);
+    assert.equal(SHPP_MAX_PAGE_SIZE, 500);
+    assert.equal(SHPP_DEFAULT_MAX_PAGES, 1);
+
+    const requests: Array<{ pageNumber: number; pageSize: number }> = [];
+    const res = await crawlRajasthanShppPortalDetailed([], {
+      fetchBidDetails: false,
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        requests.push({ pageNumber: body.pageNumber, pageSize: body.pageSize });
+        return makeJsonResponse({
+          msgStatus: 'S',
+          result: {
+            combinedRecordCount: 2,
+            shppRecordCount: 2,
+            pageNumber: body.pageNumber,
+            pageSize: body.pageSize,
+            publishedTenders: PAGE_0_FIXTURE.result.publishedTenders,
+          },
+        });
+      },
+    });
+
+    assert.equal(requests.length, 1, 'Default maxPages=1 should make exactly 1 request');
+    assert.equal(requests[0].pageNumber, 0, 'Initial request must use pageNumber 0');
+    assert.equal(requests[0].pageSize, 400, 'Default pageSize must be 400');
+    assert.equal(res.partialResult, false);
+    assert.equal(res.recordsFound, 2);
+  });
+
+  await runTest('16. Page size clamping: requested pageSize above 500 is clamped to SHPP_MAX_PAGE_SIZE (500)', async () => {
+    const requestedSizes: number[] = [];
+    await crawlRajasthanShppPortalDetailed([], {
+      pageSize: 999,
+      fetchBidDetails: false,
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        requestedSizes.push(body.pageSize);
+        return makeJsonResponse({
+          msgStatus: 'S',
+          result: { combinedRecordCount: 0, publishedTenders: [] },
+        });
+      },
+    });
+    assert.deepEqual(requestedSizes, [500], 'pageSize must never exceed 500');
+  });
+
+  await runTest('17. Full single-response 351-record ingestion & regression against 50-record cutoff', async () => {
+    const syntheticItems = Array.from({ length: 351 }, (_, i) => ({
+      tenderCode: `Works/2026-27/SYN/${String(i + 1).padStart(4, '0')}`,
+      titleName:
+        i >= 50 && i < 65
+          ? `Jal Jeevan Mission Water Supply Scheme District #${i + 1}`
+          : `General Civil Maintenance Work #${i + 1}`,
+      departmentName: 'PHED Rajasthan',
+      officeName: 'Jaipur Division',
+      bidAmount: i >= 50 && i < 65 ? String((i - 40) * 10000000) : '5000000', // >= 10 Cr for items 51-65, 0.5 Cr otherwise
+      publishedDate: '2026-12-30T10:00:00',
+      bidSubmissionEndDate: '2027-01-25T17:00:00',
+      procurementType: 'Works',
+      status: '143',
+    }));
+    // Append 3 duplicates of existing records to verify deduplication at scale
+    const payloadWithDuplicates = [...syntheticItems, syntheticItems[0], syntheticItems[100], syntheticItems[350]];
+
+    // Unfiltered pass: all 351 unique records must be processed (no 50-record or 15-record cutoff)
+    const unfiltered = await crawlRajasthanShppPortalDetailed([], {
+      minValueCr: 0,
+      fetchBidDetails: false,
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        assert.equal(body.pageNumber, 0);
+        assert.equal(body.pageSize, 400);
+        return makeJsonResponse({
+          msgStatus: 'S',
+          result: {
+            combinedRecordCount: 351,
+            shppRecordCount: 351,
+            publishedTenders: payloadWithDuplicates,
+          },
+        });
+      },
+    });
+    assert.equal(unfiltered.status, 'success');
+    assert.equal(unfiltered.partialResult, false);
+    assert.equal(unfiltered.recordsFound, 351, 'All 351 unique records must be processed with 3 duplicates removed');
+
+    // Filtered pass: tenders beyond index 50 (51..65) matching keyword & >= 1.0 Cr MUST be discovered
+    const filtered = await crawlRajasthanShppPortalDetailed(
+      ['Water Supply', 'Solar', 'STP or treatment', 'Turnkey', 'Augmentation', 'JJM'],
+      {
+        minValueCr: 1.0,
+        fetchBidDetails: false,
+        fetchFn: async () =>
+          makeJsonResponse({
+            msgStatus: 'S',
+            result: {
+              combinedRecordCount: 351,
+              shppRecordCount: 351,
+              publishedTenders: payloadWithDuplicates,
+            },
+          }),
+      }
+    );
+    assert.equal(filtered.status, 'success');
+    assert.equal(filtered.partialResult, false);
+    assert.equal(filtered.recordsFound, 15, 'Must discover all 15 matching tenders located after record #50');
+    assert.ok(
+      filtered.tenders.some((t) => t.tender_id === 'SHPP_Works_2026-27_SYN_0065'),
+      'Regression: must not stop after first 50 records'
+    );
+  });
+
+  await runTest('18. Partial response detection: fewer returned records than combinedRecordCount flags partialResult=true', async () => {
+    const partialRes = await crawlRajasthanShppPortalDetailed([], {
+      pageSize: 400,
+      maxPages: 1,
+      fetchBidDetails: false,
+      fetchFn: async () =>
+        makeJsonResponse({
+          msgStatus: 'S',
+          result: {
+            combinedRecordCount: 351,
+            shppRecordCount: 351,
+            publishedTenders: PAGE_0_FIXTURE.result.publishedTenders, // only 2 of 351 returned
+          },
+        }),
+    });
+
+    assert.equal(partialRes.recordsFound, 2);
+    assert.equal(partialRes.partialResult, true, 'Partial response must NOT be reported as complete');
+    assert.equal(partialRes.errorCode, 'PARTIAL_COVERAGE');
+    assert.ok(partialRes.errorMessage?.includes('2 of 351'));
   });
 
   console.log(`\n=== SHPP SUMMARY: ${passed} passed, ${failed} failed ===\n`);

@@ -16,6 +16,15 @@ export const SHPP_SEARCH_PAGE_URL = `${SHPP_BASE_URL}/latest-bids-search`;
 export const SHPP_PUBLISHED_TENDERS_ENDPOINT = `${SHPP_BASE_URL}/data/tenderuploadservice/api/v1/alltenders/publishedTenders`;
 export const SHPP_BID_DETAIL_ENDPOINT = `${SHPP_BASE_URL}/data/spppreport/api/v1/getbiddetails`;
 
+/**
+ * Rajasthan SHPP publishedTenders pagination defaults.
+ * Live API investigation established that pageNumber >= 1 returns 0 records
+ * while pageNumber: 0 honours large pageSize values (up to 500) in a single call.
+ */
+export const SHPP_DEFAULT_PAGE_SIZE = 400;
+export const SHPP_MAX_PAGE_SIZE = 500;
+export const SHPP_DEFAULT_MAX_PAGES = 1;
+
 export interface ShppRawTender {
   tenderCode?: string | null;
   tenderRef?: string | null;
@@ -218,9 +227,8 @@ export async function crawlRajasthanShppPortalDetailed(
   const startTime = Date.now();
 
   const minValueCr = options.minValueCr ?? 0.0;
-  const maxPerKw = options.maxPerKw ?? 10;
-  const pageSize = Math.max(1, Math.min(options.pageSize ?? 50, 100));
-  const maxPages = Math.max(1, Math.min(options.maxPages ?? 5, 20));
+  const pageSize = Math.max(1, Math.min(options.pageSize ?? SHPP_DEFAULT_PAGE_SIZE, SHPP_MAX_PAGE_SIZE));
+  const maxPages = Math.max(1, Math.min(options.maxPages ?? SHPP_DEFAULT_MAX_PAGES, 20));
   const portalTimeoutMs = options.portalTimeoutMs ?? 18000;
   const requestTimeoutMs = options.requestTimeoutMs ?? 8000;
   const detailTimeoutMs = options.detailTimeoutMs ?? 4000;
@@ -252,12 +260,18 @@ export async function crawlRajasthanShppPortalDetailed(
   let recordsFilteredOut = 0;
   let totalRetries = 0;
   let pagesFetched = 0;
+  let totalItemsReceived = 0;
+  let reportedTotalRecords = 0;
+  let hitRecordCap = false;
   let terminalStatus: PortalExecutionStatus | null = null;
   let errorCode: string | null = null;
   let errorMessage: string | null = null;
   let partialResult = false;
 
-  const maxTotalRecords = Math.max(maxPerKw * Math.max(keywords.length, 1), 15);
+  const maxTotalRecords =
+    options.maxPerKw !== undefined && options.maxPerKw > 0 && keywords.length > 0
+      ? Math.max(options.maxPerKw * keywords.length, 15)
+      : Number.POSITIVE_INFINITY;
 
   try {
     for (let pageNumber = 0; pageNumber < maxPages; pageNumber++) {
@@ -337,6 +351,10 @@ export async function crawlRajasthanShppPortalDetailed(
         ? resultObj.publishedTenders
         : [];
       const totalAvailable = Number(resultObj?.combinedRecordCount ?? resultObj?.shppRecordCount ?? items.length);
+      if (Number.isFinite(totalAvailable) && totalAvailable > reportedTotalRecords) {
+        reportedTotalRecords = totalAvailable;
+      }
+      totalItemsReceived += items.length;
 
       pagesFetched++;
 
@@ -465,11 +483,32 @@ export async function crawlRajasthanShppPortalDetailed(
           remarks: `Live ingested from Rajasthan SHPP (${officialRef}) for keyword '${matchedKw}'`,
         });
 
-        if (discovered.length >= maxTotalRecords) break;
+        if (discovered.length >= maxTotalRecords) {
+          hitRecordCap = true;
+          break;
+        }
       }
 
-      if (discovered.length >= maxTotalRecords) break;
-      if (items.length < pageSize || (pageNumber + 1) * pageSize >= totalAvailable) break;
+      if (discovered.length >= maxTotalRecords) {
+        hitRecordCap = true;
+        break;
+      }
+      if (items.length === 0 || items.length < pageSize || totalItemsReceived >= reportedTotalRecords) break;
+    }
+
+    // Do not report a partial response as complete when the server returned fewer records
+    // than its reported combinedRecordCount / shppRecordCount.
+    if (
+      !terminalStatus &&
+      !hitRecordCap &&
+      reportedTotalRecords > 0 &&
+      totalItemsReceived < reportedTotalRecords
+    ) {
+      partialResult = true;
+      errorCode = errorCode || 'PARTIAL_COVERAGE';
+      errorMessage =
+        errorMessage ||
+        `SHPP returned ${totalItemsReceived} of ${reportedTotalRecords} reported records (pageSize=${pageSize}, maxPages=${maxPages})`;
     }
   } catch (err: any) {
     const isAbort =
