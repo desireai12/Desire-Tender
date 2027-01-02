@@ -141,7 +141,7 @@ export interface PortalDescriptor {
   name: string;
   url: string;
   category: 'State' | 'UT' | 'Central' | 'PSU' | 'Department';
-  adapter: 'gepnic' | 'telangana' | 'nprocure' | 'manual';
+  adapter: 'gepnic' | 'rajasthan_shpp' | 'telangana' | 'nprocure' | 'manual';
   automated: boolean;
   accessNote?: string;
 }

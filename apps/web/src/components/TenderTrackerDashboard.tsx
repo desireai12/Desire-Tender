@@ -424,7 +424,7 @@ export const TenderTrackerDashboard: React.FC<TenderTrackerDashboardProps> = ({
     setTimeout(() => setPortalToast(null), 4500);
 
     const STATE_PORTAL_SEARCH_MAP: Record<string, string> = {
-      'Rajasthan': 'https://eproc.rajasthan.gov.in/nicgep/app?page=FrontEndAdvancedSearch&service=page',
+      'Rajasthan': 'https://shpp.rajasthan.gov.in/latest-bids-search',
       'Haryana': 'https://etenders.hry.nic.in/nicgep/app?page=FrontEndAdvancedSearch&service=page',
       'Uttar Pradesh': 'https://etender.up.nic.in/nicgep/app?page=FrontEndAdvancedSearch&service=page',
       'Madhya Pradesh': 'https://mptenders.gov.in/nicgep/app?page=FrontEndAdvancedSearch&service=page',
@@ -440,12 +440,12 @@ export const TenderTrackerDashboard: React.FC<TenderTrackerDashboardProps> = ({
       'Chhattisgarh': 'https://eproc.cgstate.gov.in'
     };
 
-    const targetUrl = tender.portal_search_url || STATE_PORTAL_SEARCH_MAP[tender.state] || tender.document_link || 'https://eproc.rajasthan.gov.in/nicgep/app';
+    const targetUrl = tender.portal_search_url || STATE_PORTAL_SEARCH_MAP[tender.state] || tender.document_link || 'https://shpp.rajasthan.gov.in/latest-bids-search';
     window.open(targetUrl, '_blank', 'noopener,noreferrer');
   };
 
   const AVAILABLE_GOVT_PORTALS = [
-    { name: 'Rajasthan', url: 'https://eproc.rajasthan.gov.in/nicgep/app' },
+    { name: 'Rajasthan', url: 'https://shpp.rajasthan.gov.in/' },
     { name: 'Haryana', url: 'https://etenders.hry.nic.in/nicgep/app' },
     { name: 'Uttar Pradesh', url: 'https://etender.up.nic.in/nicgep/app' },
     { name: 'Madhya Pradesh', url: 'https://mptenders.gov.in/nicgep/app' },

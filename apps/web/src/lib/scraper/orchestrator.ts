@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { STATE_PORTALS, crawlStateGePNICPortalDetailed } from '../gepnic-crawler';
+import { SHPP_BASE_URL, crawlRajasthanShppPortalDetailed } from '../rajasthan-shpp-crawler';
 import { crawlTelanganaPortalDetailed } from '../telangana-crawler';
 import {
   CrawlOptions,
@@ -16,7 +17,9 @@ import {
 
 export const SHARED_PRODUCTION_PROJECT_REF = 'udwjptggvaavoemuvjbm';
 
+// 1 Rajasthan SHPP + 35 NIC GePNIC + 1 Telangana = 37 Automated Portals
 export const DEFAULT_AUTOMATED_PORTALS: string[] = [
+  'Rajasthan',
   ...Object.keys(STATE_PORTALS),
   'Telangana',
 ];
@@ -35,19 +38,30 @@ export const DEFAULT_SCAN_KEYWORDS: string[] = [
  * Never claims unsupported or CAPTCHA/geo-blocked portals are automated.
  */
 export function getPortalInventory(): PortalDescriptor[] {
-  const list: PortalDescriptor[] = Object.entries(STATE_PORTALS).map(([name, url]) => {
-    const isCentral =
-      name.startsWith('Central') ||
-      ['BHEL', 'NTPC', 'Indian Oil (IOCL)', 'Coal India (CIL)', 'PMGSY / NRRDA', 'Defence eProcurement'].includes(name);
-    return {
-      id: slugifyPortalId(name),
-      name,
-      url,
-      category: isCentral ? 'Central' : 'State',
-      adapter: 'gepnic',
+  const list: PortalDescriptor[] = [
+    {
+      id: 'rajasthan-shpp',
+      name: 'Rajasthan',
+      url: `${SHPP_BASE_URL}/`,
+      category: 'State',
+      adapter: 'rajasthan_shpp',
       automated: true,
-    };
-  });
+      accessNote: 'Migrated from obsolete NIC GePNIC to official Rajasthan SHPP public JSON API.',
+    },
+    ...Object.entries(STATE_PORTALS).map(([name, url]) => {
+      const isCentral =
+        name.startsWith('Central') ||
+        ['BHEL', 'NTPC', 'Indian Oil (IOCL)', 'Coal India (CIL)', 'PMGSY / NRRDA', 'Defence eProcurement'].includes(name);
+      return {
+        id: slugifyPortalId(name),
+        name,
+        url,
+        category: (isCentral ? 'Central' : 'State') as PortalDescriptor['category'],
+        adapter: 'gepnic' as const,
+        automated: true,
+      };
+    }),
+  ];
 
   list.push(
     {
@@ -463,6 +477,10 @@ async function defaultPortalExecutor(
       partialResult: false,
       tenders: [],
     };
+  }
+
+  if (state === 'Rajasthan') {
+    return await crawlRajasthanShppPortalDetailed(keywords, opts);
   }
 
   if (state === 'Telangana') {

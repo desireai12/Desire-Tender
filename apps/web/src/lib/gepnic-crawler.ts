@@ -9,8 +9,7 @@ import {
 export interface GovtTenderResult extends ScrapedTenderRecord {}
 
 export const STATE_PORTALS: Record<string, string> = {
-  // Existing Core States
-  'Rajasthan': 'https://eproc.rajasthan.gov.in/nicgep/app',
+  // Existing Core States (Note: Rajasthan migrated to dedicated SHPP adapter in rajasthan-shpp-crawler.ts)
   'Haryana': 'https://etenders.hry.nic.in/nicgep/app',
   'Uttar Pradesh': 'https://etender.up.nic.in/nicgep/app',
   'Madhya Pradesh': 'https://mptenders.gov.in/nicgep/app',

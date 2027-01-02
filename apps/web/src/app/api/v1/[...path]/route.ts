@@ -4360,7 +4360,7 @@ Return valid JSON only:
       return NextResponse.json({
         status: 'online',
         default_min_value_cr: 10.0,
-        available_portals: Object.keys(STATE_PORTALS),
+        available_portals: DEFAULT_AUTOMATED_PORTALS,
         automated_portals: DEFAULT_AUTOMATED_PORTALS,
         portal_inventory: getPortalInventory(),
         keyword_categories: KEYWORD_CATEGORIES,

@@ -18,7 +18,8 @@ SUMMARY_PATH = os.path.join(ROOT_DIR, "apps", "web", "src", "data", "tracker_sum
 
 STATE_PORTALS = {
     # Existing Core States
-    "Rajasthan": "https://eproc.rajasthan.gov.in/nicgep/app",
+    # DEPRECATED: Rajasthan NIC GePNIC (eproc.rajasthan.gov.in) removed;
+    # Rajasthan live discovery now uses https://shpp.rajasthan.gov.in/ via apps/web/src/lib/rajasthan-shpp-crawler.ts
     "Haryana": "https://etenders.hry.nic.in/nicgep/app",
     "Uttar Pradesh": "https://etender.up.nic.in/nicgep/app",
     "Madhya Pradesh": "https://mptenders.gov.in/nicgep/app",

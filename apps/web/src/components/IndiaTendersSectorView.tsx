@@ -72,7 +72,7 @@ export interface IndiaTenderItem {
 }
 
 const STATE_PORTAL_MAP: Record<string, { url: string; portalName: string }> = {
-  'Rajasthan': { url: 'https://eproc.rajasthan.gov.in/nicgep/app', portalName: 'Rajasthan GePNIC' },
+  'Rajasthan': { url: 'https://shpp.rajasthan.gov.in/', portalName: 'Rajasthan SHPP' },
   'Haryana': { url: 'https://etenders.hry.nic.in/nicgep/app', portalName: 'Haryana e-Tenders' },
   'Uttar Pradesh': { url: 'https://etender.up.nic.in/nicgep/app', portalName: 'UP e-Procurement' },
   'Madhya Pradesh': { url: 'https://mptenders.gov.in/nicgep/app', portalName: 'MP Tenders' },
@@ -94,7 +94,7 @@ const STATE_PORTAL_MAP: Record<string, { url: string; portalName: string }> = {
 
 const OFFICIAL_GOVT_PORTALS_LIST = [
   { name: 'Central CPPP (All India)', url: 'https://etenders.gov.in/eprocure/app', badge: 'National Portal' },
-  { name: 'Rajasthan GePNIC', url: 'https://eproc.rajasthan.gov.in/nicgep/app', badge: 'PHED & RUDSICO' },
+  { name: 'Rajasthan SHPP', url: 'https://shpp.rajasthan.gov.in/', badge: 'PHED & RUDSICO' },
   { name: 'Delhi Procurement', url: 'https://govtprocurement.delhi.gov.in/nicgep/app', badge: 'DSIIDC & DJB' },
   { name: 'Telangana e-Proc', url: 'https://tender.telangana.gov.in', badge: 'SCCL & Irrigation' },
   { name: 'Odisha Tenders', url: 'https://tendersodisha.gov.in/nicgep/app', badge: 'RWSS & WATCO' },

@@ -62,9 +62,10 @@ const COOLDOWN_SECONDS = 120; // 2 minutes rate limit cooldown
 const STORAGE_KEY = 'desire_last_govt_scan_timestamp';
 const BATCH_SIZE = 5;
 
-// 36 NIC GePNIC Portals + 1 Dedicated Telangana Portal = 37 Automated Portals
+// 1 Rajasthan SHPP + 35 NIC GePNIC + 1 Telangana = 37 Automated Portals
 // (Excludes manual-only Gujarat, Karnataka, Chhattisgarh)
 const AUTOMATED_SCAN_PORTALS: string[] = [
+  'Rajasthan',
   ...Object.keys(STATE_PORTALS),
   'Telangana',
 ];
